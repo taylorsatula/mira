@@ -1,271 +1,287 @@
 """
-heartbeat_tool -- MIRA's keepsleeping/breakout decision record for the wake cycle,
-plus the persistent scheduled-routine store.
+heartbeat_tool -- briefs: MIRA's authored wake-up-with-a-mission system.
 
-The heartbeat scheduler (cns/services/heartbeat_service.py) wakes MIRA with a
-synthetic stimulus; MIRA records its decision here via `confirm`. The service
-reads the decision back from this table after the turn to drive breakout
-pushes, and the digest in the next stimulus includes recent decisions.
+A brief is a persisted payload the scheduler injects at a wake time:
+type ('one-off' | 'scheduled'), mission, condition_check, bail_if, and a
+schedule. The heartbeat trigger surfaces due briefs to the HeartbeatAgent
+(agents/implementations/heartbeat_agent.py), which evaluates bail_if first,
+then the condition, executes the mission when the condition holds, and
+records each brief's outcome via the 'report' operation.
 
-Scheduled routines (`schedule_create` and friends) are standing wake
-obligations that outlive every sleep cycle: a daily/weekly/monthly local
-wall-clock time or a fixed interval, plus the prompt of what to do when the
-routine fires. They persist in this user's store and never need re-arming —
-the dispatcher fires a tick whenever one is due and carries the routine's
-prompt in the stimulus. The tool never fires anything itself: it owns the
-record-keeping half (log + routines), the service owns firing.
+Storage split:
+- Brief content lives in per-user SQLite (this tool's store, same database
+  as reminders), with the user-authored text columns encrypted at rest via
+  the encrypted__ prefix convention.
+- The Postgres heartbeat_armed_users table carries only (user_id,
+  earliest_wake_at) presence so the sidebar dispatcher can enumerate users
+  with armed briefs (dormant users included) and the device-power binding
+  can sleep the metal between wakes. State lives in SQLite; Postgres
+  carries presence, not truth.
 """
+
 import inspect
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from tools.repo import Tool
 from tools.registry import registry
-from utils.timezone_utils import (
-    convert_from_utc,
-    convert_to_utc,
-    format_utc_iso,
-    get_default_timezone,
-    parse_utc_time_string,
-    utc_now,
-)
-from utils.user_context import get_user_preferences
+from utils.timezone_utils import format_utc_iso, parse_utc_time_string, utc_now
 
 logger = logging.getLogger(__name__)
 
-_VALID_DECISIONS = ("keepsleeping", "breakout")
-
-# Single DDL source for the heartbeat log. The tool creates it on first use;
-# cns/services/heartbeat_service.py calls ensure_heartbeat_log() before its
-# read paths (digest, decision readback, state) so ordering never matters.
-HEARTBEAT_LOG_DDL = """
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    tick_id TEXT NOT NULL,
-    decision TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    wake_in_seconds INTEGER,
-    created_at TEXT NOT NULL
+BRIEFS_DDL = """
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL CHECK (type IN ('one-off', 'scheduled')),
+    encrypted__mission TEXT NOT NULL,
+    encrypted__condition_check TEXT NOT NULL,
+    encrypted__bail_if TEXT,
+    schedule TEXT NOT NULL,
+    interval_seconds INTEGER NOT NULL DEFAULT 600,
+    state TEXT NOT NULL DEFAULT 'armed'
+        CHECK (state IN ('armed', 'done', 'bailed', 'failed_permanently', 'cancelled')),
+    next_wake_at TEXT NOT NULL,
+    consecutive_false INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    encrypted__last_result TEXT,
+    last_wake_at TEXT,
+    author TEXT NOT NULL DEFAULT 'mira',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 """
 
-HEARTBEAT_LOG_INDEX_DDL = (
-    "CREATE INDEX IF NOT EXISTS idx_heartbeat_log_tick ON heartbeat_log(tick_id)"
+BRIEFS_STATE_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_briefs_state_wake ON briefs(state, next_wake_at)"
 )
 
-# Persistent scheduled routines. Cadence shapes: 'daily' (local HH:MM every
-# day), 'weekly' (weekday + local HH:MM), 'monthly' (day 1-28 + local HH:MM —
-# 28 keeps every calendar month valid), 'interval' (time_spec holds whole
-# minutes between fires). next_fire_at/last_fired_at are UTC ISO strings;
-# wall-clock times are the user's preference timezone, resolved at each
-# computation so DST shifts apply naturally.
-HEARTBEAT_ROUTINES_DDL = """
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
-    cadence TEXT NOT NULL,
-    time_spec TEXT NOT NULL,
-    weekday INTEGER,
-    day_of_month INTEGER,
-    prompt TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    next_fire_at TEXT NOT NULL,
-    last_fired_at TEXT,
-    created_at TEXT NOT NULL
-"""
-
-HEARTBEAT_ROUTINES_INDEX_DDL = (
-    "CREATE INDEX IF NOT EXISTS idx_heartbeat_routines_next "
-    "ON heartbeat_routines(next_fire_at)"
-)
-
-_VALID_CADENCES = ("daily", "weekly", "monthly", "interval")
-# Interval floor: below this a routine is a tight retry loop burning a full
-# LLM turn per iteration.
-_MIN_INTERVAL_MINUTES = 10
-# A routine count ceiling keeps a model loop from scheduling itself into an
-# every-minute fleet; the error names the deletion path.
-_MAX_ROUTINES = 20
-_MAX_NAME_CHARS = 80
-_MAX_PROMPT_CHARS = 500
-
-# Minimum accepted wake_in_seconds. Below this a "sleep" is a tight retry loop
-# that burns a full LLM turn per iteration; the default interval (300s) is the
-# floor for meaningful quiet periods.
-_MIN_WAKE_SECONDS = 60
+_MIN_INTERVAL_SECONDS = 60
+# Decay/backoff both use base * 2^count capped at this exponent, then the max_interval_seconds config ceiling applies on top.
+_MAX_DECAY_EXPONENT = 3
+_NOTE_MAX_CHARS = 2000
+_MISSION_MAX_CHARS = 4000
 
 
-def ensure_heartbeat_log(db) -> None:
-    """Create the heartbeat log table and index if absent (idempotent).
-
-    Also adds wake_in_seconds to a table created before that column existed;
-    the duplicate-column error from an already-migrated table is the expected
-    no-op path."""
-    db.create_table("heartbeat_log", HEARTBEAT_LOG_DDL)
-    try:
-        db.execute(
-            "ALTER TABLE heartbeat_log ADD COLUMN wake_in_seconds INTEGER"
-        )
-    except Exception as exc:
-        if "duplicate column name" not in str(exc):
-            raise
-    db.execute(HEARTBEAT_LOG_INDEX_DDL)
+def ensure_briefs_table(db) -> None:
+    """Create the briefs table and index if absent. Idempotent."""
+    db.create_table("briefs", BRIEFS_DDL)
+    db.execute(BRIEFS_STATE_INDEX_DDL)
 
 
-def ensure_heartbeat_routines(db) -> None:
-    """Create the scheduled-routines table and index if absent (idempotent).
-
-    The dispatcher calls this before reading due routines, and the tool calls
-    it on first use, so ordering never matters."""
-    db.create_table("heartbeat_routines", HEARTBEAT_ROUTINES_DDL)
-    db.execute(HEARTBEAT_ROUTINES_INDEX_DDL)
-
-
-def _user_timezone_name() -> str:
-    """The user's preference timezone, or the system default when unset."""
-    return get_user_preferences().timezone or get_default_timezone()
-
-
-def _parse_wall_time(time_spec: str) -> tuple[int, int]:
-    """Validate an 'HH:MM' 24-hour local wall time; returns (hour, minute)."""
-    parts = time_spec.strip().split(":")
-    if len(parts) != 2 or not all(p.isdigit() for p in parts):
-        raise ValueError(
-            f"time must be 'HH:MM' in 24-hour form (e.g. '08:30'), got: {time_spec!r}"
-        )
-    hour, minute = int(parts[0]), int(parts[1])
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        raise ValueError(
-            f"time must be 'HH:MM' with hour 00-23 and minute 00-59, got: {time_spec!r}"
-        )
-    return hour, minute
+def _brief_row_public(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Shape a raw briefs row for tool/API responses (id, state, timing, notes)."""
+    return {
+        "id": row.get("id"),
+        "type": row.get("type"),
+        "state": row.get("state"),
+        "schedule": row.get("schedule"),
+        "next_wake_at": row.get("next_wake_at"),
+        "interval_seconds": row.get("interval_seconds"),
+        "consecutive_false": row.get("consecutive_false"),
+        "consecutive_failures": row.get("consecutive_failures"),
+        "mission": row.get("encrypted__mission"),
+        "condition_check": row.get("encrypted__condition_check"),
+        "bail_if": row.get("encrypted__bail_if"),
+        "last_result": row.get("encrypted__last_result"),
+        "last_wake_at": row.get("last_wake_at"),
+        "author": row.get("author"),
+        "created_at": row.get("created_at"),
+    }
 
 
-def compute_next_fire(
-    cadence: str,
-    time_spec: str,
-    weekday: Optional[int],
-    day_of_month: Optional[int],
-    tz_name: str,
-    *,
-    after=None,
-) -> str:
-    """The next fire time strictly after `after` (default now), as UTC ISO.
 
-    Wall-clock cadences resolve in the given timezone each time, so a daily
-    08:00 follows the user's DST shifts. Wall times that land on a DST gap or
-    fold resolve by ZoneInfo's rule — minute-level, never day-level, drift.
+def upsert_armed_user(user_id: str, wake_at_utc: str) -> None:
+    """Record that this user has at least one armed brief due at wake_at_utc.
+
+    Called on schedule and on every re-arm; the row carries the earliest
+    pending wake so the dispatcher's eligibility union and the device-power
+    binding can sleep until then.
     """
-    after = after or utc_now()
-    local_now = convert_from_utc(after, tz_name)
-    if cadence == "interval":
-        return format_utc_iso(after + timedelta(minutes=int(time_spec)))
-    hour, minute = _parse_wall_time(time_spec)
-    if cadence == "daily":
-        candidate = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if candidate <= local_now:
-            candidate += timedelta(days=1)
-    elif cadence == "weekly":
-        if weekday is None:
-            raise ValueError("weekly cadence requires weekday")
-        days_ahead = (weekday - local_now.weekday()) % 7
-        candidate = (local_now + timedelta(days=days_ahead)).replace(
-            hour=hour, minute=minute, second=0, microsecond=0
+    from utils.database_session_manager import get_shared_session_manager
+
+    session = get_shared_session_manager()
+    with session.get_admin_session() as admin:
+        admin.execute_query(
+            """
+            INSERT INTO heartbeat_armed_users (user_id, earliest_wake_at, updated_at)
+            VALUES (%s, %s, NOW())
+            ON CONFLICT (user_id) DO UPDATE SET
+                earliest_wake_at = EXCLUDED.earliest_wake_at,
+                updated_at = NOW()
+            """,
+            (user_id, wake_at_utc),
         )
-        if candidate <= local_now:
-            candidate += timedelta(days=7)
-    elif cadence == "monthly":
-        if day_of_month is None:
-            raise ValueError("monthly cadence requires day_of_month")
-        month_delta = 0 if day_of_month >= local_now.day else 1
-        month_date = (local_now + timedelta(days=32 * month_delta)).replace(day=1)
-        candidate = month_date.replace(
-            day=day_of_month, hour=hour, minute=minute, second=0, microsecond=0
-        )
-        if candidate <= local_now:
-            next_month = (month_date + timedelta(days=32)).replace(day=1)
-            candidate = next_month.replace(
-                day=day_of_month, hour=hour, minute=minute, second=0, microsecond=0
-            )
-    else:
-        raise ValueError(f"cadence must be one of {', '.join(_VALID_CADENCES)}, got: {cadence!r}")
-    return format_utc_iso(convert_to_utc(candidate, tz_name))
 
 
-def advance_routine(db, routine: Dict[str, Any], now=None) -> str:
-    """Mark one routine fired: stamp last_fired_at and roll next_fire_at to
-    the next occurrence strictly after now. Returns the new next_fire_at.
+def remove_armed_user(user_id: str) -> None:
+    """Drop the armed-brief presence row (last armed brief left terminal state)."""
+    from utils.database_session_manager import get_shared_session_manager
 
-    Called by the dispatcher at fire time, before the turn runs — a failed
-    turn does not refire the routine at ticker cadence; the next occurrence
-    is the next time the routine runs."""
-    now = now or utc_now()
-    tz_name = _user_timezone_name()
-    next_fire_at = compute_next_fire(
-        routine["cadence"], routine["time_spec"],
-        routine.get("weekday"), routine.get("day_of_month"),
-        tz_name, after=now,
-    )
-    db.execute(
-        "UPDATE heartbeat_routines SET next_fire_at = ?, last_fired_at = ? "
-        "WHERE id = ?",
-        (next_fire_at, format_utc_iso(now), routine["id"]),
-    )
-    return next_fire_at
+    session = get_shared_session_manager()
+    with session.get_admin_session() as admin:
+        admin.execute_query("DELETE FROM heartbeat_armed_users WHERE user_id = %s", (user_id,))
 
 
-def due_routines(db, now=None) -> List[Dict[str, Any]]:
-    """Enabled routines whose next_fire_at is at or before `now` (default
-    now), oldest first. Comparison is parsed-datetime, not string order."""
-    now = now or utc_now()
+def refresh_armed_marker(db, user_id: str) -> None:
+    """Recompute the Postgres presence row from the user's armed briefs.
+
+    Called after any state transition: upserts the earliest armed wake time,
+    or removes the row when nothing is armed.
+    """
     rows = db.fetchall(
-        "SELECT id, name, cadence, time_spec, weekday, day_of_month, prompt, "
-        "next_fire_at FROM heartbeat_routines "
-        "WHERE enabled = 1 ORDER BY next_fire_at ASC"
+        "SELECT next_wake_at FROM briefs WHERE state = 'armed' ORDER BY next_wake_at ASC"
     )
-    return [
-        row for row in rows
-        if parse_utc_time_string(row["next_fire_at"]) <= now
-    ]
+    if rows:
+        upsert_armed_user(user_id, rows[0]["next_wake_at"])
+    else:
+        remove_armed_user(user_id)
 
 
-def earliest_routine_fire(db, now=None) -> Optional[str]:
-    """The earliest enabled routine's next_fire_at (UTC ISO), or None when
-    the user has none. Device-binding aggregation uses it as a wake
-    obligation beside the sentinel stamps."""
-    now = now or utc_now()
-    row = db.fetchone(
-        "SELECT MIN(next_fire_at) AS earliest FROM heartbeat_routines WHERE enabled = 1"
-    )
-    if not row or not row.get("earliest"):
-        return None
-    # Guard against a stored stamp already in the past: the obligation is
-    # the next FUTURE fire, and a past stamp means due now, which the tick
-    # loop handles by firing, not by sleeping the device.
-    earliest = row["earliest"]
-    if parse_utc_time_string(earliest) <= now:
-        return None
-    return earliest
+
+def _parse_wake_at(wake_at: str, daily_at: Optional[str]) -> datetime:
+    """Resolve a wake time: one-off takes wake_at (ISO or 'in N seconds');
+    scheduled takes daily_at ('HH:MM', user-local) and fires next."""
+    from utils.user_context import get_user_preferences
+
+    now = utc_now()
+    if daily_at is not None:
+        import re
+
+        match = re.fullmatch(r"(\d{1,2}):(\d{2})", daily_at.strip())
+        if not match:
+            raise ValueError(
+                f"daily_at must be 'HH:MM' (24h, user-local), got: {daily_at!r}"
+            )
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if hour > 23 or minute > 59:
+            raise ValueError(f"daily_at out of range: {daily_at!r}")
+        tz_name = get_user_preferences().timezone
+        # DST-strict resolution, the codebase's sanctioned pair for
+        # user-supplied exact wall times (reminder_tool, punchclock_tool):
+        # local_datetime_to_utc_iso raises on ambiguous/nonexistent wall
+        # times instead of silently guessing. Compute the candidate date in
+        # user-local terms (today, rolling to tomorrow when the moment has
+        # passed), then resolve that wall time strictly.
+        from utils.timezone_utils import local_datetime_to_utc_iso, convert_from_utc
+
+        local_now = convert_from_utc(now, tz_name)
+        candidate_date = local_now.date()
+        if (hour, minute) <= (local_now.hour, local_now.minute):
+            candidate_date += timedelta(days=1)
+        wall = f"{candidate_date.isoformat()}T{hour:02d}:{minute:02d}:00"
+        return parse_utc_time_string(local_datetime_to_utc_iso(wall, tz_name))
+    if wake_at is None:
+        raise ValueError("one-off briefs require wake_at (ISO 8601 or 'in N seconds')")
+    stripped = wake_at.strip()
+    if stripped.lower().startswith("in "):
+        try:
+            seconds = int(stripped[3:].strip().split()[0])
+        except (ValueError, IndexError):
+            raise ValueError(f"could not parse relative wake_at: {wake_at!r}")
+        if seconds <= 0:
+            raise ValueError("relative wake_at must be positive seconds")
+        return now + timedelta(seconds=seconds)
+    try:
+        parsed = parse_utc_time_string(stripped)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            f"could not parse wake_at {wake_at!r} as ISO 8601 or 'in N seconds': {exc}"
+        )
+    return parsed
+
+
+def _next_daily_occurrence(schedule_daily: str) -> str:
+    """Compute the next user-local daily occurrence as a UTC ISO timestamp."""
+    dt = _parse_wake_at(None, schedule_daily)
+    return format_utc_iso(dt)
+
+
+def _clamped_interval(base_seconds: int, count: int) -> int:
+    """interval * 2^min(count, cap), clamped by config ceiling."""
+    from config.config_manager import config
+
+    seconds = base_seconds * (2 ** min(count, _MAX_DECAY_EXPONENT))
+    return min(seconds, config.heartbeat.max_interval_seconds)
+
+
+def _max_rearm_seconds() -> int:
+    """Ceiling for an agent-requested re-arm (report wake_in_seconds)."""
+    from config.config_manager import config
+
+    return int(config.heartbeat.max_interval_seconds)
+
 
 
 class HeartbeatToolConfig(BaseModel):
     """Configuration for heartbeat_tool."""
 
     enabled: bool = Field(default=True, description="Whether the heartbeat tool is enabled")
-    status_limit: int = Field(default=10, ge=1, le=50, description="Max records returned by 'status'")
 
 
 registry.register("heartbeat_tool", HeartbeatToolConfig)
 
 
+# Deliberate narrowing: HeartbeatAgent sees report only — never schedule, cancel,
+# or inspect other briefs mid-run.
+HEARTBEAT_AGENT_SCHEMA = {
+    "name": "heartbeat_tool",
+    "description": (
+        "Record the outcome of a heartbeat brief you were dispatched to execute. "
+        "Call once per brief carried by this work item, before complete_task."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "operation": {
+                "const": "report",
+                "description": "Report a brief outcome.",
+            },
+            "brief_id": {
+                "type": "string",
+                "description": "The brf_ identifier of the brief, from the work item payload.",
+            },
+            "outcome": {
+                "type": "string",
+                "enum": ["fired", "false", "bailed"],
+                "description": (
+                    "fired: the condition held and you executed the mission. "
+                    "false: the condition did not hold (re-arms on schedule, "
+                    "optionally sooner via wake_in_seconds). "
+                    "bailed: the bail_if condition held; the brief is moot, "
+                    "report it without executing the mission."
+                ),
+            },
+            "note": {
+                "type": "string",
+                "description": (
+                    "What you found and did. Stored as the brief's last_result and "
+                    "shown to the user, so write it to stand alone."
+                ),
+            },
+            "wake_in_seconds": {
+                "type": "integer",
+                "description": (
+                    "With outcome 'false' only: re-arm in this many seconds instead "
+                    "of the decayed interval, minimum 60."
+                ),
+            },
+        },
+        "required": ["operation", "brief_id", "outcome", "note"],
+        "additionalProperties": False,
+    },
+}
+
+
 class HeartbeatTool(Tool):
-    """Record heartbeat wake-cycle decisions and expose their history."""
+    """Author, inspect, and report briefs (heartbeat wake-ups with missions)."""
 
     name = "heartbeat_tool"
-    simple_description = "records keepsleeping/breakout heartbeat decisions"
-    parallel_safe = False  # confirm writes; sequential by default
+    simple_description = "schedules briefs (wake-ups with a mission) and records their outcomes"
+    parallel_safe = False  # briefs writes; sequential by default
 
-    _parallel_safe_operations = frozenset({"status", "schedule_list"})
+    _parallel_safe_operations = frozenset({"list", "status"})
 
     @classmethod
     def is_call_parallel_safe(cls, tool_input: Dict[str, Any]) -> bool:
@@ -274,94 +290,122 @@ class HeartbeatTool(Tool):
     tool_schema = {
         "name": "heartbeat_tool",
         "description": (
-            "Record the keepsleeping/breakout decision for a heartbeat wake tick, and "
-            "manage persistent scheduled routines (daily/weekly/monthly/interval tasks "
-            "the heartbeat scheduler fires without re-arming: check email, poll "
-            "sensors, periodic reports)."
+            "Schedule and manage briefs: persisted wake-ups carrying a mission, a "
+            "condition to check at wake, and (one-offs) a bail_if early-exit. "
+            "At the wake time the HeartbeatAgent is dispatched with the brief's "
+            "payload: it evaluates bail_if first, then the condition, and executes "
+            "the mission only when the condition holds."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "operation": {
                     "type": "string",
-                    "enum": [
-                        "confirm", "status",
-                        "schedule_create", "schedule_list", "schedule_delete",
-                    ],
-                    "description": "Operation to perform."
+                    "enum": ["schedule", "list", "cancel", "report", "status"],
+                    "description": "Operation to perform.",
                 },
-                "tick_id": {
+                "type": {
                     "type": "string",
-                    "description": "Tick identifier in hb_ form, taken verbatim from the heartbeat stimulus message. Required for 'confirm'; ignored by every other operation."
+                    "enum": ["one-off", "scheduled"],
+                    "description": (
+                        "Brief type, for 'schedule'. one-off: fires once until its "
+                        "condition holds, then dies (bail_if required). scheduled: "
+                        "recurs perpetually (e.g. daily), bail_if optional."
+                    ),
                 },
-                "decision": {
+                "mission": {
                     "type": "string",
-                    "enum": ["keepsleeping", "breakout"],
-                    "description": "keepsleeping: nothing needs attention, end the turn after confirming. breakout: something needs attention or action, continue the turn. Required for 'confirm'; ignored by every other operation."
+                    "description": (
+                        "What to do when the condition holds. Self-contained: the "
+                        "agent sees only this text and the condition, never the "
+                        "conversation that authored them."
+                    ),
                 },
-                "reason": {
+                "condition_check": {
                     "type": "string",
-                    "description": "One-line justification for the decision, under 300 characters; longer values are rejected. Required for 'confirm'; ignored by every other operation."
+                    "description": (
+                        "The check to perform at wake. Write it as a verifiable "
+                        "predicate the agent can evaluate with tools."
+                    ),
                 },
-                "wake_in_seconds": {
+                "bail_if": {
+                    "type": "string",
+                    "description": (
+                        "Early-exit condition, checked BEFORE the condition at every "
+                        "wake. When it holds, the brief terminates without running the "
+                        "mission. Required for one-off briefs; optional for scheduled."
+                    ),
+                },
+                "wake_at": {
+                    "type": "string",
+                    "description": (
+                        "One-off only: first wake time. ISO 8601 datetime or 'in N "
+                        "seconds'."
+                    ),
+                },
+                "daily_at": {
+                    "type": "string",
+                    "description": (
+                        "Scheduled only: 'HH:MM' in the user's local timezone, daily."
+                    ),
+                },
+                "interval_seconds": {
                     "type": "integer",
-                    "description": "With decision 'keepsleeping' only — providing it with 'breakout' raises an error: sleep this many seconds before the next wake, with no heartbeat ticks in between. Minimum 60; values above the configured ceiling are rejected. Omit to sleep the default interval. Only for 'confirm'."
+                    "description": (
+                        "Re-arm cadence when the condition is false, seconds (default "
+                        "600, minimum 60). Sustained false results decay toward "
+                        "max_interval_seconds."
+                    ),
                 },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum records returned by 'status', 1-50, default 10. Only for 'status'."
-                },
-                "name": {
+                "brief_id": {
                     "type": "string",
-                    "description": "Routine label, unique for this user, 1-80 characters, e.g. 'morning email check'. Required for 'schedule_create' and 'schedule_delete'; ignored by every other operation."
+                    "description": (
+                        "brf_ identifier, for 'cancel' and 'report'."
+                    ),
                 },
-                "cadence": {
+                "outcome": {
                     "type": "string",
-                    "enum": ["daily", "weekly", "monthly", "interval"],
-                    "description": "When the routine fires. Only for 'schedule_create'."
+                    "enum": ["fired", "false", "bailed"],
+                    "description": "Brief outcome, for 'report'.",
                 },
-                "time": {
+                "note": {
                     "type": "string",
-                    "description": "For 'daily', 'weekly', 'monthly': the local wall-clock time 'HH:MM' in 24-hour form, in the user's timezone — the routine fires at that time. For 'interval': whole minutes between fires, minimum 10. Required for 'schedule_create'."
+                    "description": (
+                        "Outcome note ('report') or reasoning ('schedule'/'cancel', "
+                        "optional). For 'report', what was found and done; shown to "
+                        "the user, so write it to stand alone."
+                    ),
                 },
-                "weekday": {
-                    "type": "integer",
-                    "description": "For 'weekly' only (required): day of the week, 0=Monday through 6=Sunday."
-                },
-                "day_of_month": {
-                    "type": "integer",
-                    "description": "For 'monthly' only (required): day of the month, 1-28 (28 keeps every calendar month valid)."
-                },
-                "prompt": {
+                "state_filter": {
                     "type": "string",
-                    "description": "What to do when the routine fires, 1-500 characters — carried verbatim in the wake stimulus, e.g. 'Check the inbox and summarize anything new for Taylor.' Required for 'schedule_create'."
-                }
+                    "description": "Optional state filter for 'list': armed|done|bailed|failed_permanently|cancelled.",
+                },
             },
             "required": ["operation"],
-            "additionalProperties": False
-        }
+            "additionalProperties": False,
+        },
     }
 
     def __init__(self):
         super().__init__()
         self.logger = logging.getLogger(__name__)
         from utils.user_context import has_user_context
+
         if has_user_context():
-            self._ensure_tables()
+            ensure_briefs_table(self.db)
 
     def _ensure_tables(self) -> None:
-        ensure_heartbeat_log(self.db)
-        ensure_heartbeat_routines(self.db)
+        ensure_briefs_table(self.db)
 
     def run(self, operation: str, **kwargs) -> Dict[str, Any]:
         try:
             self._ensure_tables()
             handlers = {
-                "confirm": self._confirm,
+                "schedule": self._schedule,
+                "list": self._list,
+                "cancel": self._cancel,
+                "report": self._report,
                 "status": self._status,
-                "schedule_create": self._schedule_create,
-                "schedule_list": self._schedule_list,
-                "schedule_delete": self._schedule_delete,
             }
             method = handlers.get(operation)
             if method is None:
@@ -374,209 +418,332 @@ class HeartbeatTool(Tool):
             self.logger.error(f"Error in {operation}: {e}")
             raise
 
-    def _confirm(
-        self, tick_id: str, decision: str, reason: str,
-        wake_in_seconds: Optional[int] = None,
+    def _schedule(
+        self,
+        type: Optional[str] = None,
+        mission: Optional[str] = None,
+        condition_check: Optional[str] = None,
+        bail_if: Optional[str] = None,
+        wake_at: Optional[str] = None,
+        daily_at: Optional[str] = None,
+        interval_seconds: Optional[int] = None,
+        note: Optional[str] = None,
     ) -> Dict[str, Any]:
         from config.config_manager import config
+        from utils.user_context import get_current_user_id
 
-        if not tick_id or not tick_id.startswith("hb_"):
+        if type not in ("one-off", "scheduled"):
+            raise ValueError("type must be 'one-off' or 'scheduled'")
+        if not mission or not mission.strip():
+            raise ValueError("mission is required and must not be blank")
+        if len(mission) > _MISSION_MAX_CHARS:
+            raise ValueError(f"mission exceeds {_MISSION_MAX_CHARS} characters (got {len(mission)})")
+        if not condition_check or not condition_check.strip():
+            raise ValueError("condition_check is required and must not be blank")
+        if len(condition_check) > _MISSION_MAX_CHARS:
             raise ValueError(
-                "tick_id is required for 'confirm' and must be the hb_ identifier "
-                "from the heartbeat stimulus message"
+                f"condition_check exceeds {_MISSION_MAX_CHARS} characters (got {len(condition_check)})"
             )
-        if decision not in _VALID_DECISIONS:
+        if type == "one-off" and (not bail_if or not bail_if.strip()):
+            raise ValueError("one-off briefs require a non-empty bail_if")
+        if bail_if and len(bail_if) > _MISSION_MAX_CHARS:
+            raise ValueError(f"bail_if exceeds {_MISSION_MAX_CHARS} characters (got {len(bail_if)})")
+
+        base_interval = (
+            interval_seconds
+            if interval_seconds is not None
+            else config.heartbeat.default_interval_seconds
+        )
+        if not isinstance(base_interval, int) or base_interval < _MIN_INTERVAL_SECONDS:
             raise ValueError(
-                f"decision must be one of {', '.join(_VALID_DECISIONS)}, got: {decision}"
+                f"interval_seconds must be an integer >= {_MIN_INTERVAL_SECONDS}, got: {base_interval!r}"
             )
-        if not reason or not reason.strip():
-            raise ValueError("reason is required for 'confirm' and must not be blank")
-        if len(reason) > 300:
-            raise ValueError(f"reason exceeds 300 characters (got {len(reason)})")
 
-        requested_sleep: Optional[int] = None
-        if wake_in_seconds is not None:
-            if decision != "keepsleeping":
-                raise ValueError(
-                    "wake_in_seconds only applies with decision 'keepsleeping'; "
-                    "a breakout turn is already awake"
-                )
-            max_sleep = config.heartbeat.max_sleep_seconds
-            if not isinstance(wake_in_seconds, int) or wake_in_seconds < _MIN_WAKE_SECONDS:
-                raise ValueError(
-                    f"wake_in_seconds must be an integer of at least {_MIN_WAKE_SECONDS} "
-                    f"seconds, got: {wake_in_seconds!r}"
-                )
-            if wake_in_seconds > max_sleep:
-                raise ValueError(
-                    f"wake_in_seconds exceeds the configured ceiling of {max_sleep} "
-                    f"seconds ({max_sleep / 3600:.0f}h), got: {wake_in_seconds}"
-                )
-            requested_sleep = wake_in_seconds
+        # Enforce per-type inputs before _parse_wake_at can AttributeError on
+        # None; the one-off + daily_at cross-pairing is rejected too — a
+        # one-off must name its one wake moment, not borrow the daily machinery.
+        if type == "one-off" and not wake_at:
+            raise ValueError("one-off briefs require wake_at (ISO 8601 or 'in N seconds')")
+        if type == "one-off" and daily_at:
+            raise ValueError("one-off briefs take wake_at, not daily_at")
+        if type == "scheduled" and not daily_at:
+            raise ValueError("scheduled briefs require daily_at ('HH:MM' user-local)")
 
-        self.db.insert("heartbeat_log", {
-            "tick_id": tick_id,
-            "decision": decision,
-            "reason": reason.strip(),
-            "wake_in_seconds": requested_sleep,
-            "created_at": format_utc_iso(utc_now()),
-        })
-
-        if decision == "keepsleeping":
-            if requested_sleep is not None:
-                guidance = (
-                    f"Decision recorded. Sleeping for {requested_sleep} seconds with "
-                    "no heartbeat ticks in between. End the turn now; your final "
-                    "message must be exactly the single word: keepsleeping"
-                )
-            else:
-                guidance = (
-                    "Decision recorded. Nothing needs attention. End the turn now; "
-                    "your final message must be exactly the single word: keepsleeping"
-                )
+        # Resolve first wake time. A one-off's schedule field is its first
+        # wake ISO timestamp; a scheduled brief's is its 'HH:MM' local time.
+        wake_dt = _parse_wake_at(wake_at, daily_at)
+        if type == "one-off":
+            schedule_value = format_utc_iso(wake_dt)
         else:
-            prefs = get_user_preferences()
-            display_name = (prefs.first_name or "").strip() or "friend"
-            guidance = (
-                f"Decision recorded. Continue this turn normally: act on what needs "
-                f"attention, then end with the message {display_name} should see. Write it "
-                f"to stand alone; {display_name} may not have been watching."
-            )
-        return {
-            "success": True,
-            "decision": decision,
-            "wake_in_seconds": requested_sleep,
-            "message": guidance,
+            schedule_value = daily_at.strip()
+
+        brief_id = f"brf_{uuid4().hex[:12]}"
+        now_iso = format_utc_iso(utc_now())
+        row = {
+            "id": brief_id,
+            "type": type,
+            "encrypted__mission": mission.strip(),
+            "encrypted__condition_check": condition_check.strip(),
+            "encrypted__bail_if": bail_if.strip() if bail_if else None,
+            "schedule": schedule_value,
+            "interval_seconds": base_interval,
+            "state": "armed",
+            "next_wake_at": format_utc_iso(wake_dt),
+            "consecutive_false": 0,
+            "consecutive_failures": 0,
+            "encrypted__last_result": None,
+            "last_wake_at": None,
+            "author": "mira",
+            "created_at": now_iso,
+            "updated_at": now_iso,
         }
+        self.db.insert("briefs", row)
+        refresh_armed_marker(self.db, str(get_current_user_id()))
 
-    def _status(self, limit: Optional[int] = None) -> Dict[str, Any]:
-        from config.config_manager import config
-
-        max_records = config.heartbeat_tool.status_limit
-        if limit is not None:
-            max_records = max(1, min(int(limit), 50))
-        rows = self.db.fetchall(
-            "SELECT tick_id, decision, reason, wake_in_seconds, created_at FROM heartbeat_log "
-            "ORDER BY created_at DESC LIMIT ?",
-            (max_records,),
-        )
         return {
             "success": True,
-            "records": rows,
-            "count": len(rows),
-            "wake_mode": config.heartbeat.wake_mode,
-            "interval_seconds": config.heartbeat.interval_seconds,
-            "max_sleep_seconds": config.heartbeat.max_sleep_seconds,
-        }
-
-    def _schedule_create(
-        self, name: str, cadence: str, time: str, prompt: str,
-        weekday: Optional[int] = None, day_of_month: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        if not name or not name.strip():
-            raise ValueError("name is required for 'schedule_create' and must not be blank")
-        if len(name) > _MAX_NAME_CHARS:
-            raise ValueError(f"name exceeds {_MAX_NAME_CHARS} characters (got {len(name)})")
-        if cadence not in _VALID_CADENCES:
-            raise ValueError(
-                f"cadence must be one of {', '.join(_VALID_CADENCES)}, got: {cadence!r}"
-            )
-        if not prompt or not prompt.strip():
-            raise ValueError("prompt is required for 'schedule_create' and must not be blank")
-        if len(prompt) > _MAX_PROMPT_CHARS:
-            raise ValueError(
-                f"prompt exceeds {_MAX_PROMPT_CHARS} characters (got {len(prompt)})"
-            )
-        name = name.strip()
-        prompt = prompt.strip()
-
-        weekday_value: Optional[int] = None
-        day_value: Optional[int] = None
-        if cadence == "weekly":
-            if not isinstance(weekday, int) or not 0 <= weekday <= 6:
-                raise ValueError(
-                    "weekly cadence requires weekday as an integer 0-6 (0=Monday), "
-                    f"got: {weekday!r}"
-                )
-            weekday_value = weekday
-        elif cadence == "monthly":
-            if not isinstance(day_of_month, int) or not 1 <= day_of_month <= 28:
-                raise ValueError(
-                    "monthly cadence requires day_of_month as an integer 1-28 "
-                    f"(28 keeps every calendar month valid), got: {day_of_month!r}"
-                )
-            day_value = day_of_month
-        if cadence == "interval":
-            if not time.isdigit() or int(time) < _MIN_INTERVAL_MINUTES:
-                raise ValueError(
-                    f"interval cadence requires time as whole minutes of at least "
-                    f"{_MIN_INTERVAL_MINUTES} (got: {time!r})"
-                )
-
-        existing = self.db.fetchall(
-            "SELECT id FROM heartbeat_routines WHERE name = ?", (name,)
-        )
-        if existing:
-            raise ValueError(
-                f"a routine named {name!r} already exists; delete it first with "
-                "schedule_delete or pick another name"
-            )
-        count = self.db.fetchone("SELECT COUNT(*) AS n FROM heartbeat_routines")
-        if count and count.get("n", 0) >= _MAX_ROUTINES:
-            raise ValueError(
-                f"routine limit of {_MAX_ROUTINES} reached; delete one with "
-                "schedule_delete before creating another"
-            )
-
-        tz_name = _user_timezone_name()
-        next_fire_at = compute_next_fire(
-            cadence, time, weekday_value, day_value, tz_name
-        )
-        self.db.insert("heartbeat_routines", {
-            "name": name,
-            "cadence": cadence,
-            "time_spec": time.strip(),
-            "weekday": weekday_value,
-            "day_of_month": day_value,
-            "prompt": prompt,
-            "enabled": 1,
-            "next_fire_at": next_fire_at,
-            "last_fired_at": None,
-            "created_at": format_utc_iso(utc_now()),
-        })
-        return {
-            "success": True,
-            "name": name,
-            "cadence": cadence,
-            "next_fire_at": next_fire_at,
-            "timezone": tz_name,
+            "brief_id": brief_id,
+            "type": type,
+            "next_wake_at": row["next_wake_at"],
+            "interval_seconds": base_interval,
             "message": (
-                "Routine recorded. The heartbeat scheduler fires a tick when it is "
-                "due and carries the prompt in the stimulus; the routine persists "
-                "across restarts and never needs re-arming."
+                f"Brief {brief_id} armed ({type}). The HeartbeatAgent will wake "
+                f"with its payload at {row['next_wake_at']}"
+                + (f" (daily at {schedule_value} local)" if type == "scheduled" else "")
+                + "."
             ),
         }
 
-    def _schedule_list(self) -> Dict[str, Any]:
-        rows = self.db.fetchall(
-            "SELECT id, name, cadence, time_spec, weekday, day_of_month, prompt, "
-            "enabled, next_fire_at, last_fired_at, created_at FROM heartbeat_routines "
-            "ORDER BY next_fire_at ASC"
-        )
-        return {"success": True, "routines": rows, "count": len(rows)}
-
-    def _schedule_delete(self, name: str) -> Dict[str, Any]:
-        if not name or not name.strip():
-            raise ValueError("name is required for 'schedule_delete'")
-        name = name.strip()
-        existing = self.db.fetchall(
-            "SELECT id FROM heartbeat_routines WHERE name = ?", (name,)
-        )
-        if not existing:
-            raise ValueError(
-                f"no routine named {name!r}; use schedule_list to see the routine names"
+    def _list(self, state_filter: Optional[str] = None) -> Dict[str, Any]:
+        valid_states = ("armed", "done", "bailed", "failed_permanently", "cancelled")
+        if state_filter is not None and state_filter not in valid_states:
+            raise ValueError(f"state_filter must be one of {valid_states}, got: {state_filter!r}")
+        if state_filter:
+            rows = self.db.fetchall(
+                "SELECT * FROM briefs WHERE state = :state ORDER BY next_wake_at ASC",
+                {"state": state_filter},
             )
-        self.db.execute(
-            "DELETE FROM heartbeat_routines WHERE name = ?", (name,)
+        else:
+            rows = self.db.fetchall("SELECT * FROM briefs ORDER BY next_wake_at ASC")
+        return {
+            "success": True,
+            "briefs": [_brief_row_public(r) for r in rows],
+            "count": len(rows),
+        }
+
+    def _status(self) -> Dict[str, Any]:
+        rows = self.db.fetchall(
+            "SELECT id, state, encrypted__last_result, last_wake_at, updated_at "
+            "FROM briefs WHERE state IN ('done', 'bailed', 'failed_permanently') "
+            "ORDER BY updated_at DESC LIMIT 10"
         )
-        return {"success": True, "deleted": name}
+        return {
+            "success": True,
+            "recent_outcomes": [
+                {
+                    "id": r.get("id"),
+                    "state": r.get("state"),
+                    "last_result": r.get("encrypted__last_result"),
+                    "last_wake_at": r.get("last_wake_at"),
+                    "updated_at": r.get("updated_at"),
+                }
+                for r in rows
+            ],
+            "count": len(rows),
+        }
+
+    def _cancel(self, brief_id: Optional[str] = None, note: Optional[str] = None) -> Dict[str, Any]:
+        from utils.user_context import get_current_user_id
+
+        if not brief_id:
+            raise ValueError("brief_id is required for 'cancel'")
+        row = self.db.fetchone("SELECT * FROM briefs WHERE id = :id", {"id": brief_id})
+        if row is None:
+            raise ValueError(f"No brief with id {brief_id}")
+        now_iso = format_utc_iso(utc_now())
+        self.db.execute(
+            "UPDATE briefs SET state = 'cancelled', "
+            "encrypted__last_result = :note, updated_at = :now WHERE id = :id",
+            {"note": note or "cancelled by user/mira", "now": now_iso, "id": brief_id},
+        )
+        refresh_armed_marker(self.db, str(get_current_user_id()))
+        return {
+            "success": True,
+            "brief_id": brief_id,
+            "state": "cancelled",
+            "message": f"Brief {brief_id} cancelled. It will not wake again.",
+        }
+
+    def _report(
+        self,
+        brief_id: Optional[str] = None,
+        outcome: Optional[str] = None,
+        note: Optional[str] = None,
+        wake_in_seconds: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        from utils.user_context import get_current_user_id
+
+        if not brief_id:
+            raise ValueError("brief_id is required for 'report'")
+        if outcome not in ("fired", "false", "bailed"):
+            raise ValueError("outcome must be 'fired', 'false', or 'bailed'")
+        if note is not None and len(note) > _NOTE_MAX_CHARS:
+            raise ValueError(f"note exceeds {_NOTE_MAX_CHARS} characters (got {len(note)})")
+
+        row = self.db.fetchone("SELECT * FROM briefs WHERE id = :id", {"id": brief_id})
+        if row is None:
+            raise ValueError(f"No brief with id {brief_id}")
+        if row.get("state") != "armed":
+            raise ValueError(
+                f"Brief {brief_id} is '{row.get('state')}', not armed; refusing to report on it"
+            )
+
+        user_id = str(get_current_user_id())
+        now = utc_now()
+        now_iso = format_utc_iso(now)
+        base_interval = int(row.get("interval_seconds") or 600)
+
+        if outcome == "bailed":
+            self.db.execute(
+                "UPDATE briefs SET state = 'bailed', encrypted__last_result = :note, "
+                "last_wake_at = :now, updated_at = :now WHERE id = :id",
+                {"note": note or "bail_if held; brief is moot", "now": now_iso, "id": brief_id},
+            )
+            refresh_armed_marker(self.db, user_id)
+            return {
+                "success": True,
+                "brief_id": brief_id,
+                "state": "bailed",
+                "message": f"Brief {brief_id} bailed. Its exit note: {note or 'bail_if held'}",
+            }
+
+        if outcome == "fired":
+            if row.get("type") == "one-off":
+                self.db.execute(
+                    "UPDATE briefs SET state = 'done', encrypted__last_result = :note, "
+                    "last_wake_at = :now, updated_at = :now WHERE id = :id",
+                    {"note": note or "condition held; mission executed", "now": now_iso, "id": brief_id},
+                )
+                refresh_armed_marker(self.db, user_id)
+                return {
+                    "success": True,
+                    "brief_id": brief_id,
+                    "state": "done",
+                    "message": f"Brief {brief_id} fired and is complete.",
+                }
+            # scheduled: re-arm at the next daily occurrence, reset counters
+            next_wake = _next_daily_occurrence(row.get("schedule"))
+            self.db.execute(
+                "UPDATE briefs SET encrypted__last_result = :note, next_wake_at = :nw, "
+                "consecutive_false = 0, consecutive_failures = 0, last_wake_at = :now, "
+                "updated_at = :now WHERE id = :id",
+                {"note": note, "nw": next_wake, "now": now_iso, "id": brief_id},
+            )
+            refresh_armed_marker(self.db, user_id)
+            return {
+                "success": True,
+                "brief_id": brief_id,
+                "state": "armed",
+                "next_wake_at": next_wake,
+                "message": f"Brief {brief_id} fired; re-armed for {next_wake}.",
+            }
+
+        false_count = int(row.get("consecutive_false") or 0) + 1
+        if wake_in_seconds is not None:
+            if not isinstance(wake_in_seconds, int) or wake_in_seconds < _MIN_INTERVAL_SECONDS:
+                raise ValueError(
+                    f"wake_in_seconds must be an integer >= {_MIN_INTERVAL_SECONDS}, got: {wake_in_seconds!r}"
+                )
+            if wake_in_seconds > _max_rearm_seconds():
+                raise ValueError(
+                    f"wake_in_seconds exceeds the ceiling of {_max_rearm_seconds()} "
+                    f"seconds (config.heartbeat.max_interval_seconds); rejected, not clamped"
+                )
+            delay = wake_in_seconds
+        else:
+            delay = _clamped_interval(base_interval, false_count)
+        next_wake = format_utc_iso(now + timedelta(seconds=delay))
+        self.db.execute(
+            "UPDATE briefs SET encrypted__last_result = :note, next_wake_at = :nw, "
+            "consecutive_false = :cf, last_wake_at = :now, updated_at = :now WHERE id = :id",
+            {
+                "note": note or "condition did not hold",
+                "nw": next_wake,
+                "cf": false_count,
+                "now": now_iso,
+                "id": brief_id,
+            },
+        )
+        refresh_armed_marker(self.db, user_id)
+        return {
+            "success": True,
+            "brief_id": brief_id,
+            "state": "armed",
+            "next_wake_at": next_wake,
+            "consecutive_false": false_count,
+            "message": (
+                f"Brief {brief_id} re-armed for {next_wake} "
+                f"(decay step {false_count})."
+            ),
+        }
+
+
+
+def apply_run_failure(brief_ids: List[str], failure_note: str) -> List[Dict[str, Any]]:
+    """Advance the failure state machine for briefs whose agent run died
+    without reporting them (failed/timed out/capped/rejected).
+
+    Called by the HeartbeatAgent's on_completion with every carried brief
+    that received no valid report. Backoff is interval * 2^failures; at
+    max_failures the brief goes failed_permanently with an exit note.
+    """
+    from config.config_manager import config
+    from utils.user_context import get_current_user_id
+
+    from utils.userdata_manager import get_user_data_manager
+
+    user_id = str(get_current_user_id())
+    db = get_user_data_manager(user_id)
+    ensure_briefs_table(db)
+
+    max_failures = config.heartbeat.max_failures
+    now = utc_now()
+    now_iso = format_utc_iso(now)
+    results = []
+    for brief_id in brief_ids:
+        row = db.fetchone("SELECT * FROM briefs WHERE id = :id", {"id": brief_id})
+        if row is None or row.get("state") != "armed":
+            continue
+        failures = int(row.get("consecutive_failures") or 0) + 1
+        base_interval = int(row.get("interval_seconds") or 600)
+        if failures >= max_failures:
+            db.execute(
+                "UPDATE briefs SET state = 'failed_permanently', "
+                "encrypted__last_result = :note, consecutive_failures = :cf, "
+                "last_wake_at = :now, updated_at = :now WHERE id = :id",
+                {
+                    "note": f"{failure_note} (gave up after {failures} consecutive failed runs)",
+                    "cf": failures,
+                    "now": now_iso,
+                    "id": brief_id,
+                },
+            )
+            results.append({"brief_id": brief_id, "state": "failed_permanently"})
+        else:
+            delay = _clamped_interval(base_interval, failures)
+            next_wake = format_utc_iso(now + timedelta(seconds=delay))
+            db.execute(
+                "UPDATE briefs SET encrypted__last_result = :note, "
+                "consecutive_failures = :cf, next_wake_at = :nw, last_wake_at = :now, "
+                "updated_at = :now WHERE id = :id",
+                {
+                    "note": failure_note,
+                    "cf": failures,
+                    "nw": next_wake,
+                    "now": now_iso,
+                    "id": brief_id,
+                },
+            )
+            results.append({"brief_id": brief_id, "state": "armed", "next_wake_at": next_wake})
+    refresh_armed_marker(db, user_id)
+    return results

@@ -9,6 +9,24 @@
 : "${OS:?Error: OS must be set}"
 : "${MIRA_USER:?Error: MIRA_USER must be set}"
 
+# The context window and live-compaction trigger are facts about the chosen chat
+# endpoint, not literals: resolve the window from the endpoint's models list and
+# set compaction to 80% of it (deploy/lib/context_window_config.sh). An endpoint
+# that does not report the model's window — an air-gapped llama-server, an
+# Anthropic-dialect endpoint, any gateway whose list omits the field — falls back
+# to the app-side defaults with a warning: the install completes, and MIRA's
+# context-overflow remediation handles a window smaller than the value assumed.
+echo -ne "${DIM}${ARROW}${RESET} Resolving context window... "
+if resolve_context_window /opt/mira/app/venv/bin/python3 \
+        "${CONFIG_CHAT_ENDPOINT:-}" "${CONFIG_CHAT_MODEL:-}" "${CONFIG_CHAT_API_KEY:-}"; then
+    echo -e "${CHECKMARK} ${DIM}${CONTEXT_WINDOW_TOKENS} tokens, ${COMPACTION_TRIGGER_TOKENS} compaction trigger${RESET}"
+else
+    echo -e "${WARNING}"
+    print_warning "No context window reported (reason above); using ${CONTEXT_WINDOW_FALLBACK_TOKENS} tokens with an 80% compaction trigger."
+    CONTEXT_WINDOW_TOKENS="$CONTEXT_WINDOW_FALLBACK_TOKENS"
+    COMPACTION_TRIGGER_TOKENS=$(( CONTEXT_WINDOW_TOKENS * 8 / 10 ))
+fi
+
 # One mechanism for the install-time environment on every start path: the
 # systemd unit reads this file via EnvironmentFile, the no-systemd launcher
 # (Step 15b) and the container's s6 mira/run source it when present. Non-secret
@@ -23,6 +41,24 @@ SYSTEMONE_ENV_FILE="/opt/mira/systemone.env"
     # answer never reaches the installed instance.
     if [ -n "${CONFIG_TIMEZONE:-}" ]; then
         echo "MIRA_TIMEZONE=${CONFIG_TIMEZONE}"
+    fi
+    # The install's user-name choice, same mechanism: the app maps
+    # MIRA_LOCAL_SESSION_FIRST_NAME → SystemConfig.local_session_first_name,
+    # which create_local_session uses for the local account's first_name and
+    # orientation content. config.sh resolves "" to "Friend" so this always
+    # carries a concrete name; an upgraded install that predates the key keeps
+    # the app-side "Friend" default (the env var is simply absent).
+    if [ -n "${CONFIG_USER_NAME:-}" ]; then
+        echo "MIRA_LOCAL_SESSION_FIRST_NAME=${CONFIG_USER_NAME}"
+    fi
+    # The resolved context window and its 80% live-compaction trigger, same
+    # mechanism: the app maps MIRA_CONTEXT_WINDOW_TOKENS/MIRA_COMPACTION_TRIGGER_TOKENS
+    # onto ApiConfig.context_window_tokens/compaction_trigger_tokens
+    # (config/config_manager.py). Always written, fallback included, so the
+    # install's window is explicit rather than inherited from field defaults.
+    if [ -n "${CONTEXT_WINDOW_TOKENS:-}" ]; then
+        echo "MIRA_CONTEXT_WINDOW_TOKENS=${CONTEXT_WINDOW_TOKENS}"
+        echo "MIRA_COMPACTION_TRIGGER_TOKENS=${COMPACTION_TRIGGER_TOKENS}"
     fi
     if [ "${CONFIG_INJECTION_SCREEN}" = "yes" ]; then
         echo "MIRA_INJECTION_SCREEN_ENABLED=1"
@@ -65,36 +101,11 @@ if [ "${CONFIG_INSTALL_SYSTEMD}" = "yes" ] && [ "$OS" = "linux" ]; then
         PG_SERVICE=$(resolve_pg_unit || echo "postgresql.service")
         VALKEY_SERVICE=$(resolve_valkey_unit || echo "valkey.service")
 
-        sudo tee /etc/systemd/system/mira.service > /dev/null <<EOF
-[Unit]
-Description=MIRA - AI Assistant with Persistent Memory
-Documentation=https://github.com/taylorsatula/mira-OSS
-Requires=vault.service ${PG_SERVICE} ${VALKEY_SERVICE}
-After=vault.service ${PG_SERVICE} ${VALKEY_SERVICE} vault-unseal.service
-ConditionPathExists=/opt/mira/app/main.py
-
-[Service]
-Type=simple
-User=$MIRA_USER
-Group=$MIRA_GROUP
-WorkingDirectory=/opt/mira/app
-EnvironmentFile=/opt/mira/systemone.env
-Environment="VAULT_ADDR=http://127.0.0.1:8200"
-Environment="VAULT_ROLE_ID=$VAULT_ROLE_ID"
-Environment="VAULT_SECRET_ID=$VAULT_SECRET_ID"
-Environment="MIRA_LOG_DIR=/opt/mira/logs"
-ExecStart=/opt/mira/app/venv/bin/python3 /opt/mira/app/main.py
-Restart=on-failure
-RestartSec=10
-TimeoutStartSec=60
-TimeoutStopSec=30
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=mira
-
-[Install]
-WantedBy=multi-user.target
-EOF
+        MIRA_UNIT_TMP="$(mktemp)"
+        render_mira_unit "$MIRA_USER" "$MIRA_GROUP" "$VAULT_ROLE_ID" "$VAULT_SECRET_ID" \
+            "$PG_SERVICE" "$VALKEY_SERVICE" > "$MIRA_UNIT_TMP"
+        install_host_file "$MIRA_UNIT_TMP" "$MIRA_UNIT_PATH" 644
+        rm -f "$MIRA_UNIT_TMP"
         echo -e "${CHECKMARK}"
 
         # Reload systemd and enable service
@@ -267,25 +278,15 @@ EOF
 fi
 
 # The `mira` command: the deployed TUI chat client on its own venv
-# (python.sh Step 5b), runnable from any directory — PYTHONPATH puts the
-# tui/ package inside /opt/mira/app on sys.path so the user's cwd
-# does not matter.
-print_header "Step 15d: Terminal Chat Command (/usr/local/bin/mira)"
-MIRA_BIN=/usr/local/bin/mira
-echo -ne "${DIM}${ARROW}${RESET} Writing $MIRA_BIN... "
-sudo tee "$MIRA_BIN" >/dev/null <<'MIRA_CLI'
-#!/bin/sh
-# MIRA terminal chat client — deployed by finalize.sh. Talk to this
-# instance from any directory: `mira` (first run: mira --login --base-url
-# http://localhost:1993 --chat).
-export PYTHONPATH="/opt/mira/app${PYTHONPATH:+:$PYTHONPATH}"
-# -P: `python3 -m` prepends the CURRENT DIRECTORY to sys.path ahead of
-# PYTHONPATH, so `mira` run from inside a mira checkout silently resolved
-# tui/ and utils/ (and read the checkout's VERSION) instead of the installed
-# tree. -P suppresses that prepend; the install tree wins regardless of cwd.
-exec /opt/mira/tui-venv/bin/python3 -P -m tui "$@"
-MIRA_CLI
-sudo chmod 755 "$MIRA_BIN"
+# (python.sh Step 5b), runnable from any directory. The wrapper's content is
+# deploy/lib/host_artifacts.sh:render_mira_cli — deploy/update.sh rewrites it
+# from the same generator on every update.
+print_header "Step 15d: Terminal Chat Command (${MIRA_CLI_PATH})"
+echo -ne "${DIM}${ARROW}${RESET} Writing ${MIRA_CLI_PATH}... "
+MIRA_CLI_TMP="$(mktemp)"
+render_mira_cli > "$MIRA_CLI_TMP"
+install_host_file "$MIRA_CLI_TMP" "$MIRA_CLI_PATH"
+rm -f "$MIRA_CLI_TMP"
 echo -e "${CHECKMARK}"
 
 # Write one-time credential dump to user's home directory
@@ -480,7 +481,7 @@ echo -e "  ${CYAN}→${RESET} Chat from any terminal: ${BOLD}mira${RESET} (first
 if [ "${CONFIG_INSTALL_SYSTEMD}" = "yes" ] && [ "$OS" = "linux" ]; then
     if [[ "${STATUS_MIRA_SERVICE}" == *"Running"* ]]; then
         echo -e "  ${CYAN}→${RESET} MIRA is running at: ${BOLD}http://localhost:1993${RESET}"
-        echo -e "  ${CYAN}→${RESET} Open the web UI: ${BOLD}http://localhost:1993/chat${RESET}"
+        echo -e "  ${CYAN}→${RESET} Open the web UI: ${BOLD}http://localhost:1993/${RESET}"
         echo -e "  ${CYAN}→${RESET} Check status: ${BOLD}systemctl status mira${RESET}"
         echo -e "  ${CYAN}→${RESET} View logs: ${BOLD}journalctl -u mira -f${RESET}"
         echo -e "  ${CYAN}→${RESET} Stop MIRA: ${BOLD}sudo systemctl stop mira${RESET}"
@@ -490,7 +491,7 @@ if [ "${CONFIG_INSTALL_SYSTEMD}" = "yes" ] && [ "$OS" = "linux" ]; then
         echo -e "  ${CYAN}→${RESET} Try starting: ${BOLD}sudo systemctl start mira${RESET}"
     else
         echo -e "  ${CYAN}→${RESET} Start MIRA: ${BOLD}sudo systemctl start mira${RESET}"
-        echo -e "  ${CYAN}→${RESET} Open the web UI: ${BOLD}http://localhost:1993/chat${RESET}"
+        echo -e "  ${CYAN}→${RESET} Open the web UI: ${BOLD}http://localhost:1993/${RESET}"
         echo -e "  ${CYAN}→${RESET} View logs: ${BOLD}journalctl -u mira -f${RESET}"
     fi
     echo ""
@@ -500,11 +501,11 @@ else
         # No systemd unit exists (user opted out or install failed), so the
         # Step 15b launcher written above is the start path.
         echo -e "  ${CYAN}→${RESET} Start MIRA: ${BOLD}/opt/mira/app/run.sh${RESET}"
-        echo -e "  ${CYAN}→${RESET} Open the web UI: ${BOLD}http://localhost:1993/chat${RESET}"
+        echo -e "  ${CYAN}→${RESET} Open the web UI: ${BOLD}http://localhost:1993/${RESET}"
         echo -e "  ${CYAN}→${RESET} After a reboot, unseal Vault first: ${BOLD}/opt/vault/unseal.sh${RESET}"
     else
         echo -e "  ${CYAN}→${RESET} MIRA runs as a LaunchAgent: ${BOLD}com.mira.app${RESET} (starts at login)"
-        echo -e "  ${CYAN}→${RESET} Open the web UI: ${BOLD}http://localhost:1993/chat${RESET}"
+        echo -e "  ${CYAN}→${RESET} Open the web UI: ${BOLD}http://localhost:1993/${RESET}"
         echo -e "  ${CYAN}→${RESET} Status: ${BOLD}launchctl print gui/$(id -u)/com.mira.app${RESET}"
         echo -e "  ${CYAN}→${RESET} Logs: ${BOLD}tail -f /opt/mira/logs/mira-launchd.log${RESET}"
         echo -e "  ${CYAN}→${RESET} Stop: ${BOLD}launchctl bootout gui/$(id -u)/com.mira.app${RESET}"

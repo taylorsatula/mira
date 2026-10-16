@@ -16,25 +16,18 @@ from cns.core.continuum import Continuum
 from cns.core.state import ContinuumState
 from cns.core.message import Message
 from clients.postgres_client import PostgresClient
-from utils.timezone_utils import utc_now, format_utc_iso
+from utils.timezone_utils import utc_now, format_utc_iso, parse_utc_time_string
 from utils.user_context import get_current_segment_id, set_current_segment_id
 
 logger = logging.getLogger(__name__)
 
-# How long a 'collapsing' claim stays exclusive before it is considered
-# crashed/abandoned and may be re-claimed or re-swept (crash recovery: a
-# process death between claim and save must not strand the segment).
-# Shared by SegmentCollapseHandler's claim UPDATE and the admin timeout sweep
-# below so the two arms can never disagree on the bound.
+# 'collapsing' claim exclusion window: past it the claim is presumed crashed
+# and re-claimable — a process death between claim and save must not strand
+# the segment.
 COLLAPSE_CLAIM_STALE_MINUTES = 10
 
-# Content-caused extraction failures before a collapsed segment is abandoned
-# (excluded) by the extraction sweep. Only failures caused by the segment's
-# own data consume this budget — infrastructure/LLM outages do not
-# (ExtractionOrchestrator.extract_unprocessed_segments classifies failures and
-# counts only content-caused ones). When the budget is exhausted the sweep
-# writes an 'extraction_abandoned' marker on the boundary message so the
-# exclusion is visible to operators instead of silent.
+# Only content-caused failures consume the abandon budget (infrastructure/LLM
+# outages do not); exhaustion writes a visible 'extraction_abandoned' marker.
 EXTRACTION_MAX_CONTENT_FAILURES = 3
 
 
@@ -82,7 +75,6 @@ class IncrementSegmentTurnResult(NamedTuple):
     segment_id: str
 
 
-# Module-level singleton instance
 _continuum_repo_instance: ContinuumRepository | None = None
 
 
@@ -134,7 +126,6 @@ class ContinuumRepository:
         try:
             db = self.get_user_db_client(user_id)
             
-            # Get most recent continuum
             existing = db.execute_query(
                 "SELECT * FROM continuums ORDER BY created_at DESC LIMIT 1"
             )
@@ -148,7 +139,6 @@ class ContinuumRepository:
             if isinstance(metadata, str):
                 metadata = json.loads(metadata) if metadata else {}
             
-            # Convert asyncpg UUID to standard UUID
             from uuid import UUID
             continuum_id = UUID(str(row['id'])) if not isinstance(row['id'], UUID) else row['id']
             
@@ -158,7 +148,6 @@ class ContinuumRepository:
                 metadata=metadata
             )
             
-            # Create continuum
             continuum = Continuum(state)
             
             logger.debug(f"Retrieved existing continuum {continuum.id} for user {user_id}")
@@ -178,10 +167,8 @@ class ContinuumRepository:
             New continuum instance
         """
         try:
-            # Create new continuum
             continuum = Continuum.create_new(user_id)
             
-            # Persist to database
             now = utc_now()
             db = self.get_user_db_client(user_id)
             db.execute_query(
@@ -217,33 +204,27 @@ class ContinuumRepository:
             user_id: User ID
         """
         try:
-            # Additional validation to prevent empty messages from being saved
             if isinstance(message.content, str) and not message.content.strip():
                 logger.error(f"Blocking empty {message.role} message for continuum {continuum_id}")
                 raise ValueError(f"Cannot save empty {message.role} message to database")
 
             db = self.get_user_db_client(user_id)
 
-            # Convert continuum_id to UUID if it's a string
             if isinstance(continuum_id, str):
                 from uuid import UUID as uuid_type
                 continuum_id = uuid_type(continuum_id)
 
-            # Check if this is a real conversation message (not segment/system notification)
             is_real_message = not (
                 message.metadata.get('is_segment_boundary') or
                 message.metadata.get('system_notification')
             )
 
-            # Ensure active segment exists if this is a real message
             if is_real_message:
                 self._ensure_active_segment(continuum_id, user_id, message.created_at, db)
 
-            # Extract segment embedding if this is a segment boundary with embedding
             segment_embedding_value = None
             if message.metadata.get('is_segment_boundary') and message.metadata.get('segment_embedding_value') is not None:
                 embedding_list = message.metadata['segment_embedding_value']
-                # Format as PostgreSQL vector: '[0.1, 0.2, ...]'
                 segment_embedding_value = '[' + ','.join(str(x) for x in embedding_list) + ']'
 
             # Stamp the content-type identity tag at write time so reloads
@@ -252,10 +233,8 @@ class ContinuumRepository:
             # returns a copy, so the in-memory message is untouched.
             content_type = "json" if not isinstance(message.content, str) else "text"
 
-            # Get base message tuple
             base_tuple = message.with_metadata(content_type=content_type).to_db_tuple(continuum_id, user_id)
 
-            # Upsert message with segment embedding
             # ON CONFLICT handles updates to existing messages (e.g., collapsed segment sentinels)
             db.execute_query(
                 """
@@ -272,8 +251,7 @@ class ContinuumRepository:
             )
 
             # Track user activity day (upstream activity tracking for vacation-proof scoring)
-            # Heartbeat stimuli are machine-sourced, not user activity.
-            if message.role == "user" and message.metadata.get("heartbeat") != "true":
+            if message.role == "user":
                 try:
                     from utils.user_activity import increment_user_activity_day
                     logger.info(f"[SINGLE] Attempting to increment activity day for user {user_id}")
@@ -290,10 +268,18 @@ class ContinuumRepository:
 
     def _ensure_active_segment(self, continuum_id: UUID, user_id: str, current_message_time: datetime, db: PostgresClient) -> None:
         """
-        Ensure active segment exists, creating one when the segment's first
-        real message is saved.
+        Ensure a live segment sentinel exists, creating one when the segment's
+        first real message is saved.
 
-        The sentinel is created whenever no active sentinel exists — which
+        "Live" means status 'active' OR 'paused' — a paused segment is still
+        the current segment (find_active_segment's contract), not the absence
+        of one. Saving while the segment sits paused must reuse that sentinel:
+        idx_messages_live_segment_unique admits exactly one live sentinel per
+        continuum, and minting a second one bricks every later turn entry
+        (increment_segment_turn resumes both rows to 'active' and the index
+        rejects the second).
+
+        The sentinel is created whenever no live sentinel exists — which
         includes the segment's first real message — matching the turn-1
         initialization of create_segment_boundary_sentinel. The INSERT runs
         on the autocommitted connection, so it lands in a separate commit
@@ -305,56 +291,33 @@ class ContinuumRepository:
             current_message_time: Timestamp of message being saved
             db: Database client
         """
-        # Check if active segment already exists
-        active_segment_query = """
+        live_segment_query = """
             SELECT * FROM messages
             WHERE continuum_id = %s
                 AND metadata->>'is_segment_boundary' = 'true'
-                AND metadata->>'status' = 'active'
-            ORDER BY created_at DESC
+                AND metadata->>'status' IN ('active', 'paused')
+            ORDER BY created_at DESC, id DESC
             LIMIT 1
         """
-        active_segments = db.execute_query(active_segment_query, (continuum_id,))
+        active_segments = db.execute_query(live_segment_query, (continuum_id,))
 
         if not active_segments:
-            # No active segment - create one for this segment's first message
             # This ensures segment exists from turn 1, enabling proper turn counting
 
-            # The new segment's messages start after everything already claimed
-            # by an existing sentinel: after the last collapsed segment's end,
-            # and after any paused/collapsing sentinel's start (a sentinel whose
-            # segment is still open in the DB sense — paused, or mid-collapse —
-            # owns every message created after it; a wake turn that makes a new
-            # segment while another collapse is in flight must not backdate
-            # into those messages).
-            boundary_row = db.execute_query("""
-                SELECT
-                    (SELECT MAX((metadata->>'segment_end_time')::timestamptz)
-                     FROM messages
-                     WHERE continuum_id = %s
-                         AND metadata->>'is_segment_boundary' = 'true'
-                         AND metadata->>'status' = 'collapsed'
-                    ) AS last_collapsed_end,
-                    (SELECT MAX(created_at)
-                     FROM messages
-                     WHERE continuum_id = %s
-                         AND metadata->>'is_segment_boundary' = 'true'
-                         AND metadata->>'status' IN ('paused', 'collapsing')
-                    ) AS last_open_sentinel
-            """, (continuum_id, continuum_id))
+            last_segment_query = """
+                SELECT metadata->>'segment_end_time' as segment_end_time
+                FROM messages
+                WHERE continuum_id = %s
+                    AND metadata->>'is_segment_boundary' = 'true'
+                    AND metadata->>'status' = 'collapsed'
+                ORDER BY created_at DESC
+                LIMIT 1
+            """
+            last_segment_row = db.execute_query(last_segment_query, (continuum_id,))
 
-            boundary = None
-            if boundary_row:
-                for value in (
-                    boundary_row[0].get('last_collapsed_end'),
-                    boundary_row[0].get('last_open_sentinel'),
-                ):
-                    if value is not None and (boundary is None or value > boundary):
-                        boundary = value
+            if last_segment_row and last_segment_row[0].get('segment_end_time'):
+                last_segment_end = parse_utc_time_string(last_segment_row[0]['segment_end_time'])
 
-            # Messages belonging to the new segment are the first ones after the
-            # boundary — or, with no prior segments, the first ones ever.
-            if boundary is not None:
                 first_message_query = """
                     SELECT created_at FROM messages
                     WHERE continuum_id = %s
@@ -364,9 +327,8 @@ class ContinuumRepository:
                     ORDER BY created_at ASC
                     LIMIT 1
                 """
-                first_msg_row = db.execute_query(first_message_query, (continuum_id, boundary))
+                first_msg_row = db.execute_query(first_message_query, (continuum_id, last_segment_end))
             else:
-                # No previous segments - this may be the absolute first message
                 first_message_query = """
                     SELECT created_at FROM messages
                     WHERE continuum_id = %s
@@ -377,10 +339,8 @@ class ContinuumRepository:
                 """
                 first_msg_row = db.execute_query(first_message_query, (continuum_id,))
 
-            # Use first existing message time, or current message time if this IS the first message
             first_message_time = first_msg_row[0]['created_at'] if first_msg_row else current_message_time
 
-            # Create segment boundary sentinel (initializes segment_turn_count to 1)
             from cns.services.segment_helpers import create_segment_boundary_sentinel
 
             # The segment_id was allocated at API entry by increment_segment_turn
@@ -409,7 +369,7 @@ class ContinuumRepository:
             )
 
             # Direct INSERT with conflict on the unique partial index
-            # (idx_messages_active_segment_unique). If a concurrent call already
+            # (idx_messages_live_segment_unique). If a concurrent call already
             # created an active sentinel for this continuum, DO NOTHING — the
             # race loser silently no-ops instead of creating a duplicate.
             # Content-type tag stamped like every other write path so the
@@ -421,13 +381,21 @@ class ContinuumRepository:
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (continuum_id)
                     WHERE metadata->>'is_segment_boundary' = 'true'
-                      AND metadata->>'status' = 'active'
+                      AND metadata->>'status' IN ('active', 'paused')
                 DO NOTHING
                 """,
                 base_tuple
             )
 
             logger.info(f"Created segment boundary sentinel for continuum {continuum_id}")
+        else:
+            # A live (possibly paused) sentinel exists — reuse it, never mint
+            # a second one. Align the contextvar so later segment-scoped work
+            # names the segment that actually exists. Rows are plain dicts
+            # here (dict_row); metadata arrives parsed as a nested dict.
+            existing_id = active_segments[0]['metadata'].get('segment_id')
+            if existing_id and existing_id != get_current_segment_id():
+                set_current_segment_id(existing_id)
     
     def save_messages_batch(self, messages: list[Message], continuum_id: str | UUID, user_id: str) -> None:
         """
@@ -455,7 +423,6 @@ class ContinuumRepository:
             return
 
         try:
-            # Additional validation to prevent empty messages from being saved
             for message in messages:
                 if isinstance(message.content, str) and not message.content.strip():
                     logger.error(f"Blocking empty {message.role} message for continuum {continuum_id}")
@@ -463,12 +430,10 @@ class ContinuumRepository:
 
             db = self.get_user_db_client(user_id)
 
-            # Convert continuum_id to UUID if it's a string
             if isinstance(continuum_id, str):
                 from uuid import UUID as uuid_type
                 continuum_id = uuid_type(continuum_id)
 
-            # Check if any messages are real conversation messages
             real_messages = [
                 msg for msg in messages
                 if not (
@@ -477,9 +442,7 @@ class ContinuumRepository:
                 )
             ]
 
-            # Ensure active segment exists if we have real messages
             if real_messages:
-                # Use the earliest real message timestamp
                 earliest_timestamp = min(msg.created_at for msg in real_messages)
                 self._ensure_active_segment(continuum_id, user_id, earliest_timestamp, db)
                 logger.debug(f"Checked segment boundary for batch save with {len(real_messages)} real messages")
@@ -490,15 +453,12 @@ class ContinuumRepository:
             insert_operations: list[tuple[str, tuple[object, ...]]] = []
             has_user_message = False
             for message in messages:
-                # Extract segment embedding if this is a segment boundary with embedding
                 segment_embedding_value = None
                 if message.metadata.get('is_segment_boundary') and message.metadata.get('segment_embedding_value') is not None:
                     embedding_list = message.metadata['segment_embedding_value']
-                    # Format as PostgreSQL vector: '[0.1, 0.2, ...]'
                     segment_embedding_value = '[' + ','.join(str(x) for x in embedding_list) + ']'
 
-                # Stamp the content-type identity tag (see save_message) and
-                # get the base message tuple
+                # Stamp the content-type identity tag (see save_message)
                 content_type = "json" if not isinstance(message.content, str) else "text"
                 base_tuple = message.with_metadata(content_type=content_type).to_db_tuple(continuum_id, user_id)
 
@@ -509,13 +469,11 @@ class ContinuumRepository:
                     """,
                     base_tuple + (segment_embedding_value,)
                 ))
-                # Heartbeat stimuli are machine-sourced, not user activity.
-                if message.role == "user" and message.metadata.get("heartbeat") != "true":
+                if message.role == "user":
                     has_user_message = True
 
             db.execute_transaction(insert_operations)
 
-            # Track user activity day if batch contained user message
             if has_user_message:
                 try:
                     from utils.user_activity import increment_user_activity_day
@@ -552,10 +510,9 @@ class ContinuumRepository:
                     metadata = {}
             metadata = metadata or {}
 
-            # Reconstitute content by its stored identity tag, never by shape.
-            # A plain-text user message that happens to be valid JSON must
-            # reload as plain text; rows written before the tag existed carry
-            # no tag and are treated as plain text.
+            # Reconstitute by stored identity tag, never by shape: a plain-text
+            # message that happens to be valid JSON must reload as plain text.
+            # Rows written before the tag existed carry none and stay plain text.
             content = row.get("content")
             if metadata.get("content_type") == "json" and isinstance(content, str):
                 try:
@@ -565,7 +522,6 @@ class ContinuumRepository:
                         f"Message {canonical_id} tagged as JSON content failed to parse; keeping raw string"
                     )
 
-            # Read tool_call_id/is_error from dedicated columns
             tool_call_id = row.get("tool_call_id")
             is_error = row.get("is_error", False)
 
@@ -620,13 +576,10 @@ class ContinuumRepository:
         """
         db = self.get_user_db_client(user_id)
         
-        # Build query with metadata filters
         where_conditions = ["continuum_id = %s"]
         params = [continuum_id]
         
-        # Add metadata conditions
         for key, value in metadata_filters.items():
-            # Handle boolean values properly
             if isinstance(value, bool):
                 value = 'true' if value else 'false'
             where_conditions.append(f"metadata->>'{key}' = %s")
@@ -644,49 +597,10 @@ class ContinuumRepository:
 
         message_rows = db.execute_query(query, tuple(params))
 
-        # Reverse if we queried DESC to get chronological order
         if order_desc and len(message_rows) > 1:
             message_rows.reverse()
 
         return self._parse_message_rows(message_rows)
-
-    def load_tool_result_by_id(
-        self,
-        user_id: str,
-        session_id: str,
-        tool_result_id: str,
-    ) -> str | None:
-        """Load raw tool-result text by its session-scoped retrieval ID."""
-        try:
-            message_id = UUID(tool_result_id.rsplit("_", 1)[1])
-        except (IndexError, ValueError) as exc:
-            raise ValueError("Malformed tool result identifier") from exc
-
-        db = self.get_user_db_client(user_id)
-        rows = db.execute_query(
-            """
-            SELECT content
-            FROM messages
-            WHERE id = %s
-              AND user_id = %s
-              AND role = 'tool'
-              AND metadata->>'tool_result_session_id' = %s
-              AND metadata->>'tool_result_id' = %s
-            """,
-            (message_id, user_id, session_id, tool_result_id),
-        )
-        if len(rows) > 1:
-            raise RuntimeError(
-                f"Ambiguous tool result ID in session {session_id}: {tool_result_id}"
-            )
-        if not rows:
-            return None
-        content = rows[0].get("content")
-        if not isinstance(content, str):
-            raise RuntimeError(
-                f"Tool result {tool_result_id} does not contain persisted text"
-            )
-        return content
 
     def get_history(
         self,
@@ -719,39 +633,13 @@ class ContinuumRepository:
         """
         db = self.get_user_db_client(user_id)
         
-        # Build query with optional date filtering
         where_conditions = ["user_id = %s"]
         params = [user_id]
 
-        # Filter by message type
         if message_type == "all":
-            # Include all messages, no additional filter
             pass
         else:
-            # Default to regular messages (exclude system notifications and
-            # keepsleeping heartbeat turns; breakout heartbeat turns are real
-            # conversation the user must be able to read after the fact)
             where_conditions.append("COALESCE(metadata->>'system_notification', 'false') != 'true'")
-            where_conditions.append(
-                "NOT ("
-                "COALESCE(metadata->>'heartbeat', 'false') = 'true' "
-                "AND COALESCE(metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'"
-                ")"
-            )
-            # Keepsleeping-turn exclusion, de-correlated on purpose: turn_id is a
-            # per-turn UUID, so equality alone identifies the same turn and the
-            # old `other.continuum_id = messages.continuum_id` predicate was pure
-            # correlation — it forced a re-scan of `messages` per candidate row
-            # (hundreds of loops × ~10 ms seq scan ≈ 6 s per history page on a
-            # ~16k-row table). NOT EXISTS probes the partial index
-            # idx_messages_keepsleeping_turn_id instead.
-            where_conditions.append(
-                "(metadata->>'turn_id' IS NULL OR NOT EXISTS ("
-                "SELECT 1 FROM messages other "
-                "WHERE other.metadata->>'turn_id' = messages.metadata->>'turn_id' "
-                "AND other.metadata->>'heartbeat' = 'true' "
-                "AND COALESCE(other.metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'))"
-            )
         
         if start_date:
             where_conditions.append("created_at >= %s")
@@ -766,7 +654,6 @@ class ContinuumRepository:
             where_conditions.append("(created_at, id) < (%s, %s)")
             params.extend([before_created_at, before_id])
         
-        # Get messages with pagination
         query = f"""
             SELECT * FROM messages 
             WHERE {' AND '.join(where_conditions)}
@@ -777,7 +664,6 @@ class ContinuumRepository:
         
         message_rows = db.execute_query(query, tuple(params))
         
-        # Check if there are more results
         has_more = len(message_rows) > limit
         if has_more:
             message_rows = message_rows[:limit]  # Drop the lookahead row
@@ -824,9 +710,6 @@ class ContinuumRepository:
             (json.dumps(continuum._state.metadata), continuum.id)
         )
 
-    # =========================================================================
-    # Segment Query Methods
-    # =========================================================================
 
     def find_active_segment(self, continuum_id: str | UUID, user_id: str) -> Message | None:
         """
@@ -867,8 +750,9 @@ class ContinuumRepository:
         Called at API entry point when a real user message arrives.
         This is the authoritative source for segment turn count.
 
-        If the segment is paused, atomically resumes it to 'active' —
-        the timeout clock restarts from this message.
+        If the segment is paused, atomically resumes it to 'active'. The
+        request lock keeps the timeout sweep from collapsing it while this
+        turn runs.
 
         For continuing segments the sentinel already exists in the DB, so we
         read its segment_id from the RETURNING clause. For new segments we
@@ -891,11 +775,21 @@ class ContinuumRepository:
         # Atomically increment turn count, ensure status is 'active', and stamp
         # last_turn_at. Matches both 'active' and 'paused' segments — a paused
         # segment is auto-resumed when the user sends a message.
-        # last_turn_at closes a race window: without it, the timeout service can
-        # see the reactivated segment and compute inactivity from the last
-        # *committed* message (which may be hours old). The stamp records fresh
-        # activity before the new message is committed via uow.commit().
+        # last_turn_at records fresh activity at message arrival, before the
+        # turn's messages commit via uow.commit(). The timeout service's lock
+        # probe defers live turns (cns/services/segment_timeout_service.py).
+        # If a turn dies without committing, this arrival time remains
+        # available as crash grace after its lock expires, even when committed
+        # messages are older.
         now_iso = format_utc_iso(utc_now())
+        # Single-row update pinned by subquery: exactly one live sentinel
+        # (active or paused) exists per continuum — idx_messages_live_segment_unique
+        # enforces it — so the subquery's deterministic pick (created_at DESC,
+        # id DESC tiebreak; backfilled first-message timestamps can tie) must
+        # resolve to that sentinel. A multi-row UPDATE matching both an active
+        # and a paused row would flip both to 'active' and violate the index —
+        # the 2026-10-10 lockout. No rows returned means no live sentinel:
+        # allocate a fresh id in memory (below).
         query = """
             UPDATE messages
             SET metadata = jsonb_set(
@@ -903,9 +797,14 @@ class ContinuumRepository:
                 '{segment_turn_count}',
                 to_jsonb((metadata->>'segment_turn_count')::int + 1)
             ) || jsonb_build_object('status', 'active', 'last_turn_at', %s::text)
-            WHERE continuum_id = %s
-                AND metadata->>'is_segment_boundary' = 'true'
-                AND metadata->>'status' IN ('active', 'paused')
+            WHERE id = (
+                SELECT id FROM messages
+                WHERE continuum_id = %s
+                    AND metadata->>'is_segment_boundary' = 'true'
+                    AND metadata->>'status' IN ('active', 'paused')
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+            )
             RETURNING (metadata->>'segment_turn_count')::int as turn_count,
                       metadata->>'segment_id' as segment_id
         """
@@ -925,73 +824,6 @@ class ContinuumRepository:
         new_segment_id = str(uuid4())
         set_current_segment_id(new_segment_id)
         return IncrementSegmentTurnResult(1, new_segment_id)
-
-    def set_heartbeat_wake_at(self, continuum_id: str | UUID, user_id: str, wake_at: str) -> bool:
-        """
-        Stamp the next heartbeat wake time on the active segment sentinel.
-
-        The heartbeat service calls this after every confirm: keepsleeping
-        stamps ``now + requested delay`` (or the default interval), breakout
-        stamps ``now + default interval``. Two consumers read the stamp:
-        the heartbeat dispatcher skips users whose wake time is in the future,
-        and the segment timeout service defers collapse until wake_at plus a
-        grace window so a long sleep never collapses the session out from
-        under MIRA.
-
-        A stale stamp is inert: both consumers only honor a future timestamp,
-        so no cleanup pass is needed when MIRA breaks out or the heartbeat is
-        disabled.
-
-        Args:
-            continuum_id: Continuum ID
-            user_id: User ID
-            wake_at: UTC ISO timestamp (format_utc_iso) of the next wake
-
-        Returns:
-            True if an active segment sentinel was stamped, False if none exists
-        """
-        db = self.get_user_db_client(user_id)
-
-        query = """
-            UPDATE messages
-            SET metadata = jsonb_set(metadata, '{heartbeat_wake_at}', to_jsonb(%s::text))
-            WHERE continuum_id = %s
-                AND metadata->>'is_segment_boundary' = 'true'
-                AND metadata->>'status' = 'active'
-            RETURNING id
-        """
-        rows = db.execute_returning(query, (wake_at, str(continuum_id)))
-        return bool(rows)
-
-    def set_heartbeat_retry_at(self, continuum_id: str | UUID, user_id: str, retry_at: str) -> bool:
-        """Stamp the heartbeat retry backoff on the active segment sentinel.
-
-        Called after a FAILED heartbeat turn. The backoff deliberately lives on
-        its own metadata key, not heartbeat_wake_at: the dispatcher honors both
-        stamps for pacing, but a failed turn is not a sleep commitment — it
-        must never re-arm the wake schedule as if MIRA had asked to keep
-        sleeping.
-
-        Args:
-            continuum_id: Continuum ID
-            user_id: User ID
-            retry_at: UTC ISO timestamp (format_utc_iso) of the next retry
-
-        Returns:
-            True if an active segment sentinel was stamped, False if none exists
-        """
-        db = self.get_user_db_client(user_id)
-
-        query = """
-            UPDATE messages
-            SET metadata = jsonb_set(metadata, '{heartbeat_retry_at}', to_jsonb(%s::text))
-            WHERE continuum_id = %s
-                AND metadata->>'is_segment_boundary' = 'true'
-                AND metadata->>'status' = 'active'
-            RETURNING id
-        """
-        rows = db.execute_returning(query, (retry_at, str(continuum_id)))
-        return bool(rows)
 
     def pause_segment(self, continuum_id: str | UUID, user_id: str) -> bool:
         """
@@ -1083,7 +915,6 @@ class ContinuumRepository:
 
         rows = db.execute_query(query, (str(continuum_id), limit))
 
-        # Reverse to get chronological order (oldest first)
         if rows:
             rows.reverse()
 
@@ -1260,52 +1091,6 @@ class ContinuumRepository:
                         row[key] = str(value)
             return rows
 
-    def find_wake_cycle_sentinels_admin(self) -> list[ActiveSegmentRow]:
-        """
-        Find each active user's newest segment sentinel, any status, for the
-        heartbeat wake dispatcher.
-
-        The wake cycle outlives segments: a user whose newest sentinel is
-        collapsed still has a wake obligation (its heartbeat_wake_at stamp
-        survives the collapse in the sentinel metadata), and a wake that
-        fires with no open segment makes a new one. A newest sentinel in
-        'collapsing' state means a collapse is in flight — the dispatcher
-        skips the user this pass (the row is still returned; the service
-        loop decides) so the wake never lands mid-collapse.
-
-        DISTINCT ON gives one row per user — the newest sentinel — joined
-        against `users` with `is_active = TRUE` like the sweep's query.
-
-        Returns:
-            List of dicts with sentinel data (id, continuum_id, user_id,
-            metadata, created_at), one per active user.
-        """
-        from utils.database_session_manager import get_shared_session_manager
-
-        session_manager = get_shared_session_manager()
-
-        with session_manager.get_admin_session() as session:
-            rows = session.execute_query("""
-                SELECT DISTINCT ON (messages.user_id)
-                    messages.id,
-                    messages.continuum_id,
-                    messages.user_id,
-                    messages.metadata,
-                    messages.created_at
-                FROM messages
-                JOIN users ON users.id = messages.user_id
-                WHERE messages.metadata->>'is_segment_boundary' = 'true'
-                    AND users.is_active = TRUE
-                ORDER BY messages.user_id, messages.created_at DESC
-            """)
-
-            # Normalize UUID objects to strings at boundary (database driver returns UUID objects)
-            for row in rows:
-                for key, value in row.items():
-                    if isinstance(value, UUID):
-                        row[key] = str(value)
-            return rows
-
     def load_segment_messages(
         self,
         continuum_id: str | UUID,
@@ -1321,9 +1106,8 @@ class ContinuumRepository:
             sentinel_time: Creation time of segment sentinel
 
         Returns:
-            List of messages in chronological order (excludes boundaries,
-            system notifications, and keepsleeping heartbeat turns; breakout
-            heartbeat turns are real conversation and stay in context)
+            List of messages in chronological order (excludes boundaries
+            and system notifications)
         """
         db = self.get_user_db_client(user_id)
 
@@ -1333,23 +1117,6 @@ class ContinuumRepository:
                 AND created_at >= %s
                 AND COALESCE(metadata->>'is_segment_boundary', 'false') = 'false'
                 AND COALESCE(metadata->>'system_notification', 'false') = 'false'
-                AND NOT (
-                    COALESCE(metadata->>'heartbeat', 'false') = 'true'
-                    AND COALESCE(metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'
-                )
-                AND (
-                    metadata->>'turn_id' IS NULL
-                    OR NOT EXISTS (
-                        -- turn_id is a per-turn UUID: equality alone identifies the
-                        -- turn, and avoiding the continuum_id correlation keeps this
-                        -- an index probe (idx_messages_keepsleeping_turn_id) instead
-                        -- of a per-row re-scan of messages.
-                        SELECT 1 FROM messages other
-                        WHERE other.metadata->>'turn_id' = messages.metadata->>'turn_id'
-                            AND other.metadata->>'heartbeat' = 'true'
-                            AND COALESCE(other.metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'
-                    )
-                )
             ORDER BY created_at ASC
         """
 
@@ -1366,9 +1133,8 @@ class ContinuumRepository:
         """
         Load DB-backed ordinary messages for live active-context compaction.
 
-        This query intentionally excludes segment boundaries, system
-        notifications, and any compaction synopsis scaffolding. It returns the
-        raw persisted messages in chronological order.
+        Excludes segment boundaries and system notifications; returns the raw
+        persisted messages in chronological order.
         """
         db = self.get_user_db_client(user_id)
 
@@ -1381,7 +1147,6 @@ class ContinuumRepository:
               AND created_at <= %s
               AND COALESCE(metadata->>'is_segment_boundary', 'false') = 'false'
               AND COALESCE(metadata->>'system_notification', 'false') = 'false'
-              AND COALESCE(metadata->>'is_compaction_synopsis', 'false') = 'false'
             ORDER BY created_at ASC, id ASC
         """
 
@@ -1402,10 +1167,6 @@ class ContinuumRepository:
 
         Called only during session cache loading after timeout, when all segments are collapsed.
         Provides conversational continuity by showing the tail end of the previous session.
-        Excludes keepsleeping heartbeat turns (and their same-turn rows) exactly
-        as load_segment_messages does, so they cannot displace genuine
-        continuity pairs in the row budget; breakout heartbeats are real
-        conversation and stay in context.
 
         Args:
             continuum_id: Continuum ID
@@ -1417,12 +1178,11 @@ class ContinuumRepository:
         """
         db = self.get_user_db_client(user_id)
 
-        # Get messages before the most recent collapsed segment's end time.
-        # The stored boundary carries an explicit UTC offset; casting it to
-        # timestamptz honors that offset. A plain ::timestamp cast strips it,
-        # and Postgres then re-interprets the naive value in the session
-        # timezone — shifting the cutoff by hours on non-UTC clusters.
-        # Request 4x turn_count to ensure we have enough messages to find complete pairs
+        # Cutoff = most recent collapsed segment's segment_end_time. Stored boundary
+        # carries an explicit UTC offset; ::timestamptz honors it, a plain
+        # ::timestamp strips it and Postgres re-interprets the naive value in the
+        # session timezone — hours off on non-UTC clusters. 4x turn_count
+        # requested to have enough messages for complete pairs.
         query = """
             WITH boundary_time AS (
                 SELECT (metadata->>'segment_end_time')::timestamptz as cutoff_time
@@ -1440,23 +1200,6 @@ class ContinuumRepository:
                 AND COALESCE(m.metadata->>'is_segment_boundary', 'false') = 'false'
                 AND COALESCE(m.metadata->>'system_notification', 'false') = 'false'
                 AND COALESCE(m.metadata->>'has_tool_calls', 'false') != 'true'
-                AND NOT (
-                    COALESCE(m.metadata->>'heartbeat', 'false') = 'true'
-                    AND COALESCE(m.metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'
-                )
-                AND (
-                    m.metadata->>'turn_id' IS NULL
-                    OR NOT EXISTS (
-                        -- turn_id is a per-turn UUID: equality alone identifies the
-                        -- turn, and avoiding the continuum_id correlation keeps this
-                        -- an index probe (idx_messages_keepsleeping_turn_id) instead
-                        -- of a per-row re-scan of messages.
-                        SELECT 1 FROM messages other
-                        WHERE other.metadata->>'turn_id' = m.metadata->>'turn_id'
-                            AND other.metadata->>'heartbeat' = 'true'
-                            AND COALESCE(other.metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'
-                    )
-                )
             ORDER BY m.created_at DESC
             LIMIT %s
         """
@@ -1467,10 +1210,8 @@ class ContinuumRepository:
         if not rows:
             return []
 
-        # Parse messages (in reverse chronological order from query)
         all_messages = self._parse_message_rows(rows)
 
-        # Work backwards to find last N assistant messages and their corresponding user messages
         pairs = []
         assistant_count = 0
         i = 0
@@ -1479,27 +1220,22 @@ class ContinuumRepository:
             msg = all_messages[i]
 
             if msg.role == 'assistant':
-                # Found an assistant message, now find its corresponding user message
                 assistant_msg = msg
                 user_msg = None
 
-                # Look backwards for the user message
                 for j in range(i + 1, len(all_messages)):
                     if all_messages[j].role == 'user':
                         user_msg = all_messages[j]
                         break
 
-                # Only add if we found the user message
                 if user_msg:
                     pairs.append((user_msg, assistant_msg))
                     assistant_count += 1
 
             i += 1
 
-        # Reverse pairs to get chronological order (oldest first)
         pairs.reverse()
 
-        # Flatten the pairs into a single list
         messages = []
         for user_msg, assistant_msg in pairs:
             messages.extend([user_msg, assistant_msg])

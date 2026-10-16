@@ -52,12 +52,10 @@ from utils.user_context import (
 
 logger = logging.getLogger(__name__)
 
-# Maximum collapse attempts before tombstoning a segment.
-# Prevents infinite retry loops when a persistent failure (billing, DB schema,
-# missing config) causes every attempt to fail after the expensive LLM call.
-# The counter deliberately counts infrastructure failures too — the
-# transient-vs-persistent distinction is intentionally not made (accepted
-# decision 2026-09-20).
+# Cap before tombstoning: stops infinite retry when a persistent failure
+# (billing, DB schema, missing config) fails every attempt after the expensive
+# LLM call. Counts infrastructure failures too — the transient-vs-persistent
+# distinction deliberately not made (accepted decision 2026-09-20).
 MAX_COLLAPSE_ATTEMPTS = 3
 
 # Pending manual collapse. A manual collapse requested while the user's
@@ -74,16 +72,9 @@ MAX_COLLAPSE_ATTEMPTS = 3
 PENDING_MANUAL_COLLAPSE_KEY = "pending_manual_collapse:{user_id}"
 PENDING_MANUAL_COLLAPSE_TTL_SECONDS = 24 * 3600
 
-# Pending manual-memory drain. The Valkey queue written by
-# memory_tool.create_memory is the sole durable record of a user-confirmed
-# memory, so an item counts as consumed only once a per-pending_id done
-# marker is durably set — never via a blanket queue delete before the work
-# (store_memories is NOT idempotent; the marker is what prevents a re-drain
-# from double-storing, mirroring the keyed-idempotence shape of the
-# extract_unprocessed_segments retry sweep).
-PENDING_DONE_MARKER_TTL_SECONDS = 14 * 86400  # outlives the queue's refreshed TTL below
-PENDING_QUEUE_RETRY_TTL_SECONDS = 7 * 86400   # keeps failing items retryable past the producer's 24h TTL
-PENDING_ITEM_MAX_ATTEMPTS = 3                # dead-letter bound: a permanently-failing item must not wedge the queue
+PENDING_DONE_MARKER_TTL_SECONDS = 14 * 86400  # must outlive PENDING_QUEUE_RETRY_TTL_SECONDS
+PENDING_QUEUE_RETRY_TTL_SECONDS = 7 * 86400   # must exceed PENDING_MEMORIES_TTL (tools/implementations/memory_tool.py, 24h) so failing items stay retryable
+PENDING_ITEM_MAX_ATTEMPTS = 3
 
 
 def _resolve_pending_memory_timezone(segment_id: str) -> str:
@@ -151,7 +142,7 @@ def _parse_pending_temporal_field(
 
 
 # Pending-drain entity pass. The queue payload (PendingManualMemory) carries no
-# entities, so drain-stored memories get the same LLM entity extraction
+# entities, so drain-stored memories get the same LLM entity extraction that
 # extraction-stored memories get — one batch-route call per drain, keyed by
 # pending_id. These constants are the wire contract between the prompt and the
 # parser; the format example spliced into the system prompt is generated from
@@ -335,7 +326,6 @@ class SegmentCollapseHandler:
         except Exception:
             logger.warning("Could not register on_memories_stored callback", exc_info=True)
 
-        # Initialize feedback loop components (lazy - may not be available yet)
         self._assessment_extractor = None
         self._feedback_repo = None
         self._feedback_tracker = None
@@ -348,12 +338,9 @@ class SegmentCollapseHandler:
         self._persona_enabled = persona_enabled
         self._persona_service = None
 
-        # Subscribe to timeout events
         self.event_bus.subscribe('SegmentTimeoutEvent', self.handle_timeout)
         logger.info("SegmentCollapseHandler subscribed to SegmentTimeoutEvent")
 
-        # Consume a queued manual collapse at the turn's completion —
-        # see _handle_turn_completed.
         self.event_bus.subscribe('TurnCompletedEvent', self._handle_turn_completed)
         logger.info("SegmentCollapseHandler subscribed to TurnCompletedEvent")
 
@@ -572,9 +559,10 @@ class SegmentCollapseHandler:
             RuntimeError: On any collapse failure (sentinel not found, no messages,
                 summary generation failed, etc.)
         """
-        # Clear stale per-user cached fields (e.g. cumulative_activity_days)
-        # before setting new identity — required when the timeout service
-        # processes multiple users sequentially on the same thread.
+        # Clear before set_current_user_id: set merges into the existing context
+        # dict (utils/user_context.py), so a reused thread leaks the prior user's
+        # cached fields (cumulative_activity_days). Required — the timeout service
+        # collapses users sequentially on one thread.
         clear_user_context()
         set_current_user_id(event.user_id)
 
@@ -585,7 +573,6 @@ class SegmentCollapseHandler:
             f"local_hour={event.local_hour}"
         )
 
-        # Find the segment boundary sentinel
         sentinel = self._find_segment_sentinel(
             event.continuum_id,
             event.segment_id
@@ -597,7 +584,6 @@ class SegmentCollapseHandler:
                 f"Data consistency violation - timeout event published for non-existent segment."
             )
 
-        # Circuit breaker: stop retrying after MAX_COLLAPSE_ATTEMPTS
         attempts = sentinel.metadata.get('collapse_attempts', 0)
         if attempts >= MAX_COLLAPSE_ATTEMPTS:
             logger.critical(
@@ -618,7 +604,6 @@ class SegmentCollapseHandler:
                 return sentinel
             sentinel.metadata['collapse_attempts'] = attempts + 1
 
-            # Force-collapse with tombstone so segment exits timeout queue
             tombstone = collapse_segment_sentinel(
                 sentinel,
                 summary="[Segment collapse failed after maximum retry attempts]",
@@ -680,35 +665,18 @@ class SegmentCollapseHandler:
         )
 
         if not messages:
-            # Two empty shapes with different meanings. A segment whose
-            # committed rows are ALL keepsleeping heartbeat turns is a normal
-            # outcome of the wake cycle outliving segments (a wake that fires
-            # with no open segment makes one, and its ticks are its only
-            # content): close it quietly in one pass. A segment with zero
-            # committed rows is unfixable by retry, not a transient: the
-            # sentinel is persisted at commit time together with its first
-            # messages, so zero rows means a non-atomic save lost them
-            # (e.g. sentinel committed, batch rolled back) — flow that shape
-            # through the attempt budget the circuit breaker reads (the
-            # counter stamp _claim_collapse performs) so after
-            # MAX_COLLAPSE_ATTEMPTS sweeps the breaker tombstones the orphan
-            # instead of the sweep retrying it forever. Status stays
+            # An empty active segment is unfixable by retry, not a transient:
+            # the sentinel is persisted at commit time together with its first
+            # messages, so a sentinel with zero messages means a non-atomic
+            # save lost them (e.g. sentinel committed, batch rolled back).
+            # Flow this shape through the same attempt budget the circuit
+            # breaker reads (the counter stamp _claim_collapse performs) so
+            # after MAX_COLLAPSE_ATTEMPTS sweeps the breaker tombstones the
+            # orphan instead of the sweep retrying it forever. Status stays
             # active/paused (no claim): if a message does land the segment
             # heals and collapses normally on a later pass, and a concurrent
             # claimant's own stamp is not double-counted.
             db = self.continuum_repo.get_user_db_client(get_current_user_id())
-            committed = db.execute_single("""
-                SELECT COUNT(*) AS row_count, MAX(created_at) AS last_row_at
-                FROM messages
-                WHERE continuum_id = %s
-                    AND metadata->>'segment_id' = %s
-                    AND COALESCE(metadata->>'is_segment_boundary', 'false') = 'false'
-                    AND COALESCE(metadata->>'system_notification', 'false') = 'false'
-            """, (str(event.continuum_id), str(event.segment_id)))
-
-            if committed and committed.get('row_count'):
-                return self._close_sleep_segment(event, sentinel, committed['last_row_at'])
-
             db.execute_returning("""
                 UPDATE messages
                 SET metadata = jsonb_set(metadata, '{collapse_attempts}', to_jsonb(%s))
@@ -733,7 +701,6 @@ class SegmentCollapseHandler:
         if not self._claim_collapse(sentinel, attempts):
             raise RuntimeError("Segment no longer active; collapse already claimed")
 
-        # Generate summary and embedding (raises on failure)
         result, embedding = self._generate_summary(
             messages,
             sentinel,
@@ -761,10 +728,8 @@ class SegmentCollapseHandler:
         # Extract tools used from actual messages (not sentinel metadata)
         tools_used = self._extract_tools_from_messages(messages)
 
-        # Set segment_end_time from last message (guaranteed to exist at this point)
         segment_end_time = messages[-1].created_at
 
-        # Collapse sentinel (returns new Message with collapsed state)
         collapsed_sentinel = collapse_segment_sentinel(
             sentinel,
             summary=result.synopsis,
@@ -804,10 +769,8 @@ class SegmentCollapseHandler:
             user_id
         )
 
-        # Invalidate Valkey cache to force reload with collapsed sentinel
         self.continuum_pool.invalidate()
 
-        # Publish collapsed event
         self.event_bus.publish(SegmentCollapsedEvent.create(
             continuum_id=event.continuum_id,
             segment_id=event.segment_id,
@@ -837,14 +800,12 @@ class SegmentCollapseHandler:
                 result.synopsis,
             )
 
-            # DIY Reinforcement Loop: Extract feedback and run synthesis if due
             self._process_feedback_loop(
                 messages=messages,
                 segment_id=UUID(event.segment_id),
                 continuum_id=UUID(event.continuum_id),
             )
 
-            # Portrait synthesis if use-day threshold reached
             self._process_portrait_synthesis()
         except Exception:
             logger.critical(
@@ -888,67 +849,6 @@ class SegmentCollapseHandler:
         else:
             logger.info(f"Successfully collapsed segment {event.segment_id}")
         return collapsed_sentinel
-
-    def _close_sleep_segment(self, event: SegmentTimeoutEvent, sentinel: Message, last_row_at) -> Message:
-        """Quiet one-pass close of a keepsleeping-only segment.
-
-        No loadable conversation exists (every committed row is a
-        keepsleeping heartbeat turn), so there is nothing to summarize and no
-        LLM call to make: build the sentinel directly, claim through the
-        same mutual exclusion as the normal path, and publish the same
-        SegmentCollapsedEvent so pollers stop and trinket state clears. The
-        sentinel is flagged ``sleep_segment`` so summary consumers (the TUI's
-        previous-session banner) can distinguish it from a real conversation.
-        No attempt is counted and no error is logged — this is a normal
-        outcome, not a failure. Pending manual memories cannot exist for a
-        sleep segment (no user turn ever queued one), so there is nothing to
-        drain; anything stranded by an earlier collapse is re-drained by the
-        next real collapse's rescue sweep.
-
-        Args:
-            event: SegmentTimeoutEvent with segment details
-            sentinel: The active sentinel of the sleep segment
-            last_row_at: Timestamp of the newest committed row (the last
-                keepsleeping tick), used as segment_end_time
-
-        Returns:
-            The collapsed sleep sentinel
-        """
-        if not self._claim_collapse(sentinel, sentinel.metadata.get('collapse_attempts', 0)):
-            raise RuntimeError("Segment no longer active; collapse already claimed")
-
-        sentinel.metadata['sleep_segment'] = True
-        sleep_sentinel = collapse_segment_sentinel(
-            sentinel,
-            summary="MIRA kept sleeping; no conversation happened in this segment.",
-            precis="MIRA slept through this segment; it contains only heartbeat checks.",
-            display_title="[MIRA sleeping]",
-            embedding=[0.0] * self.embeddings_provider.dimensions,
-            inactive_duration_minutes=event.inactive_duration_minutes,
-            processing_failed=False,
-            tools_used=[],
-            segment_end_time=last_row_at,
-            complexity_score=0.0
-        )
-        user_id = get_current_user_id()
-        self.continuum_repo.save_message(sleep_sentinel, event.continuum_id, user_id)
-        self.continuum_pool.invalidate()
-
-        self.event_bus.publish(SegmentCollapsedEvent.create(
-            continuum_id=event.continuum_id,
-            segment_id=event.segment_id,
-            summary=sleep_sentinel.content,
-            tools_used=[],
-        ))
-        self.event_bus.publish(ManifestUpdatedEvent.create(
-            continuum_id=event.continuum_id,
-            segment_count=self._count_user_segments(),
-        ))
-        logger.info(
-            "Closed sleep segment %s (keepsleeping-only, no conversation to summarize)",
-            event.segment_id,
-        )
-        return sleep_sentinel
 
     def _find_segment_sentinel(
         self,
@@ -1004,39 +904,19 @@ class SegmentCollapseHandler:
         user_id = get_current_user_id()
         db = self.continuum_repo.get_user_db_client(user_id)
 
-        # Load messages after sentinel timestamp, excluding boundaries/system
-        # notifications and keepsleeping heartbeat turns (breakout heartbeat
-        # turns are real conversation and are summarized like any other).
         query = """
             SELECT * FROM messages
             WHERE continuum_id = %s
                 AND created_at > %s
                 AND COALESCE(metadata->>'is_segment_boundary', 'false') != 'true'
                 AND COALESCE(metadata->>'system_notification', 'false') != 'true'
-                AND NOT (
-                    COALESCE(metadata->>'heartbeat', 'false') = 'true'
-                    AND COALESCE(metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'
-                )
-                AND (
-                    metadata->>'turn_id' IS NULL
-                    OR metadata->>'turn_id' NOT IN (
-                        SELECT other.metadata->>'turn_id'
-                        FROM messages other
-                        WHERE other.continuum_id = messages.continuum_id
-                            AND other.metadata->>'heartbeat' = 'true'
-                            AND COALESCE(other.metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'
-                            AND other.metadata->>'turn_id' IS NOT NULL
-                    )
-                )
             ORDER BY created_at ASC
         """
 
         rows = db.execute_query(query, (continuum_id, sentinel.created_at))
 
-        # Stop at next segment boundary by filtering results
         segment_rows = []
         for row in rows:
-            # Check for next segment boundary in remaining results
             metadata = row.get('metadata', {})
             if isinstance(metadata, str):
                 import json
@@ -1075,15 +955,13 @@ class SegmentCollapseHandler:
         tools_used = sentinel.metadata.get('tools_used', [])
         user_id = get_current_user_id()
 
-        # Fetch recent collapsed segments for narrative continuity (sliding window)
         previous_summaries = self.continuum_repo.find_collapsed_segments(
             continuum_id=continuum_id,
             user_id=user_id,
-            limit=5  # Last 5 segments for context
+            limit=5
         )
 
         try:
-            # Generate summary using SummaryGenerator with previous summaries for continuity
             result = self.summary_generator.generate_summary(
                 messages=messages,
                 summary_type=SummaryType.SEGMENT,
@@ -1094,14 +972,11 @@ class SegmentCollapseHandler:
             # Generate embedding for segment search (required for semantic segment search)
             embedding = self.embeddings_provider.encode_deep(result.synopsis)
 
-            # Convert ndarray to list for JSON serialization (storage boundary)
             embedding_list = embedding.tolist()
 
             return result, embedding_list
 
         except Exception as e:
-            # Re-raise to fail the entire collapse operation
-            # Segment will remain active and retry on next timeout check
             logger.exception(
                 "Segment summary generation failed; segment %s will remain active and retry",
                 sentinel.metadata.get('segment_id')
@@ -1152,7 +1027,6 @@ class SegmentCollapseHandler:
                 segment_id,
             )
 
-        # Memory extraction (direct through the fixed background route)
         if messages:
             # submit_segment_extraction is self-contained: loads messages, extracts, marks boundary
             extracted = self.lt_memory_factory.extraction_orchestrator.submit_segment_extraction(
@@ -1165,16 +1039,13 @@ class SegmentCollapseHandler:
 
             logger.info("Direct extraction completed for segment %s", segment_id)
 
-        # Process pending manual memories (from memory_tool.create_memory)
         self._process_pending_manual_memories(user_id, segment_id)
 
-        # Domain knowledge updates (if user has blocks enabled)
-        # NOTE (2025-11-07): Considered implementing segment collapse flush to domain knowledge service.
-        # Trade-off: Letta requires consistent batches of 10 messages for iterative learning,
-        # but segment collapse would flush partial batches (< 10 messages). Need to resolve
-        # whether to prioritize: (a) Letta batch consistency vs (b) data completeness on collapse.
-        # Current behavior: Messages buffer until batch size (10) or explicit disable/delete.
-        # Deferred for future architectural decision.
+        # Segment collapse flush to domain knowledge deferred (2025-11-07).
+        # Trade-off then: Letta needs consistent 10-message batches for iterative
+        # learning; collapse would flush partial (< 10) batches. Unresolved:
+        # (a) Letta batch consistency vs (b) collapse data completeness.
+        # Recorded behavior: buffer to batch size 10 or explicit disable/delete.
 
     def _process_pending_manual_memories(self, user_id: str, segment_id: str) -> None:
         """
@@ -1390,7 +1261,6 @@ class SegmentCollapseHandler:
                     source_segment_id=_segment_provenance_from_queue_key(queue_key),
                 )
 
-                # Store memory
                 created_ids = db.store_memories([extracted], embeddings=[embedding])
                 memory_id = created_ids[0]
 
@@ -1411,7 +1281,6 @@ class SegmentCollapseHandler:
                             memory_id, mem.pending_id, exc_info=True,
                         )
 
-                # Create supersedes links if provided
                 for short_id in mem.supersedes_memory_ids:
                     target = self._find_memory_by_short_id(short_id, db)
                     if target:
@@ -1641,10 +1510,7 @@ class SegmentCollapseHandler:
             logger.warning("tool_repo unavailable; skipping integration curator spawn")
             return
 
-        from agents.implementations.memory_curator_agent import MemoryCuratorAgent
         from agents.sidebar import WorkItem
-        from contextvars import copy_context
-        import threading
 
         seg_id = str(segment_id) if segment_id else "unknown"
         work_item = WorkItem(
@@ -1659,19 +1525,29 @@ class SegmentCollapseHandler:
         )
 
         try:
-            agent = MemoryCuratorAgent(tool_repo=self.tool_repo)
-            ctx = copy_context()
-            thread = threading.Thread(
-                target=ctx.run,
-                args=(agent.run, work_item, self.event_bus),
-                name=f"curator-integrate-{work_item.item_id[:24]}",
-                daemon=True,
+            from agents.spawn import spawn_subagent
+            from agents.specs import SUBAGENT_SPECS
+
+            spawned = spawn_subagent(
+                SUBAGENT_SPECS["memory_curator"],
+                work_item,
+                self.event_bus,
+                tool_repo=self.tool_repo,
             )
-            thread.start()
-            logger.info(
-                "Spawned MemoryCuratorAgent (integration) for segment %s, %d memories",
-                seg_id, len(new_memories),
-            )
+            if spawned:
+                logger.info(
+                    "Spawned MemoryCuratorAgent (integration) for segment %s, %d memories",
+                    seg_id, len(new_memories),
+                )
+            else:
+                # At cap or already in flight — the collapse chain proceeds;
+                # un-tended memories stay eligible for the floor trigger's
+                # NULL+age re-sample.
+                logger.info(
+                    "Integration curator spawn refused (at cap or already in flight) for segment %s; "
+                    "memories remain untended for floor re-sampling",
+                    seg_id,
+                )
         except Exception:
             # Curation is best-effort — never fail the collapse chain.
             logger.exception("Failed to spawn MemoryCuratorAgent (integration)")
@@ -1725,14 +1601,11 @@ class SegmentCollapseHandler:
         tools_used = set()
 
         for msg in messages:
-            # Skip non-assistant messages (tools only in assistant responses)
             if msg.role != "assistant":
                 continue
 
-            # Check if content is structured (list of blocks)
             if isinstance(msg.content, list):
                 for block in msg.content:
-                    # Extract tool name from tool_call blocks
                     if isinstance(block, dict) and block.get('type') == 'tool_call':
                         tool_name = block.get('name')
                         if tool_name:
@@ -1790,10 +1663,8 @@ class SegmentCollapseHandler:
         user_id = get_current_user_id()
 
         try:
-            # Step 1: Get current user model (needed by assessor for calibration)
             current_model_xml = self._feedback_tracker.get_last_synthesis_output(user_id)
 
-            # Step 2: Extract assessment signals from this segment
             signals = self._assessment_extractor.extract_signals(
                 messages=messages,
                 segment_id=segment_id,
@@ -1801,12 +1672,10 @@ class SegmentCollapseHandler:
                 user_model_xml=current_model_xml
             )
 
-            # Step 3: Persist signals
             if signals:
                 self._feedback_repo.save_signals(signals)
                 logger.info("Extracted %d assessment signals from segment %s", len(signals), segment_id)
 
-            # Step 4: Synthesize user model if threshold reached (every 7 use-days)
             if self._feedback_tracker.should_synthesize(user_id):
                 logger.info("Running user model synthesis for user %s", user_id)
 
@@ -1815,14 +1684,12 @@ class SegmentCollapseHandler:
                     current_model_xml=current_model_xml
                 )
 
-                # Store result
                 self._feedback_tracker.mark_synthesized(
                     user_id,
                     result.raw_xml,
                     needs_checkin=len(result.checkin_topics) > 0
                 )
 
-                # Mark signals as synthesized
                 unsynthesized = self._feedback_repo.get_unsynthesized_signals(user_id)
                 signal_ids = [s['id'] for s in unsynthesized]
                 if signal_ids:
@@ -1913,9 +1780,6 @@ class SegmentCollapseHandler:
             logger.warning("Failed to invalidate LoRA trinket cache: %s", e, exc_info=True)
 
 
-# =============================================================================
-# SINGLETON ACCESS
-# =============================================================================
 
 _collapse_handler_instance: Optional[SegmentCollapseHandler] = None
 

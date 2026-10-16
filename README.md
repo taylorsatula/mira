@@ -18,7 +18,7 @@ When generating a new segment summary, the model sees the previous five summarie
 The current summary format produces a 3-4 sentence memory trace, a two-sentence precis, a short display title, and a complexity score. The trace is for remembering; the other fields keep the conversation manifest useful without stuffing the full history back into the context window.
 
 ## Memory
-I have painstakingly designed Memory in MIRA so it can largely manage itself without human curation. You should not need to housekeep old memories (context rot). They [decay via formula](https://github.com/taylorsatula/mira-OSS/blob/main/lt_memory/scoring_formula.sql) unless they Earn Their Keep through access, explicit references, links to other memories and entities, or real temporal relevance. Decay runs on use-days rather than calendar days, so going on vacation does not make MIRA forget you.
+I have painstakingly designed Memory in MIRA so it can largely manage itself without human curation. You should not need to housekeep old memories (context rot). They [decay via formula](https://github.com/taylorsatula/mira/blob/main/lt_memory/scoring_formula.sql) unless they Earn Their Keep through access, explicit references, links to other memories and entities, or real temporal relevance. Decay runs on use-days rather than calendar days, so going on vacation does not make MIRA forget you.
 
 Memories are discrete synthesized information that is passively loaded into the context window through semantic similarity, entity hubs, memory traversal, filtering, and reranking. Most memory recall happens before Mira generates a response, so It does not have to first notice that something is missing and decide to search for it. Mira can still manually use memory_tool when It needs an explicit search, wants to create or link a memory, or needs exact control over what is being recalled.
 
@@ -91,7 +91,7 @@ The LLM boundary is provider-neutral. Provider-specific request formats, capabil
 ## Beliefs on Open Source Software
 I have been a proponent of OSS since I was a child. My mischievous ass was shoulder surfing the computer lab teachers password so I could install Firefox 2 on every computer in the district. I transfer files using FileZilla. I edit photos with Gimp. I use the foundational technologies that make day-to-day internet usage possible. 
 
-I decided to release MIRA as open source technology because I believe that what I’ve built here has the potential to someday be something more than the sum of its parts and no one man should own that. The MIRA in this repository includes the local web chat interface and open-source authentication path used by the self-hosted build; the hosted version at [miraos.org](https://miraos.org) adds the managed service experience around it. I commit to maintaining an open-source version of MIRA for as long as I am in charge of it.
+I decided to release MIRA as open source technology because I believe that what I’ve built here has the potential to someday be something more than the sum of its parts and no one man should own that. The MIRA in this repository includes the browser and terminal chat clients and the open-source authentication path used by the self-hosted build; the hosted version at [miraos.org](https://miraos.org) adds the managed service experience around it. I commit to maintaining an open-source version of MIRA for as long as I am in charge of it.
 
 ---
 
@@ -141,7 +141,7 @@ The script handles:
 8. Service verification (PostgreSQL, Valkey, Vault running and accessible)
 9. A litany of other configuration steps
 
-Deployed installs update themselves in place with `mira update` (non-breaking releases only; a release carrying `BREAKING.md` is refused and prints the manual path). The database stays greenfield either way: the schema installs into an empty database, and data salvage across a schema change is agent-run (`deploy/HOW_TO_MIGRATE_OLD_INSTALLS.txt`) — take a `pg_dump` first and never rely on the updater to carry data.
+Deployed installs update themselves in place with `mira update`: it shows what it will do and asks once before changing the database, takes a backup first, and puts the install back if anything fails; `mira restore <STAMP>` restores a backup. `mira status` shows the install's last official update, your own changes since, and where the database stands.
 
 ## Injection Screen (optional)
 
@@ -205,6 +205,14 @@ any per-user tool config; defaults ship safe and off):
   refusal names your own pattern, so it is always traceable to config, not
   code.
 
+The tool can also restart MIRA itself: pass `restart_mira: true` on a `run`
+call (with any command) and, when the command exits 0, the process restarts
+as soon as the current turn completes — connections drop and clients
+reconnect automatically. The restart only happens when the command succeeded,
+so a failed edit never bounces the service. This is the sanctioned path for
+applying changes that need a restart; shell spellings of the same act
+(`systemctl restart mira`) stay refused by the guardrail in default mode.
+
 For precise file edits, MIRA carries a built-in skill, `precise-file-editing`,
 teaching the fast shell one-liner patterns (perl/sed in-place substitution,
 heredoc writes, targeted line-range reads); the tool's own description points
@@ -222,22 +230,35 @@ Run interactively (setup wizard) or headless with environment variables:
 
 ```bash
 # Interactive setup
-docker run -it -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -p 1993:1993 mira:latest
+docker run -it -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 1993:1993 mira:latest
 
 # Headless (non-interactive)
-docker run -e MIRA_ANTHROPIC_KEY=sk-ant-xxx -e MIRA_PROVIDER_KEY=gsk_xxx -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -p 1993:1993 mira:latest
+docker run -e MIRA_PROVIDER_KEY=lr_xxx -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 1993:1993 mira:latest
 ```
 
-Vault data persists in the `mira-data` volume. User data (uploaded and generated files, per-user tool data) persists in the `mira-userdata` volume, conversations in the `mira-pgdata` volume, and Valkey state in the `mira-valkey` volume. Always re-create the container with the same named volumes — without them, recreating the container attaches fresh empty volumes and loses those files and every conversation.
+Vault data persists in the `mira-data` volume. User data (uploaded and generated files, per-user tool data) persists in the `mira-userdata` volume, conversations in the `mira-pgdata` volume, Valkey state in the `mira-valkey` volume, and the backups MIRA takes before each database upgrade in the `mira-backups` volume. Always re-create the container with the same named volumes — without them, recreating the container attaches fresh empty volumes and loses those files and every conversation.
+
+## Chatting with MIRA in your browser
+
+Once MIRA is running, open <http://localhost:1993/> in a web browser. On a
+single-user install (the default) there is no sign-in: the page signs you in
+automatically and drops you into the chat. From there the sidebar reaches your
+memories, your domain docs, and settings (profile, tool setup, API
+credentials, automations, and API tokens for other clients).
+
+The browser client works only in single-user mode. A multi-user install
+(`MIRA_AUTH_MODE=multi`) has no browser sign-in page; use the terminal client
+below.
 
 ## Chatting with MIRA in your terminal
 
-The terminal client (`tui/`) is the chat interface for a local install. Its
-dependencies are separate from the server's — install them once, then log in:
+The terminal client (`ui/tui/`) is the other chat interface for a local
+install. Its dependencies are separate from the server's — install them once,
+then log in:
 
 ```bash
-pip install -r tui/requirements.txt
-python3 -m tui --login
+pip install -r ui/tui/requirements.txt
+python3 -m ui.tui --login
 ```
 
 `--login` mints an API token against your MIRA instance over its auth API
@@ -246,10 +267,11 @@ multi-user) and stores it in the 0600 endpoint store
 (`~/.config/mira-tui/config.json`). Then start chatting:
 
 ```bash
-python3 -m tui
+python3 -m ui.tui
 ```
 
-`/exit` quits.
+`/exit` quits. `/pause`, `/resume`, `/status` and `/collapse` manage the
+conversation segment (an unrecognized `/word` is an error, not a message).
 
 ## Trying MIRA without installing anything
 I run a hosted copy of MIRA on [miraos.org](https://miraos.org/). It has a macOS app that can be downloaded [here](https://miraos.org/assets/MIRA-for-Mac.dmg).

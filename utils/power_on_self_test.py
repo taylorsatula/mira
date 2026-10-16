@@ -27,10 +27,9 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-# Importing logging_config is load-bearing for the gate verdict: on
-# checkouts where the deploy-installed _mira_log_levels .pth is absent it
-# registers the TOAST level name (60); deployed instances get the same
-# registration at interpreter startup via site-packages.
+# Importing logging_config is load-bearing: it registers the TOAST level name
+# (60) on checkouts lacking the deploy-installed _mira_log_levels .pth;
+# deployed instances register it at startup via site-packages.
 from utils.logging_config import TOAST
 
 from utils.timezone_utils import format_utc_iso, utc_now
@@ -38,13 +37,12 @@ from utils.timezone_utils import format_utc_iso, utc_now
 logger = logging.getLogger(__name__)
 
 PRE_SERVER_POST_DEADLINE_SECONDS = 300
-# Bounded startup gate policy (2f980ab): after this many failed gate rounds
-# the gate performs its failure action instead of looping forever. The action
-# defaults to parking (sleep forever, server never binds) rather than
-# exiting, because s6 restarts an exited service immediately and every
-# restart re-runs the provider reachability probes - real, billed LLM
-# requests - turning a failing gate into an unbounded probe loop that pins
-# inference GPUs at load. Operators supervised by systemd may prefer
+# Bounded startup gate policy (2f980ab): after this many failed gate rounds the
+# gate performs its failure action instead of looping forever. Default park
+# (sleep forever, server never binds), not exit: s6 restarts an exited service
+# immediately and every restart re-runs the provider reachability probes - real,
+# billed LLM requests - turning a failing gate into an unbounded probe loop that
+# pins inference GPUs at load. systemd-supervised installs may prefer
 # exit-and-restart: set MIRA_POST_GATE_FAILURE_ACTION=exit.
 PRE_SERVER_GATE_ATTEMPTS = 3
 PRE_SERVER_GATE_RETRY_SECONDS = 10
@@ -53,6 +51,9 @@ POST_GATE_FAILURE_ACTIONS = ("park", "exit")
 POST_SERVER_POST_DEADLINE_SECONDS = 60
 LLM_PROVIDER_PROBE_MAX_WORKERS = 4
 LLM_PROVIDER_PROBE_MAX_TOKENS = 32
+# First-token stall bound for the reachability probe lives in
+# clients/llm/probe.py (FIRST_TOKEN_PROBE_SECONDS) — the failover recovery job
+# probes with the same bound, so one constant owns it.
 POST_PROBE_TEXT = "mira post probe"
 REPORT_BEGIN = "MIRA_POST_REPORT_BEGIN"
 REPORT_END = "MIRA_POST_REPORT_END"
@@ -289,7 +290,9 @@ def run_pre_server_post(
     specs = [
         CheckSpec("configuration", True, _check_configuration),
         CheckSpec("vault", True, _check_vault),
+        CheckSpec("vault_secrets_manifest", True, _check_vault_secrets_manifest),
         CheckSpec("postgres_rls", True, _check_postgres_rls),
+        CheckSpec("schema_revision", True, _check_schema_revision),
         CheckSpec("valkey", True, _check_valkey),
         CheckSpec("embeddings", True, _check_embeddings),
         CheckSpec("injection_screen", True, _check_injection_screen),
@@ -510,6 +513,25 @@ def _check_configuration() -> dict[str, Any]:
     }
 
 
+def _check_vault_secrets_manifest() -> dict[str, Any]:
+    from clients.vault_client import (
+        REQUIRED_SECRET_MANIFEST,
+        check_required_secrets,
+        format_secret_gap,
+    )
+
+    gaps = check_required_secrets()
+    if gaps:
+        commands = format_secret_gap(gaps)
+        raise RuntimeError(
+            f"Vault is missing {len(gaps)} required setting(s). Add each one, then restart MIRA: {commands}"
+        )
+    return {
+        "paths_checked": len(REQUIRED_SECRET_MANIFEST),
+        "fields_checked": sum(len(fields) for fields in REQUIRED_SECRET_MANIFEST.values()),
+    }
+
+
 def _check_vault() -> dict[str, Any]:
     from clients.vault_client import (
         VaultClient,
@@ -553,12 +575,11 @@ def _check_vault() -> dict[str, Any]:
             raise RuntimeError(f"Vault mira/database {label} is not a PostgreSQL URL")
         if not parsed.hostname or not parsed.username:
             raise RuntimeError(f"Vault mira/database {label} is missing host or username")
-        # Lockstep with the runtime connection builder: validate the URL
-        # through PostgresClient._parse_database_url itself, so the gate and
-        # the pools share one credential-encoding rule (percent-encoded URL
-        # userinfo, decoded by libpq) — a URL the builder rejects (e.g. query
-        # parameters, malformed credentials) fails boot here, not the first
-        # pool creation.
+        # Lockstep with the runtime connection builder: validate through
+        # PostgresClient._parse_database_url so gate and pools share one
+        # credential-encoding rule (percent-encoded URL userinfo, decoded by
+        # libpq). A URL the builder rejects (query parameters, malformed
+        # credentials) fails boot here, not at first pool creation.
         from clients.postgres_client import PostgresClient
         import psycopg
         try:
@@ -566,9 +587,9 @@ def _check_vault() -> dict[str, Any]:
         except (ValueError, psycopg.Error) as exc:
             raise RuntimeError(f"Vault mira/database {label}: {exc}") from exc
 
-    # Allow-list only the schemes the Valkey client actually implements —
-    # it has no TLS support, so rediss/valkeys must fail boot here rather
-    # than be accepted by the gate and dropped by the client.
+    # Allow-list only the schemes the Valkey client implements: it has no TLS,
+    # so rediss/valkeys must fail boot here, not be accepted by the gate and
+    # dropped by the client.
     parsed_valkey = urlparse(service_values["valkey_url"])
     if parsed_valkey.scheme not in {"redis", "valkey"}:
         raise RuntimeError(
@@ -606,6 +627,56 @@ def _check_vault() -> dict[str, Any]:
         "database_fields": ["service_url", "admin_url"],
         "service_fields": required_service_fields,
     }
+
+
+def _boot_refusal(message_id: str, **values: object) -> str:
+    """
+    The boot refusal for ``message_id``, naming a remedy this install can run.
+    ``operator_message`` ends the refusal with ``mira update`` — runnable
+    wherever the /usr/local/bin/mira wrapper exists (deploy/finalize.sh is its
+    only writer) and a command-not-found everywhere else, e.g. the manual
+    install of docs/MANUAL_INSTALL.md, whose remedy is this tree's own
+    ``scripts.migrate`` command. The wrapper is looked up as the message is
+    composed, so each install shape is told a command it can actually run.
+    """
+    if os.path.exists("/usr/local/bin/mira"):
+        from utils.schema_migrations import operator_message
+
+        return operator_message(message_id, **values)
+    head = {
+        "S-BOOT-UNPREPARED": "MIRA's database has not been prepared for this version yet.",
+        "S-BOOT-BEHIND": "MIRA's database is at step {ledger_head} and this version needs step {tree_head}.",
+    }[message_id]
+    remedy = "Run: PYTHONPATH=. venv/bin/python -P -m scripts.migrate migrate --backups-dir ./backups --env-file ./systemone.env"
+    return f"{head.format(**values)} {remedy}"
+
+
+def _check_schema_revision() -> dict[str, Any]:
+    """
+    The boot guard: refuse to serve unless the database is exactly at this
+    tree's last step. Read-only, as mira_dbuser; never runs a step (database
+    steps run only where a backup and a rollback exist — deploy/update.sh, the
+    installer, the container's mira-migrate oneshot).
+    """
+    from clients.postgres_client import PostgresClient
+    from utils.schema_migrations import StepOrderError, discover_steps, operator_message, order_steps
+
+    try:
+        chain = order_steps(discover_steps())
+    except StepOrderError as error:
+        raise RuntimeError(operator_message("S-BOOT-MISSING", missing=error.revision)) from error
+    db = PostgresClient("mira_service")
+    if not db.execute_scalar("SELECT to_regclass('public.schema_migrations') IS NOT NULL"):
+        raise RuntimeError(_boot_refusal("S-BOOT-UNPREPARED"))
+    rows = db.execute_query("SELECT revision FROM schema_migrations WHERE kind = 'versioned'")
+    applied = {row["revision"] for row in rows}
+    ledger_head = max((int(revision) for revision in applied), default=0)
+    if ledger_head > chain.head:
+        raise RuntimeError(operator_message("S-BOOT-AHEAD", ledger_head=f"{ledger_head:04d}", tree_head=f"{chain.head:04d}"))
+    pending = [step.revision for step in chain.versioned if step.revision not in applied]
+    if pending:
+        raise RuntimeError(_boot_refusal("S-BOOT-BEHIND", ledger_head=f"{ledger_head:04d}", tree_head=f"{chain.head:04d}"))
+    return {"ledger_head": ledger_head, "tree_head": chain.head, "pending": len(pending)}
 
 
 def _check_postgres_rls() -> dict[str, Any]:
@@ -1266,12 +1337,11 @@ def _check_llm_provider_reachability() -> dict[str, Any]:
                 )
 
     if failures:
-        # All five routes are critical: OSS seeds every route at a cloud
-        # vendor, so there is no local fallback target to degrade onto and
-        # no route to excuse. Name each failed route with the vendor, model,
-        # and endpoint it is seeded to, so an operator staring at a parked
-        # process learns from this message alone which credential or
-        # endpoint to fix.
+        # All five routes are critical: OSS seeds every route at a cloud vendor,
+        # so there is no local fallback target to degrade onto. Name each failed
+        # route with the vendor, model, and endpoint it is seeded to, so an
+        # operator staring at a parked process learns from this message alone
+        # which credential or endpoint to fix.
         detail = "; ".join(
             f"route(s) {', '.join(failure['routes'])} at {failure['target']} "
             f"-> {failure['diagnostic']}"
@@ -1308,11 +1378,16 @@ def _llm_probe_targets(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _probe_llm_target(target: dict[str, Any]) -> dict[str, Any]:
-    from clients.llm.dialect_registry import get_registry
-    from clients.llm.lifecycle import LLMLifecycle
+    """One first-token reachability probe of a deduped provider target.
+
+    The probe mechanism itself lives in clients/llm/probe.py so the failover
+    recovery job probes with the same first-token semantics; this wrapper only
+    builds the selection from the raw model_configs row and shapes the report
+    entry.
+    """
+    from clients.llm.probe import FIRST_TOKEN_PROBE_SECONDS, probe_first_token
     from clients.llm.resolver import ModelSelection
-    from clients.llm.types import Request, RequestMetadata, ThinkingConfig, coerce_dialect_name
-    from config.config_manager import config
+    from clients.llm.types import coerce_dialect_name
 
     dialect_name = coerce_dialect_name(target["dialect_name"])
     max_tokens = min(target["max_tokens"], LLM_PROVIDER_PROBE_MAX_TOKENS)
@@ -1325,39 +1400,14 @@ def _probe_llm_target(target: dict[str, Any]) -> dict[str, Any]:
         effort=None,
         model_config_name=target["name"],
     )
-    timeout = min(config.api.provider_response_timeout, 15)
-    dialect_class = get_registry().get(dialect_name)
-    dialect = dialect_class.from_selection(
-        selection,
-        api_key=None,
-        timeout=timeout,
-        artifact_sink=None,
-    )
-    request = Request(
-        messages=[{"role": "user", "content": "Reply with OK."}],
-        system="MIRA POST provider reachability probe. Reply with OK.",
-        model=selection.model,
-        max_tokens=max_tokens,
-        temperature=config.api.temperature,
-        thinking=ThinkingConfig(),
-        metadata=RequestMetadata(
-            endpoint_url=selection.endpoint_url,
-            model_config_name=selection.model_config_name,
-        ),
-    )
-    result = LLMLifecycle(response_timeout_seconds=timeout).complete(request, dialect)
-    reasoning_text = result.reasoning.text if result.reasoning is not None else ""
-    if not result.text.strip() and not reasoning_text.strip() and not result.tool_calls:
-        raise RuntimeError("Provider returned no text, reasoning, or tool calls")
+    first = probe_first_token(selection, FIRST_TOKEN_PROBE_SECONDS)
     return {
         "target": _llm_target_label(target),
         "dialect_name": dialect_name,
         "model": target["model"],
         "represented_configs": sorted(target.get("represented_configs") or []),
-        "response_chars": len(result.text),
-        "reasoning_chars": len(reasoning_text),
-        "tool_calls": len(result.tool_calls),
-        "stop_reason": result.stop_reason,
+        "first_event": first.event_type,
+        "first_event_chars": first.content_chars,
     }
 
 

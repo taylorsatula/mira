@@ -38,7 +38,12 @@ class AsyncActivityTrinket(EventAwareTrinket):
 
         rows = db.select(
             "sidebar_activity",
-            where="status NOT IN ('dismissed', 'resolved')",
+            # phoneafriend rows carry the full consult response in summary
+            # (SidebarAgent._exit) — rendering them would echo every
+            # consult's answer as a feed line; the response belongs to the
+            # subagent_tool result, not the activity feed.
+            where="status NOT IN ('dismissed', 'resolved') "
+                  "AND interface_name != 'phoneafriend'",
             order_by="updated_at DESC",
         )
 
@@ -50,7 +55,6 @@ class AsyncActivityTrinket(EventAwareTrinket):
 
     def _render_items(self, rows: list[dict]) -> list[str]:
         """Group items by interface and render one line per thread."""
-        # Group by interface_name
         interfaces: dict[str, list[dict]] = {}
         for row in rows:
             iface = row['interface_name']

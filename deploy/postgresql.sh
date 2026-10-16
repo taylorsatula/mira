@@ -232,6 +232,23 @@ else
     exit 1
 fi
 
+# Ownership bootstrap: mira_admin owns every MIRA object and the step ledger
+# exists, so every later database step runs as mira_admin with no superuser.
+echo -ne "${DIM}${ARROW}${RESET} Handing database ownership to mira_admin... "
+if [ "$OS" = "linux" ]; then
+    BOOTSTRAP_CMD=(sudo -u postgres psql -d mira_service -v ON_ERROR_STOP=1 -f /opt/mira/app/deploy/bootstrap_adopt.sql)
+else
+    BOOTSTRAP_CMD=(psql -d mira_service -v ON_ERROR_STOP=1 -f /opt/mira/app/deploy/bootstrap_adopt.sql)
+fi
+if BOOTSTRAP_OUT="$("${BOOTSTRAP_CMD[@]}" 2>&1)"; then
+    echo -e "${CHECKMARK}"
+else
+    echo -e "${ERROR}"
+    print_error "Failed to hand database ownership to mira_admin"
+    printf '%s\n' "$BOOTSTRAP_OUT" | tail -25 | sed 's/^/    /'
+    exit 1
+fi
+
 # Route every model_configs entry at local llama-server instances.
 # An offline install has no cloud provider, so all five routes are rewritten to
 # OpenAI-compatible local endpoints with api_key_name cleared to '' (the
@@ -549,3 +566,30 @@ vault_put_with_backup secret/mira/services \
     "${SMTP_ARGS[@]}"
 
 print_success "All credentials configured in Vault"
+
+# Database steps: records this install at the release's last step (and runs
+# any reference-data step), so the first `mira update` starts from a known
+# point. Runs as mira_admin from the Vault URL just stored; the ownership
+# bootstrap above means no superuser access is needed.
+echo -ne "${DIM}${ARROW}${RESET} Recording the database's upgrade steps... "
+if PG_BIN_FOR_STEPS="$(pg_bindir 2>/dev/null)"; then
+    PATH="$PG_BIN_FOR_STEPS:$PATH"
+    export PATH
+fi
+STEPS_OUT=""
+STEPS_STATUS=0
+STEPS_OUT="$(cd /opt/mira/app && \
+    VAULT_ADDR="http://127.0.0.1:8200" \
+    VAULT_ROLE_ID="$(cat /opt/vault/role-id.txt)" \
+    VAULT_SECRET_ID="$(cat /opt/vault/secret-id.txt)" \
+    PYTHONPATH=/opt/mira/app /opt/mira/app/venv/bin/python3 -P -m scripts.migrate migrate \
+        --backups-dir /opt/mira/backups --env-file /opt/mira/systemone.env 2>&1)" || STEPS_STATUS=$?
+if [ "$STEPS_STATUS" -eq 0 ]; then
+    echo -e "${CHECKMARK}"
+else
+    echo -e "${ERROR}"
+    print_error "The database upgrade steps did not run (exit $STEPS_STATUS)"
+    printf '%s\n' "$STEPS_OUT" | tail -25 | sed 's/^/    /'
+    print_info "Fix the cause above, then run: cd /opt/mira/app && VAULT_ADDR=http://127.0.0.1:8200 VAULT_ROLE_ID=\$(cat /opt/vault/role-id.txt) VAULT_SECRET_ID=\$(cat /opt/vault/secret-id.txt) PYTHONPATH=/opt/mira/app venv/bin/python3 -P -m scripts.migrate migrate"
+    exit 1
+fi

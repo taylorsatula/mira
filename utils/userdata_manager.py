@@ -19,22 +19,22 @@ from uuid import UUID
 
 from cryptography.fernet import Fernet
 
+from utils.userdata_migrations import run_userdata_migrations, stamp_userdata_head
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from cns.integration.event_bus import EventBus
 
-# Module-level cache for UserDataManager instances
 _manager_cache: Dict[str, "UserDataManager"] = {}
 
-# Guards every access to _manager_cache: get_user_data_manager's check-then-act
-# (create-and-cache runs entirely under the lock so two concurrent first
-# accesses can never overwrite each other's slot and orphan a live SQLite
-# connection) and clear_manager_cache's per-user close/delete and full-cache
-# iteration. A plain Lock is sufficient — no guarded path re-enters the cache.
+# Guards every _manager_cache access: get_user_data_manager's check-then-act —
+# create-and-cache under the lock, so concurrent first accesses cannot overwrite
+# a slot and orphan a live SQLite connection — plus clear_manager_cache's
+# per-user close/delete and full-cache iteration. Plain Lock suffices: no guarded
+# path re-enters the cache.
 _manager_cache_lock = threading.Lock()
 
-# Canonical CREATE statements for the domaindoc tables.
 # id columns use AUTOINCREMENT so a deleted doc's rowid is never reused
 # (plain INTEGER PRIMARY KEY reuses max(rowid)+1, which can graft deleted
 # content into a newly created document).
@@ -86,6 +86,29 @@ _DOMAINDOC_DDL = {
 # notes in scratchpad, cleaned up by SidebarDispatcher._maybe_cleanup().
 # Created via agents.base.ensure_activity_schema() (CREATE ... IF NOT EXISTS);
 # sidebar_activity is also created at every user-DB open.
+_PAGER_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_pager_devices_user_id ON pager_devices(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_pager_devices_active ON pager_devices(active)",
+    "CREATE INDEX IF NOT EXISTS idx_pager_trust_user_id ON pager_trust(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_pager_trust_trusting_device ON pager_trust(trusting_device_id)",
+    "CREATE INDEX IF NOT EXISTS idx_pager_messages_user_id ON pager_messages(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_pager_messages_sender ON pager_messages(sender_id)",
+    "CREATE INDEX IF NOT EXISTS idx_pager_messages_recipient ON pager_messages(recipient_id)",
+    "CREATE INDEX IF NOT EXISTS idx_pager_messages_expires ON pager_messages(expires_at)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_pager_messages_external_id "
+    "ON pager_messages(user_id, external_message_id) WHERE external_message_id IS NOT NULL",
+)
+
+_DOMAINDOC_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_domaindocs_label ON domaindocs(label)",
+    "CREATE INDEX IF NOT EXISTS idx_domaindocs_enabled ON domaindocs(enabled)",
+    "CREATE INDEX IF NOT EXISTS idx_domaindocs_archived ON domaindocs(archived)",
+    "CREATE INDEX IF NOT EXISTS idx_sections_domaindoc ON domaindoc_sections(domaindoc_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sections_collapsed ON domaindoc_sections(domaindoc_id, collapsed)",
+    "CREATE INDEX IF NOT EXISTS idx_sections_parent ON domaindoc_sections(parent_section_id)",
+    "CREATE INDEX IF NOT EXISTS idx_versions_domaindoc ON domaindoc_versions(domaindoc_id)",
+)
+
 ACTIVITY_TABLE_DDL = """\
 CREATE TABLE IF NOT EXISTS sidebar_activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,7 +175,7 @@ class UserDataManager:
             self._conn.row_factory = sqlite3.Row
             # Enable WAL mode for concurrent read/write support
             self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA busy_timeout=5000")  # Wait up to 5s for locks
+            self._conn.execute("PRAGMA busy_timeout=5000")
             # Enforce foreign keys (per-connection in SQLite). Without this, every
             # ON DELETE CASCADE in the schema is inert and deletes orphan child rows.
             self._conn.execute("PRAGMA foreign_keys=ON")
@@ -189,40 +212,40 @@ class UserDataManager:
         return self.base_dir / "userdata.db"
     
     def _ensure_database(self):
-        """Ensure database exists and schemas are current.
-
-        Always runs schema initialization since CREATE TABLE IF NOT EXISTS
-        is idempotent. This ensures new tables are added to existing databases
-        when features are deployed.
-        """
-        if not self.db_path.exists():
+        """Ensure the database exists and its schema is at ``USERDATA_HEAD``."""
+        new_file = not self.db_path.exists()
+        if new_file:
             self.db_path.touch()
             logger.info(f"Created user database: {self.db_path}")
-        self._initialize_tool_schemas()
-    
-    def _initialize_tool_schemas(self):
-        """Initialize database schemas for all tools.
+        self._initialize_tool_schemas(new_file)
 
-        Schema ownership is intentionally inline while migrations are small and
-        additive. If user DB migrations become order-sensitive again, introduce
-        versioned migrations instead of growing this startup path.
+    def _initialize_tool_schemas(self, new_file: bool):
+        """
+        Tables (CREATE IF NOT EXISTS) → versioned steps (``utils/userdata_migrations.py``;
+        a new file is stamped at head instead, its tables already being today's) → indexes,
+        which may reference columns a step adds.
         """
         logger.info(f"Initializing tool schemas for user {self.user_id}")
 
-        # Initialize PagerTool schema
         self._init_pager_schema()
-
-        # Initialize Domaindoc schema
         self._init_domaindoc_schema()
-
-        # Initialize ContactsTool schema
         self._init_contacts_schema()
+        self.connection.commit()
 
-        # Initialize trigger rules schema (sidebar agent trigger filters)
+        if new_file:
+            stamp_userdata_head(self.connection)
+        else:
+            run_userdata_migrations(self.connection, self._encrypt_value)
+
+        cursor = self.connection.cursor()
+        for index_sql in _PAGER_INDEXES + _DOMAINDOC_INDEXES:
+            cursor.execute(index_sql)
+        self.connection.commit()
+
         self._init_trigger_rules_schema()
 
-        # Initialize the sidebar-activity schema so heartbeat pregating and
-        # dispatcher dedup work from first boot, before any agent has run.
+        # Initialize the sidebar-activity schema so dispatcher dedup works
+        # from first boot, before any agent has run.
         self._init_sidebar_activity_schema()
 
         logger.info("Tool schemas initialized successfully")
@@ -230,9 +253,8 @@ class UserDataManager:
     def _init_sidebar_activity_schema(self):
         """Create the sidebar_activity table at every user-DB open.
 
-        The table then exists from first boot (heartbeat pregating and
-        dispatcher dedup read it) instead of appearing only when the first
-        agent runs. DDL: module-level ACTIVITY_TABLE_DDL / ACTIVITY_INDEX_DDL.
+        The table then exists from first boot (the dispatcher's dedup reads
+        it) instead of appearing only when the first agent runs. DDL: module-level ACTIVITY_TABLE_DDL / ACTIVITY_INDEX_DDL.
         """
         cursor = self.connection.cursor()
         cursor.execute(ACTIVITY_TABLE_DDL)
@@ -243,7 +265,6 @@ class UserDataManager:
         """Initialize PagerTool database schema."""
         cursor = self.connection.cursor()
 
-        # Pager devices table
         devices_sql = """
         CREATE TABLE IF NOT EXISTS pager_devices (
             id TEXT PRIMARY KEY,
@@ -258,7 +279,6 @@ class UserDataManager:
         )
         """
 
-        # Pager trust table
         trust_sql = """
         CREATE TABLE IF NOT EXISTS pager_trust (
             id TEXT PRIMARY KEY,
@@ -274,7 +294,6 @@ class UserDataManager:
         )
         """
 
-        # Pager messages table
         messages_sql = """
         CREATE TABLE IF NOT EXISTS pager_messages (
             id TEXT PRIMARY KEY,
@@ -297,199 +316,17 @@ class UserDataManager:
         )
         """
 
-        # Create indexes
-        indexes_sql = [
-            "CREATE INDEX IF NOT EXISTS idx_pager_devices_user_id ON pager_devices(user_id)",
-            "CREATE INDEX IF NOT EXISTS idx_pager_devices_active ON pager_devices(active)",
-            "CREATE INDEX IF NOT EXISTS idx_pager_trust_user_id ON pager_trust(user_id)",
-            "CREATE INDEX IF NOT EXISTS idx_pager_trust_trusting_device ON pager_trust(trusting_device_id)",
-            "CREATE INDEX IF NOT EXISTS idx_pager_messages_user_id ON pager_messages(user_id)",
-            "CREATE INDEX IF NOT EXISTS idx_pager_messages_sender ON pager_messages(sender_id)",
-            "CREATE INDEX IF NOT EXISTS idx_pager_messages_recipient ON pager_messages(recipient_id)",
-            "CREATE INDEX IF NOT EXISTS idx_pager_messages_expires ON pager_messages(expires_at)",
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pager_messages_external_id "
-            "ON pager_messages(user_id, external_message_id) WHERE external_message_id IS NOT NULL"
-        ]
-
-        # Execute schema creation
         cursor.execute(devices_sql)
         cursor.execute(trust_sql)
         cursor.execute(messages_sql)
-
-        self._migrate_pager_schema(cursor)
-
-        # Create indexes
-        for index_sql in indexes_sql:
-            cursor.execute(index_sql)
-
-        self.connection.commit()
-
-    def _migrate_pager_schema(self, cursor: sqlite3.Cursor) -> None:
-        """Add encrypted pager columns to existing per-user databases."""
-        cursor.execute("PRAGMA table_info(pager_devices)")
-        device_columns = {row[1] for row in cursor.fetchall()}
-
-        if "encrypted__name" not in device_columns:
-            cursor.execute("ALTER TABLE pager_devices ADD COLUMN encrypted__name TEXT")
-            logger.info("Migrated pager_devices: added encrypted__name column")
-        if "encrypted__description" not in device_columns:
-            cursor.execute("ALTER TABLE pager_devices ADD COLUMN encrypted__description TEXT")
-            logger.info("Migrated pager_devices: added encrypted__description column")
-
-        if "name" in device_columns:
-            rows = cursor.execute(
-                "SELECT id, name FROM pager_devices "
-                "WHERE name IS NOT NULL AND encrypted__name IS NULL"
-            ).fetchall()
-            for row in rows:
-                cursor.execute(
-                    "UPDATE pager_devices SET encrypted__name = :name WHERE id = :id",
-                    {"id": row["id"], "name": self._encrypt_value(row["name"])},
-                )
-        if "description" in device_columns:
-            rows = cursor.execute(
-                "SELECT id, description FROM pager_devices "
-                "WHERE description IS NOT NULL AND encrypted__description IS NULL"
-            ).fetchall()
-            for row in rows:
-                cursor.execute(
-                    "UPDATE pager_devices SET encrypted__description = :description WHERE id = :id",
-                    {"id": row["id"], "description": self._encrypt_value(row["description"])},
-                )
-
-        cursor.execute("PRAGMA table_info(pager_trust)")
-        trust_columns = {row[1] for row in cursor.fetchall()}
-        if "encrypted__trusted_name" not in trust_columns:
-            cursor.execute("ALTER TABLE pager_trust ADD COLUMN encrypted__trusted_name TEXT")
-            logger.info("Migrated pager_trust: added encrypted__trusted_name column")
-
-        if "trusted_name" in trust_columns:
-            rows = cursor.execute(
-                "SELECT id, trusted_name FROM pager_trust "
-                "WHERE trusted_name IS NOT NULL AND encrypted__trusted_name IS NULL"
-            ).fetchall()
-            for row in rows:
-                cursor.execute(
-                    "UPDATE pager_trust SET encrypted__trusted_name = :trusted_name WHERE id = :id",
-                    {"id": row["id"], "trusted_name": self._encrypt_value(row["trusted_name"])},
-                )
-        self.connection.commit()
 
     def _init_domaindoc_schema(self):
         """Initialize Domaindoc database schema for section-aware storage."""
         cursor = self.connection.cursor()
 
-        # Domain metadata (replaces manifest.json)
-        # Note: 'label' is the single identifier - used for both lookups and display
-        # Section-level storage (supports one level of nesting via parent_section_id)
-        # Version history (operation diffs)
-        # DDL lives in _DOMAINDOC_DDL (module level) - shared with the rebuild migration.
-
-        # Create indexes
-        indexes_sql = [
-            "CREATE INDEX IF NOT EXISTS idx_domaindocs_label ON domaindocs(label)",
-            "CREATE INDEX IF NOT EXISTS idx_domaindocs_enabled ON domaindocs(enabled)",
-            "CREATE INDEX IF NOT EXISTS idx_domaindocs_archived ON domaindocs(archived)",
-            "CREATE INDEX IF NOT EXISTS idx_sections_domaindoc ON domaindoc_sections(domaindoc_id)",
-            "CREATE INDEX IF NOT EXISTS idx_sections_collapsed ON domaindoc_sections(domaindoc_id, collapsed)",
-            "CREATE INDEX IF NOT EXISTS idx_sections_parent ON domaindoc_sections(parent_section_id)",
-            "CREATE INDEX IF NOT EXISTS idx_versions_domaindoc ON domaindoc_versions(domaindoc_id)",
-        ]
-
-        # Execute schema creation
+        # DDL lives in _DOMAINDOC_DDL (module level) — shared with the versions rebuild step.
         for ddl in _DOMAINDOC_DDL.values():
             cursor.execute(ddl)
-
-        # Run migrations for existing databases (must precede index creation
-        # since indexes may reference columns added by migrations)
-        self._migrate_domaindoc_schema(cursor)
-
-        # Create indexes
-        for index_sql in indexes_sql:
-            cursor.execute(index_sql)
-
-        self.connection.commit()
-
-    def _migrate_domaindoc_schema(self, cursor: sqlite3.Cursor) -> None:
-        """Run schema migrations for domaindoc tables.
-
-        Handles adding new columns to existing databases and setting
-        appropriate defaults for existing data. Must run BEFORE index
-        creation since indexes may reference columns added here.
-        """
-        # Migrate domaindocs table
-        cursor.execute("PRAGMA table_info(domaindocs)")
-        domaindoc_columns = {row[1] for row in cursor.fetchall()}
-
-        if "archived" not in domaindoc_columns:
-            cursor.execute(
-                "ALTER TABLE domaindocs ADD COLUMN archived BOOLEAN DEFAULT FALSE"
-            )
-            self.connection.commit()
-            logger.info("Migrated domaindocs: added archived column")
-
-        # Migrate domaindoc_sections table
-        cursor.execute("PRAGMA table_info(domaindoc_sections)")
-        section_columns = {row[1] for row in cursor.fetchall()}
-
-        if "pinned" not in section_columns:
-            cursor.execute(
-                "ALTER TABLE domaindoc_sections ADD COLUMN pinned BOOLEAN DEFAULT FALSE"
-            )
-            # Migrate: set pinned=TRUE for top-level sections that were previously
-            # always-expanded (sort_order=0 with no parent)
-            cursor.execute(
-                "UPDATE domaindoc_sections SET pinned = TRUE "
-                "WHERE sort_order = 0 AND parent_section_id IS NULL"
-            )
-            self.connection.commit()
-            logger.info("Migrated domaindoc_sections: added pinned column")
-
-        if "encrypted__summary" not in section_columns:
-            cursor.execute(
-                "ALTER TABLE domaindoc_sections ADD COLUMN encrypted__summary TEXT DEFAULT NULL"
-            )
-            self.connection.commit()
-            logger.info("Migrated domaindoc_sections: added encrypted__summary column")
-
-        self._migrate_domaindoc_versions_unique(cursor)
-
-    def _migrate_domaindoc_versions_unique(self, cursor: sqlite3.Cursor) -> None:
-        """Rebuild domaindoc_versions with per-section uniqueness.
-
-        Version numbering is per section (cns/api/actions.py:_record_version
-        numbers versions with MAX(version_num) filtered by section_id), so the
-        uniqueness constraint is (domaindoc_id, section_id, version_num); the
-        original (domaindoc_id, version_num) constraint rejected the second
-        section's version 1. SQLite cannot ALTER a table constraint, so the
-        table is rebuilt once when the old constraint is detected, copying
-        existing rows verbatim — no row is renumbered or rewritten.
-        """
-        cursor.execute("PRAGMA index_list(domaindoc_versions)")
-        for index_row in cursor.fetchall():
-            index_name = index_row[1]
-            is_unique = bool(index_row[2])
-            if not is_unique or '"' in index_name:
-                continue
-            cursor.execute(f'PRAGMA index_info("{index_name}")')
-            columns = tuple(row[2] for row in cursor.fetchall())
-            if columns != ("domaindoc_id", "version_num"):
-                continue
-            cursor.execute("ALTER TABLE domaindoc_versions RENAME TO domaindoc_versions_old")
-            cursor.execute(_DOMAINDOC_DDL["domaindoc_versions"])
-            cursor.execute(
-                "INSERT INTO domaindoc_versions "
-                "(id, domaindoc_id, section_id, version_num, operation, encrypted__diff_data, created_at) "
-                "SELECT id, domaindoc_id, section_id, version_num, operation, "
-                "encrypted__diff_data, created_at FROM domaindoc_versions_old ORDER BY id"
-            )
-            cursor.execute("DROP TABLE domaindoc_versions_old")
-            self.connection.commit()
-            logger.info(
-                "Migrated domaindoc_versions: uniqueness is now "
-                "(domaindoc_id, section_id, version_num) — per-section version numbering"
-            )
-            return
 
     def _init_contacts_schema(self):
         """Initialize ContactsTool database schema."""
@@ -510,23 +347,6 @@ class UserDataManager:
         )
         """
         cursor.execute(contacts_sql)
-        self._migrate_contacts_schema(cursor)
-        self.connection.commit()
-
-    def _migrate_contacts_schema(self, cursor: sqlite3.Cursor) -> None:
-        """Add optional contact fields to existing per-user databases."""
-        cursor.execute("PRAGMA table_info(contacts)")
-        contact_columns = {row[1] for row in cursor.fetchall()}
-        for column in (
-            "encrypted__street",
-            "encrypted__city",
-            "encrypted__state",
-            "encrypted__zip",
-            "encrypted__pager_address",
-        ):
-            if column not in contact_columns:
-                cursor.execute(f"ALTER TABLE contacts ADD COLUMN {column} TEXT")
-                logger.info("Migrated contacts: added %s column", column)
 
     def _init_trigger_rules_schema(self):
         """Initialize trigger_rules table for per-user sidebar trigger filters.
@@ -564,7 +384,7 @@ class UserDataManager:
         """Encrypt a value for storage."""
         json_str = json.dumps(value)
         encrypted_token = self.fernet.encrypt(json_str.encode())
-        return encrypted_token.decode()  # Fernet returns base64-encoded bytes
+        return encrypted_token.decode()
     
     def _decrypt_value(self, encrypted_str: str) -> Any:
         """Decrypt a value from storage. Raises on cipher or JSON failure."""
@@ -587,7 +407,6 @@ class UserDataManager:
                 # Keep numeric types as-is for proper SQL comparisons
                 result[key] = value
             else:
-                # Convert other types to string
                 result[key] = str(value)
         return result
     
@@ -607,13 +426,11 @@ class UserDataManager:
         cursor.execute(query, params or {})
 
         if cursor.description:
-            # SELECT query - return rows as dicts
             results = [dict(row) for row in cursor.fetchall()]
             # Close any implicit read transaction to ensure fresh reads
             self.connection.commit()
             return results
         else:
-            # INSERT/UPDATE/DELETE - commit and return empty list
             self.connection.commit()
             return []
 

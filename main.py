@@ -42,36 +42,47 @@ from cns.api.base import APIError, create_error_response, generate_request_id
 from utils.scheduler_service import scheduler_service
 from utils.scheduled_tasks import initialize_all_scheduled_tasks
 
-# Suppress routine APScheduler job execution logs (running/success/debug chatter)
 logging.getLogger('apscheduler.executors.default').setLevel(logging.WARNING)
 logging.getLogger('apscheduler.scheduler').setLevel(logging.WARNING)
-# logging.getLogger('tools.implementations.imagegen_tool').setLevel(logging.DEBUG)
 
 logger = logging.getLogger(__name__)
+
+# The in-tree browser client. Resolved from this file, not the process cwd, so
+# the pages serve regardless of where the server is launched from.
+UI_BROWSER_DIR = Path(__file__).resolve().parent / "ui" / "browser"
+
+# Every file the page routes below serve by path. Checked at app construction
+# so a missing file fails the boot, not the first page request.
+UI_BROWSER_FILES = (
+    "chat/index.html",
+    "memories/index.html",
+    "domaindocs/index.html",
+    "settings/index.html",
+    "favicon.ico",
+    "apple-touch-icon.png",
+    "manifest.json",
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifecycle management."""
     
-    # Startup
     logger.info("  Starting MIRA...\n\n\n")
     logger.info("====================")
 
     # Two-mode identity bootstrap: `single` auto-provisions its local account
     # lazily through GET /v0/auth/local/session on first visit; `multi`
-    # bootstraps through public signup and magic links. Neither seeds anything
-    # at boot.
+    # bootstraps through public signup and magic links. Neither mode seeds
+    # anything at boot.
     logger.info(f"Auth mode: {auth_mode()}")
 
 
-    # Configure FastAPI thread pool for synchronous endpoints (per-worker)
     from anyio import to_thread
     thread_limit = config.api_server.sync_endpoint_thread_limit
     to_thread.current_default_thread_limiter().total_tokens = thread_limit
     logger.info(f"FastAPI thread pool configured for {thread_limit} concurrent threads")
 
-    # Pre-initialize expensive singleton resources at startup
     logger.info("Pre-initializing singleton resources...")
 
     # Preload all Vault secrets into memory cache (prevents token expiration issues)
@@ -82,7 +93,6 @@ async def lifespan(app: FastAPI):
         logger.critical(f"Failed to preload Vault secrets: {e}")
         raise RuntimeError(f"vault initialization failed - cannot start MIRA: {e}") from e
 
-    # Load announcement config (cached for lifetime of process)
     try:
         load_announcement()
     except Exception as e:
@@ -98,7 +108,6 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(f"embeddings initialization failed - cannot start MIRA: {e}") from e
     logger.info(f"Embeddings provider initialized: {type(embeddings_provider).__name__}")
     
-    # Initialize continuum repository (creates DB connection pool)
     from cns.infrastructure.continuum_repository import get_continuum_repository
     try:
         continuum_repo = get_continuum_repository()
@@ -129,12 +138,11 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(f"llm_provider initialization failed - cannot start MIRA: {e}") from e
 
     # Warm the dialect registry: importing every dialect module (including the
-    # anthropic SDK) costs hundreds of milliseconds; doing it lazily would land
-    # on the first LLM request of every fresh process instead of here at boot.
+    # anthropic SDK) is slow enough that doing it lazily would land on the
+    # first LLM request of every fresh process instead of here at boot.
     from clients.llm.dialect_registry import get_registry
     get_registry().discover()
 
-    # Initialize lt_memory factory following MIRA's singleton pattern
     logger.info("Initializing lt_memory factory...")
     try:
         from utils.database_session_manager import get_shared_session_manager
@@ -151,7 +159,6 @@ async def lifespan(app: FastAPI):
         logger.critical(f"Failed to initialize lt_memory factory: {e}")
         raise RuntimeError(f"lt_memory initialization failed - cannot start MIRA: {e}") from e
 
-    # Initialize orchestrator as singleton
     logger.info("Initializing continuum orchestrator...")
     from cns.integration.factory import create_cns_orchestrator
     from cns.services.orchestrator import initialize_orchestrator
@@ -164,25 +171,12 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(f"cns_orchestrator initialization failed - cannot start MIRA: {e}") from e
     logger.info("CNS Orchestrator initialized as global singleton")
 
-    # Flush Valkey caches on startup except auth sessions, CSRF tokens paired
-    # with them, and rate limiting. `csrf:` must be listed because
-    # auth/session.py writes `csrf:<digest>` alongside `session:<digest>` and
-    # the session revocation helpers delete both together — flushing CSRF
-    # while preserving sessions (O-10) would 403 the first
-    # cookie-authenticated write after every restart.
-    # The `pending_memories*` prefixes preserve the durable queue of
-    # user-confirmed manual memories (memory_tool.create_memory) plus its
-    # `pending_memories_done:` / `pending_memories_attempts:` idempotency
-    # markers — these exist nowhere else, so a restart must not destroy them.
-    logger.info("Flushing Valkey caches (preserving sessions, CSRF tokens, rate limits and pending memories)...")
-    from clients.valkey_client import get_valkey_client
+    logger.info("Flushing Valkey caches (preserving sessions, CSRF tokens, rate limits, pending memories and compaction reports)...")
+    from clients.valkey_client import BOOT_FLUSH_PRESERVE_PREFIXES, get_valkey_client
     try:
         valkey_client = get_valkey_client()
         flushed_count = valkey_client.flush_except_whitelist(
-            preserve_prefixes=[
-                "session:", "csrf:", "rate_limit:", "heartbeat:",
-                "pending_memories:", "pending_memories_done:", "pending_memories_attempts:",
-            ]
+            preserve_prefixes=list(BOOT_FLUSH_PRESERVE_PREFIXES)
         )
     except Exception as e:
         logger.critical(f"Failed to flush Valkey caches on startup: {e}")
@@ -199,30 +193,25 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Playwright not available: {e}")
         logger.warning("web_tool will not be able to render JavaScript-heavy pages")
 
-    # Event bus is synchronous
     logger.info("Event bus initialized (synchronous)")
 
     try:
-        # Initialize all scheduled tasks through central registry
         initialize_all_scheduled_tasks(scheduler_service)
 
-        # Register segment timeout detection job (needs event_bus from orchestrator)
         from utils.scheduled_tasks import register_segment_timeout_job, register_sidebar_dispatcher_job
         register_segment_timeout_job(scheduler_service, orchestrator.event_bus)
 
-        # Register sidebar dispatcher (needs tool_repo + event_bus)
         register_sidebar_dispatcher_job(
             scheduler_service, orchestrator.tool_repo, orchestrator.event_bus
         )
 
-        # Register heartbeat wake cycle (double gate: registration skipped when
-        # disabled; the tick re-checks config every time it fires)
-        from cns.services.heartbeat_service import register_heartbeat_job
-        register_heartbeat_job(scheduler_service)
-
-        # Register the daily release check (GitHub releases/latest -> VERSION)
         from utils.update_check import register_update_check_job
         register_update_check_job(scheduler_service)
+
+        # Register the failover recovery probe (skips itself when the diverter
+        # is disabled in config, so the POST required-job set stays untouched)
+        from utils.failover_jobs import register_failover_probe_job
+        register_failover_probe_job(scheduler_service)
 
         scheduler_service.start()
     except Exception as e:
@@ -251,7 +240,6 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(f"segment_timeout_check failed - cannot start MIRA: {e}") from e
     logger.info("Startup timeout check complete (stale segments will collapse via event pipeline)")
 
-    # Verify Vault connection (non-blocking)
     from clients.vault_client import test_vault_connection
     vault_status = test_vault_connection()
     if vault_status["status"] != "success":
@@ -303,42 +291,32 @@ async def lifespan(app: FastAPI):
     
     
     
-    ###
-    #
     
     yield
     
-    #
-    ###
     
     
     
     
     
-    # Shutdown
     logger.info("Shutting down MIRA...")
     scheduler_service.stop()
 
-    # Close all active WebSocket connections
     from cns.api.websocket_chat import close_all_connections
     await close_all_connections()
     logger.info("WebSocket connections closed")
     
-    # Shutdown event bus
     if orchestrator.event_bus:
         orchestrator.event_bus.shutdown()
         logger.info("Event bus shutdown complete")
     
-    # Shutdown Valkey client
     from clients.valkey_client import get_valkey_client
     valkey = get_valkey_client()
     if valkey:
         await valkey.shutdown()
     
-    # Clean up singleton resources
     logger.info("Cleaning up singleton resources...")
 
-    # Clean up lt_memory factory
     try:
         lt_memory_factory = get_lt_memory_factory()
         if lt_memory_factory:
@@ -347,7 +325,6 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Error cleaning up LT_Memory factory: {e}")
 
-    # Shutdown PlaywrightService
     try:
         from utils.playwright_service import PlaywrightService
         if PlaywrightService._instance:
@@ -356,12 +333,10 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Error shutting down PlaywrightService: {e}")
 
-    # Clean up UserDataManager SQLite connections
     from utils.userdata_manager import clear_manager_cache
     clear_manager_cache()
     logger.info("UserDataManager cache cleared (SQLite connections closed)")
 
-    # Clean up database connections
     from clients.postgres_client import PostgresClient as ShutdownPostgresClient
     ShutdownPostgresClient.close_all_pools()
     logger.info("PostgreSQL connection pools closed")
@@ -384,14 +359,12 @@ def create_app() -> FastAPI:
         lifespan=lifespan
     )
     
-    # Global exception handlers for consistent error responses
     @app.exception_handler(ValidationError)
     async def validation_error_handler(request: Request, exc: ValidationError):
         """Handle Pydantic validation errors."""
         request_id = generate_request_id()
         errors = exc.errors()
         
-        # Format validation errors consistently
         formatted_errors = []
         for error in errors:
             formatted_errors.append({
@@ -415,7 +388,6 @@ def create_app() -> FastAPI:
         request_id = generate_request_id()
         errors = exc.errors()
         
-        # Format validation errors with field details
         formatted_errors = []
         for error in errors:
             formatted_errors.append({
@@ -428,7 +400,6 @@ def create_app() -> FastAPI:
             APIError("REQUEST_VALIDATION_ERROR", "Invalid request format", {"detail": formatted_errors}),
             request_id
         )
-        # Keep FastAPI's standard validation error format for compatibility
         return JSONResponse(
             status_code=422,
             content={"detail": formatted_errors}
@@ -483,10 +454,8 @@ def create_app() -> FastAPI:
         """Handle all unhandled exceptions."""
         request_id = generate_request_id()
         
-        # Log the actual error for debugging
         logger.error(f"Unhandled exception (request_id: {request_id}): {exc}", exc_info=True)
         
-        # Return safe error message to client
         response = create_error_response(
             APIError("INTERNAL_ERROR", "An unexpected error occurred", {"request_id": request_id}),
             request_id
@@ -501,8 +470,7 @@ def create_app() -> FastAPI:
     app.add_middleware(PerfMiddleware)
     # CSP posture is governed by MIRA_CSP=off|strict, parsed strictly when
     # this constructor runs (auth/security_middleware.py). It takes no
-    # importmap hash: the CRM workspace import-map exception has no
-    # counterpart in the retained web UI.
+    # importmap hash: the browser client (ui/browser/) loads no import map.
     app.add_middleware(SecurityHeadersMiddleware)
 
     if config.api_server.enable_cors:
@@ -514,7 +482,6 @@ def create_app() -> FastAPI:
             allow_headers=["*"],
         )
     
-    # API routes - v0 versioning (beta signal)
     app.include_router(health.router, prefix="/v0/api", tags=["health"])
     app.include_router(update.router, prefix="/v0/api", tags=["update"])  # Public update check
     # The auth surface mounts unconditionally in both modes; every caller
@@ -548,55 +515,59 @@ def create_app() -> FastAPI:
     register_perf_routes(app)
     install_db_instrumentation()
 
-    # Full web UI — page routes, plus root meta files and the /assets
-    # static mount. App pages gate behind get_current_user_for_pages in
-    # every mode: under `single` an unauthenticated visit round-trips
-    # through /v0/auth/local/session and its cookie, and under `multi` it
-    # gets the standard 401 envelope until the deployment ships its own
-    # sign-in surface (mira-OSS has no /login/ page). Root meta files
-    # and /assets carry no user data and stay public so a gated page can
-    # still load its own JS/CSS.
+    # Browser client (ui/browser/) — page routes, root meta files, and the
+    # /assets static mount. It is a single-user-mode surface: pages gate
+    # behind get_current_user_for_pages, so under `single` an unauthenticated
+    # visit round-trips through /v0/auth/local/session and its cookie, and
+    # under `multi` a page request gets the standard 401 envelope (mira-OSS
+    # has no /login/ page). Root meta files and /assets carry no user data
+    # and stay public so a gated page can still load its own JS/CSS.
+    for relative_path in UI_BROWSER_FILES:
+        required_file = UI_BROWSER_DIR / relative_path
+        if not required_file.is_file():
+            raise RuntimeError(f"Browser client file missing: {required_file}")
+
     page_dependencies = [Depends(auth_api.get_current_user_for_pages)]
-    if Path("web").exists():
-        @app.get("/", include_in_schema=False)
-        async def serve_root():
-            return RedirectResponse(url="/chat")
 
-        @app.get("/chat", include_in_schema=False, dependencies=page_dependencies)
-        @app.get("/chat/", include_in_schema=False, dependencies=page_dependencies)
-        async def serve_chat():
-            return FileResponse("web/chat/index.html")
+    @app.get("/", include_in_schema=False)
+    async def serve_root():
+        return RedirectResponse(url="/chat")
 
-        @app.get("/memories", include_in_schema=False, dependencies=page_dependencies)
-        @app.get("/memories/", include_in_schema=False, dependencies=page_dependencies)
-        async def serve_memories():
-            return FileResponse("web/memories/index.html")
+    @app.get("/chat", include_in_schema=False, dependencies=page_dependencies)
+    @app.get("/chat/", include_in_schema=False, dependencies=page_dependencies)
+    async def serve_chat():
+        return FileResponse(UI_BROWSER_DIR / "chat" / "index.html")
 
-        @app.get("/domaindocs", include_in_schema=False, dependencies=page_dependencies)
-        @app.get("/domaindocs/", include_in_schema=False, dependencies=page_dependencies)
-        async def serve_domaindocs():
-            return FileResponse("web/domaindocs/index.html")
+    @app.get("/memories", include_in_schema=False, dependencies=page_dependencies)
+    @app.get("/memories/", include_in_schema=False, dependencies=page_dependencies)
+    async def serve_memories():
+        return FileResponse(UI_BROWSER_DIR / "memories" / "index.html")
 
-        @app.get("/settings", include_in_schema=False, dependencies=page_dependencies)
-        @app.get("/settings/", include_in_schema=False, dependencies=page_dependencies)
-        async def serve_settings():
-            return FileResponse("web/settings/index.html")
+    @app.get("/domaindocs", include_in_schema=False, dependencies=page_dependencies)
+    @app.get("/domaindocs/", include_in_schema=False, dependencies=page_dependencies)
+    async def serve_domaindocs():
+        return FileResponse(UI_BROWSER_DIR / "domaindocs" / "index.html")
 
-        # Browser-expected static files from root
-        @app.get("/apple-touch-icon.png", include_in_schema=False)
-        async def serve_apple_touch_icon():
-            return FileResponse("web/apple-touch-icon.png")
+    @app.get("/settings", include_in_schema=False, dependencies=page_dependencies)
+    @app.get("/settings/", include_in_schema=False, dependencies=page_dependencies)
+    async def serve_settings():
+        return FileResponse(UI_BROWSER_DIR / "settings" / "index.html")
 
-        @app.get("/favicon.ico", include_in_schema=False)
-        async def serve_favicon():
-            return FileResponse("web/favicon.ico")
+    @app.get("/apple-touch-icon.png", include_in_schema=False)
+    async def serve_apple_touch_icon():
+        return FileResponse(UI_BROWSER_DIR / "apple-touch-icon.png")
 
-        @app.get("/manifest.json", include_in_schema=False)
-        async def serve_manifest():
-            return FileResponse("web/manifest.json")
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def serve_favicon():
+        return FileResponse(UI_BROWSER_DIR / "favicon.ico")
 
-        # Static assets (JS/CSS/fonts/images) — mounted after page routes
-        app.mount("/assets", StaticFiles(directory="web/assets"), name="assets")
+    @app.get("/manifest.json", include_in_schema=False)
+    async def serve_manifest():
+        return FileResponse(UI_BROWSER_DIR / "manifest.json")
+
+    # Static assets (JS/CSS/fonts/images) — mounted after page routes.
+    # StaticFiles raises at construction when the directory is missing.
+    app.mount("/assets", StaticFiles(directory=UI_BROWSER_DIR / "assets"), name="assets")
 
     return app
 
@@ -604,7 +575,6 @@ def create_app() -> FastAPI:
 def main():
     """Main entry point."""
 
-    # Parse command-line arguments
     parser = argparse.ArgumentParser(description='MIRA - AI Assistant with persistent memory')
     parser.add_argument('--firehose', action='store_true',
                        help='Enable firehose mode: log all LLM API calls to firehose_output.json for debugging')
@@ -616,7 +586,6 @@ def main():
         _toggle_traffic_tap(None, None)
 
     try:
-        # Set logging level
         logging.getLogger().setLevel(getattr(logging, config.system.log_level.upper(), logging.INFO))
         
         logger.info(f"Starting MIRA on {config.api_server.host}:{config.api_server.port}")
@@ -646,8 +615,20 @@ def main():
         from utils.power_on_self_test import run_pre_server_post_gate
         run_pre_server_post_gate()
         
-        # Run the server — Hypercorn manages SIGTERM/SIGINT natively
         asyncio.run(hypercorn.asyncio.serve(create_app(), hypercorn_config))
+
+        # An in-process restart request (bash_tool restart_mira) SIGTERMed
+        # this process at the requesting turn's end; hypercorn's graceful
+        # shutdown has drained every connection and run the lifespan
+        # shutdown. Exit with the dedicated non-zero code so the supervisor
+        # starts a fresh process (contract owner: utils/self_restart.py).
+        from utils.self_restart import RESTART_EXIT_CODE, restart_pending
+        if restart_pending():
+            logger.warning(
+                "Exiting with code %d: in-process restart was requested",
+                RESTART_EXIT_CODE,
+            )
+            sys.exit(RESTART_EXIT_CODE)
         
     except Exception as e:
         logger.error(f"Failed to start: {e}")

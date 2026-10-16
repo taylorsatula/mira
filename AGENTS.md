@@ -2,18 +2,21 @@
 
 **Complex problems require simple and clear solutions.**
 
-MIRA is a self-hosted personal AI assistant — persistent long-term memory, a user model and Persona that grow from conversation history, a terminal chat client. One operator's account per install by default (`auth/mode.py`, `MIRA_AUTH_MODE`); the server is a FastAPI app on Hypercorn with a streaming WebSocket chat protocol, plain HTTP chat, and opt-in federation and MCP mounts (`main.py`).
+MIRA is a self-hosted personal AI assistant — persistent long-term memory, a user model and Persona that grow from conversation history, a browser chat client the server itself serves and a terminal chat client (`ui/`). One operator's account per install by default (`auth/mode.py`, `MIRA_AUTH_MODE`); the server is a FastAPI app on Hypercorn with a streaming WebSocket chat protocol, plain HTTP chat, and opt-in federation and MCP mounts (`main.py`).
 
-**The spine — place every file against this flow.** A chat turn enters at `cns/api/` (HTTP or WS; auth installs the `user_id` contextvar; one turn per user via a Valkey lock) → the orchestrator composes the system prompt through an event-bus round-trip with `working_memory/` trinkets, surfaces memories from `lt_memory/`, and runs the LLM behind a DB-configured route name (`clients/llm/`) plus the tool loop (`tools/`) → `UnitOfWork.commit()` persists Postgres first, then the Valkey cache → events publish post-commit; subscribers react synchronously (`cns/core/events.py` taxonomy, `cns/integration/event_bus.py`): memory extraction on segment collapse, user-model/Persona/portrait pipelines, trinket refresh. Concurrently with turns: APScheduler jobs (segment-collapse sweep, memory scoring, entity merge, heartbeat wake cycle, auth cleanup) and autonomous sidebar agents (`agents/`).
+**The spine — place every file against this flow.** A chat turn enters at `cns/api/` (HTTP or WS; auth installs the `user_id` contextvar; one turn per user via a Valkey lock) → the orchestrator composes the system prompt through an event-bus round-trip with `working_memory/` trinkets, surfaces memories from `lt_memory/`, and runs the LLM behind a DB-configured route name (`clients/llm/`) plus the tool loop (`tools/`) → `UnitOfWork.commit()` persists Postgres first, then the Valkey cache → events publish post-commit; subscribers react synchronously (`cns/core/events.py` taxonomy, `cns/integration/event_bus.py`): memory extraction on segment collapse, user-model/Persona/portrait pipelines, trinket refresh. Concurrently with turns: APScheduler jobs (segment-collapse sweep, memory scoring, entity merge, auth cleanup) and autonomous sidebar agents (`agents/` — including the Heartbeat brief system's dispatcher trigger) (`agents/`).
 
 **Stack.** PostgreSQL + pgvector with RLS — user isolation is a database property enforced from the contextvar; never hand-filter queries (`clients/postgres_client.py`). Valkey (cache, sessions, queues, locks). Vault holds every credential; env vars and fallbacks are prohibited (`clients/vault_client.py`; per-user secrets via `utils/user_credentials.py`). Per-user encrypted SQLite for tool data (`encrypted__` column prefix). Embeddings and LLM inference resolve from DB config rows — local llama.cpp or any cloud provider, selected by route name, never hardcoded.
+
+**Tribal terms.** Did you encounter a tribal knowledge word that seems out of context in a user message or tool result? Go check it here: `docs/GLOSSARY.md` (one sentence per term, with the owning map).
 
 ## Nested AGENTS.md Maps — Shape & Maintenance
 
 Every directory with ≥2 source files, or any invariant not documented in its
 parent directory's map, has an `AGENTS.md` orientation map. Smaller
 directories are documented in the parent's `## Files` section. Full template
-and authoring rules: `docs/AGENTS_MAP_SPEC.md`.
+and authoring rules: the `maintaining-agentsmd-maps` skill (the global agent
+skill; the repo's maps are governed by it).
 
 **Map registry** — every directory with a map, and what it owns. A directory not
 listed here that meets the coverage gate needs a map created; a listed
@@ -22,7 +25,7 @@ directory whose map is missing is a defect.
 | Directory | Map owns |
 |---|---|
 | `agents/` | Sidebar-agent runtime: base-class loop mechanics, dispatcher, spawn paths |
-| `agents/implementations/` | Concrete agents (forage, while-the-cats-away, memory curator) and the Mode Contract |
+| `agents/implementations/` | Concrete agents (forage, while-the-cats-away, phone-a-friend, memory curator) and the Mode Contract |
 | `agents/triggers/` | Dispatcher work-item discovery triggers |
 | `auth/` | Passwordless identity, sessions, CSRF, API tokens, WebAuthn, account lifecycle |
 | `clients/` | External infrastructure clients: Vault, Postgres, Valkey, SQLite, embeddings, Lattice |
@@ -34,24 +37,28 @@ directory whose map is missing is a defect.
 | `cns/infrastructure/` | Persistence and caching: repositories, UnitOfWork, segment sentinel lifecycle |
 | `cns/integration/` | Event bus and CNS dependency-graph construction |
 | `cns/services/` | Turn orchestration, segment collapse, memory surfacing, user-model and Persona pipelines |
+| `cns/services/pollers/` | Segment-lifecycle-bound pollers: per-user threads started on a segment's first compose, stopped on collapse |
 | `config/` | Pydantic config schema, the config singleton, the system prompt |
 | `config/prompts/` | LLM prompt templates and the loader contract |
 | `deploy/` | Host-metal and Docker deployment tooling |
 | `deploy/docker/scripts/` | Container bootstrap and supervision scripts |
 | `deploy/lib/` | Shared bash helper libraries, Vault state machine |
+| `deploy/migrations/` | Versioned and repeatable database steps, the generated BASELINE fingerprint table, and the step authoring contract |
 | `deploy/vm/` | VM spin-up, dev-build deploy, and sarcophagus restore toolkit: modes, transports, sarcophagus contract, reference-host recipes |
-| `docs/` | Operator documentation, plus two cited authorities: `AGENTS_MAP_SPEC.md` (map shape) and `REGISTER.md` (writing register for any text a model reads) |
+| `docs/` | Operator documentation and process authorities: `REGISTER.md` (writing register for any text a model reads) and `AGENTS_MAP_RESEARCH.md` (research base behind the map law; the law lives in the `maintaining-agentsmd-maps` skill) |
 | `lt_memory/` | Long-term memory: storage, scoring, retrieval, linking, entity services |
 | `lt_memory/processing/` | Extraction pipeline and consolidation |
 | `mcp/` | Agent-facing check-in clients: the pi `talkto_mira` extension, its TUI-store twin contract, and the shared check-in mapping rows |
 | `scripts/` | Operational CLI entry points run against a deployed service |
-| `tests/` | The verification doctrine (NO MOCKS, probe-surface membership, the realtime verification loop) plus the probe-artifact homes: disposable exhibit, shared real-infra fixtures, admission-gated batteries — not a suite |
+| `tests/` | The verification doctrine (NO MOCKS, probe-surface membership, the realtime verification loop) plus the probe-artifact homes: shared real-infra fixtures, admission-gated batteries — not a suite |
 | `tests/fixtures/` | Reusable probe scaffolding: real-infrastructure setup/teardown, claim-free, no simulation |
 | `tests/protected/` | Admission-gated permanent verification batteries; the exact-phrase authorization rule and the no-mock, no-drift, cannot-execute requirements |
-| `tests/tmp/` | Display exhibit for the disposable-probe pattern: autodeleted-on-sight test policy, one exemplary probe |
 | `tools/` | Tool framework: base class, repository, config registry |
 | `tools/implementations/` | All concrete LLM-callable tools |
-| `tui/` | Streaming WebSocket terminal chat client: twin of the WS frame protocol (client side), single-writer screen and single-consumer `ChatSession` invariants, message-in-one-place rule, display sanitizing, endpoint store, headless token bootstrap |
+| `ui/` | The two chat clients: the rule that a server frame change updates both, and the cross-client twin code (reply display filter, backoff constants, history row grouping) |
+| `ui/browser/` | Browser client pages and assets: `main.py` serving contract and boot-time file check, single-user-mode auth, CSP-off reason, cache-bust tag, page controllers |
+| `ui/browser/assets/javascript/` | Browser client modules: the one HTTP path and CSRF retry, WS turn protocol (client side) with the frame-handling table, chat-page load order, listener ownership |
+| `ui/tui/` | Streaming WebSocket terminal chat client: twin of the WS frame protocol (client side), single-writer screen and single-consumer `ChatSession` invariants, message-in-one-place rule, display sanitizing, endpoint store, headless token bootstrap |
 | `utils/` | Cross-cutting infrastructure: identity, scheduling, storage, security, observability, power-on self-test |
 | `working_memory/` | Event-driven system-prompt composition via trinkets |
 | `working_memory/trinkets/` | Trinket implementations: one `variable_name` slot each |
@@ -62,11 +69,12 @@ file). The harness loads the full ancestor chain whenever a file in the
 directory is read, so those maps are present in context together with this
 one.
 
-**Shape, authoring rules, and audits:** the full map spec — fixed section order,
-the four Rule requirements, cross-map reciprocity (each fact has exactly one
-owning map; others cite it in one line), `## Files` and anchor conventions, the
-complete maintenance trigger table, and the two run-before-committing audits
-(path-anchor and reciprocity) — lives in `docs/AGENTS_MAP_SPEC.md`.
+**Shape, authoring rules, and audits:** the map law — fixed section order,
+the six Rule requirements, cross-map reciprocity (each fact has exactly one
+owning map; others cite it in one line), routing-card and anchor conventions,
+the complete maintenance trigger table, and the run-before-committing audits
+(path-anchor, one-card-per-file, grep-validity, reciprocity, density) — lives
+in the `maintaining-agentsmd-maps` skill.
 
 The high-frequency obligations, binding in every session: map updates are part
 of the same commit as the triggering change — a new/deleted/renamed file updates
@@ -74,24 +82,32 @@ its directory's `## Files` bullet; a behavior or contract change greps its map
 for the old statement; a wiring edge is stated fully by the owner map and cited
 one-line by every counterpart; a directory reaching the coverage gate gets a
 map. Every bullet must change agent behavior — delete on sight what doesn't
-(the requirement-5 gate and line budgets live in `docs/AGENTS_MAP_SPEC.md`).
-Run the audits in `docs/AGENTS_MAP_SPEC.md` before committing any change
-that touched source files or maps. When in doubt, update the map — an
-unnecessary edit costs a line; a missed one misleads every session.
+(the requirement gates and the convergence doctrine live in the
+`maintaining-agentsmd-maps` skill). Run the audits in that skill before
+committing any change that touched source files or maps. When in doubt,
+update the map — an unnecessary edit costs a line; a missed one misleads
+every session.
 
 
 ## Repo root files
 
 - `main.py` — application entry point and wiring hub: router mounts, the
   middleware stack, the global `APIError` → HTTP-status mapping, lifespan
-  startup/shutdown ordering (LT_Memory factory → CNS graph → sidebar/heartbeat/release-check
+  startup/shutdown ordering (LT_Memory factory → CNS graph → sidebar/release-check/failover-probe
   jobs → announcement; `websocket_chat.close_all_connections()` awaited at
-  shutdown; Valkey flush preserves the `heartbeat:` and
-  `pending_memories:`/`pending_memories_done:`/`pending_memories_attempts:`
-  prefixes — the durable record of user-confirmed memories), the pre-server
-  POST gate before bind, and the conditional mounts: the federation router when
-  `config.lattice.enabled`, the MCP sub-app when `config.system.mcp_enabled`.
-  Per-directory contracts are owned by `cns/api/AGENTS.md`, `auth/AGENTS.md`,
+  shutdown; the Valkey flush keeps
+  `clients/valkey_client.py:BOOT_FLUSH_PRESERVE_PREFIXES` — owned by
+  `clients/AGENTS.md`), the pre-server
+  POST gate before bind, the conditional mounts: the federation router when
+  `config.lattice.enabled`, the MCP sub-app when `config.system.mcp_enabled`,
+  the unconditional browser-client page routes and `/assets` mount from
+  `UI_BROWSER_DIR` — `create_app` raises when a `UI_BROWSER_FILES` entry is
+  missing — and the in-process restart exit: after hypercorn's graceful
+  shutdown returns, a pending restart request (bash_tool `restart_mira`, fired
+  at the requesting turn's end via `utils/self_restart.py`) exits with the
+  dedicated code 75 so the deployment supervisor respawns the process.
+  Per-directory contracts are owned by `ui/browser/AGENTS.md`,
+  `cns/api/AGENTS.md`, `auth/AGENTS.md`,
   `cns/integration/AGENTS.md`, `agents/AGENTS.md`, `config/AGENTS.md`,
   `lt_memory/AGENTS.md`, `utils/AGENTS.md`.
 - `requirements.txt` — dependency pins; the optional block's visibility to
@@ -104,12 +120,9 @@ unnecessary edit costs a line; a missed one misleads every session.
   `deploy/deploy.sh`, and hands off with stdin reattached to `/dev/tty` so
   `curl … | bash` stays interactive; forwards installer flags (`--config`,
   `--loud`, `--local`). Release mechanics owned by `deploy/AGENTS.md`.
-- `README.md`, `license.txt`, `NEARFUTURE_FEATURES.md` — static repo documents;
+- `.env.example` — repo-root env-var template (container first-boot vars plus the runtime feature switches `config/config_manager.py` reads). Nothing loads it; the operative container contract is `deploy/.env.example` + `deploy/docker/scripts/init-mira.sh`.
+- `README.md`, `license.txt` — static repo documents;
   no runtime consumers.
-- `UPGRADE_PATH.md` — unimplemented design guide; its design-only status, the
-  no-upgrade-path doctrine, and the dead `--migrate` references are owned by
-  `deploy/AGENTS.md` and `docs/AGENTS.md`.
-
 ## Critical Principles (Non-Negotiable)
 
 # NO MOCKS — verification doctrine lives in `tests/AGENTS.md`
@@ -123,7 +136,7 @@ Probe-ability is a design constraint from the first line of new code, not a veri
 - **Verify Contracts Before Building On Them**: verify an unfamiliar helper's or internal API's contract at the boundary you depend on — inputs, outputs, types, side effects, failure modes — with the smallest direct probe or existing reference usage before building on it. Most preventable slipups come from trusting names or remembered APIs.
 - **Evidence-Based Position Integrity**: form assessments from evidence and hold them under pushback. Do not adjust conclusions to match the human's apparent preference; when their proposal contradicts the assessment, push back and say why.
 - **Blunt Technical Communication**: reject technically unsound ideas directly — "bad", "infeasible" — and correct wrong assumptions about code or constraints immediately ("That's wrong"). After rejection or correction, provide the working alternative or the accurate facts.
-- **Plain Speech by Audience**: explanations written for the human operator lead in plain English — what the thing does, in ordinary words, symbols and metric names attached only if the subject is the code itself or the operator asks for them. Precision rules still govern artifacts (code, docs, commit messages) and any statement about specific files. Dense terminology in a human-facing explanation is a communication failure even when every word is accurate.
+- **Plain Speech by Audience**: explanations written for the human operator lead in plain English — what the thing does, in ordinary words, symbols and metric names attached only if the subject is the code itself or the operator asks for them. Precision rules still govern artifacts (code, docs, commit messages) and any statement about specific files. Dense terminology in a human-facing explanation is a communication failure even when every word is accurate. How to talk — clause shape, coined terms, and volley-over-dump — is owned by **Prose Discipline**.
 - **Concrete Code Communication**: name exact methods, files, and snippets — "the `extract_topic_changed_tag()` method that calls `tag_parser.extract_topic_changed()`", not "the tag processing logic". No vague referents.
 - **Numeric Precision**: no invented numbers. Qualitative language unless the figure comes from measurement, benchmark, requirement, or calculation.
 - **No Tech-Bro Evangelism**: describe work accurately — a feature is a feature, a fix is a fix. No "revolutionary"/"fundamental shift" framing or buzzwords.
@@ -171,6 +184,48 @@ These convert recurring failure modes into mandatory patterns. The banned forms 
 - **Retry Counters Never Gate Data on Infrastructure Failure**: attempt counters that trigger destructive or data-losing fallbacks (tombstones, abandons) count only failures the data caused; infrastructure/LLM outages are excluded. Three provider blips must not consume a data-bearing budget.
 - **Every Claimed Defense Has a Witness**: any sentence in this tree claiming something is "wrapped", "enforced", "atomic", or "verified" corresponds to a live path-probe. If writing the probe is impractical, delete the claim. Prose that promises an unwitnessed mechanism is where bugs hide longest.
 
+## Prose Discipline
+
+Binding wherever the session writes prose a reader must act on. The test is not density — legitimate compression exists; the test is whether a fresh reader can reconstruct the intent from what is within their reach. The reader's reach sets the ceiling: an agent reader holds exactly the documents you direct it to load and nothing else; a human reader holds the page and their own vocabulary — one read, often at speed. If the decode key lived only in your head at writing time, the text is a riddle, however simple the words look. This governs all model output — every word the session emits into context: subagent prompts, picker rows, questionnaires, tool results and narrator lines, commits and PRs, chat replies, and the interface prose in **LLM Caller Interface Design**.
+
+Talk normal, always — these two mandates go together. First, talk like a person, not a system writing documentation: full clauses with verbs, named actors, one parse per sentence. The compressed register is for maps and registers, not for a prompt, a picker row, or a chat reply. Second, volley instead of dumping: a long turn does convey more per round-trip, and there is a real latency gain — but the human reads pages of dumped text the way they read no text at all: they skim, lose the point, get confused, and decide badly. Say the one thing that matters now, let the human answer, then say the next. One turn, one point; a question beats an essay; a sentence beats a paragraph. When a dump is genuinely needed — a report, a sitrep, a picker — that is a deliberate artifact, not a chat turn, and it says so.
+
+The failure shapes to write against (fix inverted logic first — it is a bug, not a style item):
+- **Postposed aphorism** — "the current tree's own mechanisms lead, history suggests." Main claim and qualifier swap places; the reader parses twice. Fix: say the qualifier plainly ("...lead, and history only suggests").
+- **Coined term, no key** — "frequency conjunctions." A term the reader has never seen defined is noise to them. Fix: decode it into plain words or delete it, every time.
+- **Subjectless passive** — "`isolation: 'worktree'` rejected." Rejected by whom? A reader can take it as the tool rejecting the option when the truth is otherwise. Fix: name the actor.
+- **Compressed disjunction** — "gets a rotation sample or a different instrument." Two options indistinguishable as written. Fix: collapse to the real one and flag the collapse as an interpretation call.
+- **Noun pile** — "gates ready", "claiming a queue position." Verb and object fused into two words. Fix: restore the clause.
+- **Garden path** — "neither reads code to synthesize them." Parses two ways and one is nonsense. Fix: restate so only one parse exists.
+- **Metaphor before definition** — "below the surface," used three times, defined never. Fix: gloss at first use; later uses inherit the idiom.
+- **Ambiguous-polarity word** — "sanctioned mechanisms are exactly where violations recur." Sanction means approve and penalize; one reading inverts the rule. Fix: unambiguous synonym ("prescribed").
+- **Inverted logic** — "Anything outside the out-of-scope list is reverted." As written it reverts every in-scope change too, including the fix itself. Fix: repair the polarity and treat the line as a bug, not a style item.
+- **Telegraphic rule** — "traced on mechanism, suspected on trigger, unproven part named." The rule's applier must decode the rule before obeying it. Fix: full clauses with verbs.
+- **"The converse"** — "The converse costs nothing." Converse of what? Fix: name the opposite error before pricing it.
+
+## Comment Discipline
+
+Binding in every session. Code cannot diverge from itself; a comment can, and a stale one suppresses the reading that would have corrected it. **One test:** could a reader recover this by reading the enclosing code and grepping what it references? Then write nothing. A comment earns its place only by carrying a fact the code cannot show — four kinds qualify, and you name the class:
+
+- `DECLINED-ALTERNATIVE` — an option rejected, with its ticket or date. Check `git log` first: a commit body cannot rot.
+- `ACCEPTED-RESIDUAL` — a known, deliberate gap; the code cannot show it was accepted rather than missed.
+- `CROSS-FILE-COUPLING` — two sites that must change together, where no `AGENTS.md` map can carry it (maps load for a file's directory and its ancestors, never for a directory you merely call into). One line.
+- `FALSIFICATION-HOOK` — the condition under which a claim stops holding.
+
+These four are labels, not the whole set: the seven shapes a comment may carry, where comments are load-bearing, and the rewrite-not-abridge rule are the `comment-discipline` skill.
+
+**Never write:**
+
+- Decoration — rules, boxed banners (`grep -nE '^[[:space:]]*# ?[-=*_#]{4,}'`).
+- Restatement — of the line below, a name's meaning, or a type the annotation carries.
+- Narration or history — what you did, or what the code used to be; `git log` holds both.
+- An untagged quantity (`# 5 minutes`) — reads as fact, is a guess.
+- A claim about the outside world — nothing here can refute it.
+- Commented-out code — code that does not run, carrying prose that does not describe.
+- A `TODO` without a ticket — a wish, not a record.
+
+**Shape:** one line; anchor a named symbol, never a line number; state the checkable condition, never your intent.
+
 ## Architecture & Design
 
 ### User Context Management
@@ -180,7 +235,7 @@ These convert recurring failure modes into mandatory patterns. The banned forms 
 Entry points: `tools/AGENTS.md`, `tools/implementations/AGENTS.md`, and the `tools/HOW_TO_BUILD_A_TOOL.md` walkthrough (siblings: `agents/HOW_TO_BUILD_AN_AGENT.md`, `working_memory/trinkets/HOW_TO_BUILD_A_TRINKET.md` — all kept aligned with the code they describe; a base-class contract change updates its guide in the same commit). Broad rules: single responsibility per tool; business logic lives in system prompts/working memory, not tools; user data via `self.user_data_path` / `self.db`; recovery guidance in error responses; verification is live probes (see the NO MOCKS pointer) — a tool touching a critical path ships with its path-probe.
 
 ### LLM Caller Interface Design
-All model-facing prose — system prompts, tool parameter descriptions, agent directives, trinket content — is an interface contract where imprecise language causes behavioral failures downstream. Every word constrains behavior: "literal string" not "text", "exact substring" not "pattern"; the reader is a language model that infers defaults from word choices. Ground descriptions in implementation behavior, not intent; drop jargon the caller lacks context for; state co-dependencies inline; if current wording would cause misuse, fix it.
+All model-facing prose — system prompts, tool parameter descriptions, agent directives, trinket content — is an interface contract where imprecise language causes behavioral failures downstream. Every word constrains behavior: "literal string" not "text", "exact substring" not "pattern"; the reader is a language model that infers defaults from word choices. Ground descriptions in implementation behavior, not intent; drop jargon the caller lacks context for; state co-dependencies inline; if current wording would cause misuse, fix it. The failure-shape checklist that governs all prose — model-facing and human-facing alike — is **Prose Discipline** below.
 
 ### Interface Design
 When calling code misuses an interface, fix the caller — never adapt the interface to accommodate misuse.
@@ -204,6 +259,7 @@ Patterns that apply in every directory. Directory maps may restate these with lo
 - **RLS fails closed**: a query without user context returns zero rows, no error — "empty" is ambiguous. Only admin sessions (`BYPASSRLS`) may omit user context. (`clients/postgres_client.py` canary, `auth/database.py`)
 - **Model-supplied timestamps are the user's local wall time**, never UTC: parse with `parse_time_string(value, tz_name=...)` + `ensure_utc`; exact wall times are DST-strict via `normalize_exact_local_wall_time()`. (`utils/timezone_utils.py`)
 - **LLM calls route by name**: `model_config='<route>'` on the five fixed routes; never hardcode models, endpoints, or API keys. (`clients/llm/`)
+- **Restarting MIRA's own process goes through bash_tool's `restart_mira` parameter** (operation `run`, gated on the command exiting 0): it sets the `utils/self_restart.py` latch, and the restart fires by SIGTERM once every turn in flight has finished (the turn-end hooks at the two turn boundaries — WS, HTTP chat — call `trigger_restart_if_pending()`, which signals only at gauge zero), after which `main.py` exits `RESTART_EXIT_CODE` (75) so the supervisor respawns. Shell spellings (`systemctl restart mira`) stay refused by the guardrail in default mode; skip mode still permits them. (Mechanism owner: `utils/AGENTS.md`)
 - **LLM stalls propagate**: all live transports run through `clients.llm.lifecycle.LLMLifecycle`; no fallback route — stalls (`ProviderStallError`) and provider failures propagate. Policy owned by `clients/llm/AGENTS.md` and `utils/AGENTS.md` (reachability probes); add-a-dialect blast radius by `clients/llm/dialects/AGENTS.md`.
 - **Credentials**: system-level from Vault only; per-user via `UserCredentialService`. Missing credentials raise with setup guidance — no env-var or default fallbacks. (`clients/vault_client.py`, `utils/user_credentials.py`)
 - **User SQLite encryption**: the `encrypted__` column prefix drives transparent Fernet encryption; declare the columns in DDL and never double-decrypt. (`utils/userdata_manager.py`)

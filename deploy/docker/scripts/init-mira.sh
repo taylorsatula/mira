@@ -201,6 +201,7 @@ EOF
     print_step "Applying database schema..."
     resolve_embedding_schema_args /opt/mira/venv/bin/python /opt/mira/app local "" "" ""
     sudo -u postgres psql -d mira_service -v ON_ERROR_STOP=1 "${EMBEDDING_SCHEMA_ARGS[@]}" -f /opt/mira/app/deploy/mira_service_schema.sql
+    sudo -u postgres psql -d mira_service -v ON_ERROR_STOP=1 -f /opt/mira/app/deploy/bootstrap_adopt.sql
 
     # Repoint all five seeded routes at the provider the wizard collected.
     # Postgres is running here, so the rewrite happens at once — there is no
@@ -406,8 +407,8 @@ main() {
     # mountpoints — named or anonymous — come up root-owned, and the app
     # runs as mira, so fix ownership on every start. This mirrors the
     # /opt/vault ownership handling in init_vault above.
-    mkdir -p /opt/mira/app/data
-    chown mira:mira /opt/mira/app/data
+    mkdir -p /opt/mira/app/data /opt/mira/backups
+    chown mira:mira /opt/mira/app/data /opt/mira/backups
 
     # PostgreSQL data may sit on a named volume that comes up root-owned,
     # and postgres runs as the postgres user — fix ownership on every start,

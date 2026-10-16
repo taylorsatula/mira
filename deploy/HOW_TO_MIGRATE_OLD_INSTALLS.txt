@@ -1,9 +1,12 @@
 HOW TO MIGRATE AN OLD MIRA INSTALL
 ===================================
 
-For operators moving from an older MIRA (or pre-OSS fork) whose database
-shape no longer matches the current schema. You do NOT need to know what
-changed between versions. Your Pi agent does the archaeology.
+For operators moving from a MIRA older than 2.0 (1.x, or a pre-2.0 fork) to
+2.0 or later. That is a reinstall, never `mira update`: from 2.0 on, `mira
+update` carries the database forward itself (it asks first, backs up, and puts
+everything back on failure), so this file is only for crossing into 2.0. You
+do NOT need to know what changed between versions. Your Pi agent does the
+archaeology.
 
 Prereqs on your machine:
 

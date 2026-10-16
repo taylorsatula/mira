@@ -21,28 +21,8 @@ def format_messages_for_api(messages: Sequence[Message]) -> list[dict[str, objec
     formatted_messages: list[dict[str, object]] = []
 
     for message in messages:
-        # --- Tool messages: emit directly with first-class fields ---
         if message.role == "tool":
-            content: object = message.content
-            if (
-                isinstance(message.content, str)
-                and message.metadata.get("tool_result_compacted")
-                and message.metadata.get("tool_result_id")
-            ):
-                tool_result_id = message.metadata["tool_result_id"]
-                content = [
-                    {"type": "text", "text": message.content},
-                    {
-                        "type": "text",
-                        "text": (
-                            "\n\n[Exact original tool result available via "
-                            "continuum_tool: "
-                            '{"operation":"get_tool_result",'
-                            f'"tool_result_id":"{tool_result_id}"}}]'
-                        ),
-                    },
-                ]
-            msg_dict: dict[str, object] = {"role": "tool", "content": content}
+            msg_dict: dict[str, object] = {"role": "tool", "content": message.content}
             if message.tool_call_id:
                 msg_dict["tool_call_id"] = message.tool_call_id
             if message.is_error:
@@ -52,7 +32,6 @@ def format_messages_for_api(messages: Sequence[Message]) -> list[dict[str, objec
 
         content = message.content
 
-        # Collapsed segments -> synthetic tool_call/tool pair.
         # Tool result framing gives summaries higher attention weight than
         # plain assistant messages; the model treats them as retrieved data.
         if (
@@ -110,7 +89,6 @@ def format_messages_for_api(messages: Sequence[Message]) -> list[dict[str, objec
                         block["text"] = f"[{timestamp}] {block['text']}"
                         break
 
-        # Normalize string content to block list for assistant messages.
         if message.role == "assistant" and isinstance(content, str):
             content = [{"type": "text", "text": content}]
 

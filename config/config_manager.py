@@ -29,11 +29,9 @@ from config.config import (
     HeartbeatConfig,
 )
 
-# Import the registry from tools package
 from tools.registry import registry
 
 
-# Registry of cognitive feature switches: environment variable name -> SystemConfig field name.
 # Adding a flag is a one-line entry here plus the matching SystemConfig field and factory/init
 # omission point. Do not pre-register a flag for a subsystem that does not exist yet; add it with
 # the subsystem (MIRA_PERSONA_ENABLED landed with Persona in WP5).
@@ -45,15 +43,16 @@ SYSTEM_FEATURE_FLAG_ENVIRONMENT_FIELDS: dict[str, str] = {
     "MIRA_MCP_ENABLED": "mcp_enabled",
 }
 
-# Registry of string-valued SystemConfig overrides: environment variable name -> field name.
-# Deploy writes MIRA_TIMEZONE into the service unit so an install's timezone is an explicit
-# operator choice rather than the hardcoded field default.
+# Deploy writes MIRA_TIMEZONE and MIRA_LOCAL_SESSION_FIRST_NAME into /opt/mira/systemone.env
+# (EnvironmentFile for the unit, sourced by the no-systemd launcher and the container) so an
+# install's timezone and the local account's first name are explicit operator choices rather
+# than hardcoded field defaults.
 SYSTEM_STRING_ENVIRONMENT_FIELDS: dict[str, str] = {
     "MIRA_TIMEZONE": "timezone",
+    "MIRA_LOCAL_SESSION_FIRST_NAME": "local_session_first_name",
 }
 
-# Registry of string-valued SystemOneConfig overrides: environment variable name -> field
-# name. Deploy writes /opt/mira/systemone.env (EnvironmentFile for the unit, sourced by the
+# Deploy writes /opt/mira/systemone.env (EnvironmentFile for the unit, sourced by the
 # no-systemd launcher and the container) so an install's injection-screen model is an
 # explicit operator choice. No secret travels by env — the bearer token stays in Vault.
 SYSTEMONE_STRING_ENVIRONMENT_FIELDS: dict[str, str] = {
@@ -96,6 +95,43 @@ def _load_system_string_overrides() -> dict[str, str]:
         if raw_value is None or raw_value == "":
             continue
         overrides[field_name] = raw_value
+    return overrides
+
+
+# Deploy resolves the chosen chat model's context window from its endpoint's models list at
+# install time and writes both values into /opt/mira/systemone.env (EnvironmentFile for the
+# unit, sourced by the no-systemd launcher and the container), so the window and the live
+# compaction trigger are facts about the endpoint the operator chose rather than literals.
+# The app-side field defaults stay as the last-resort fallback for a non-deploy run.
+API_INT_ENVIRONMENT_FIELDS: dict[str, str] = {
+    "MIRA_CONTEXT_WINDOW_TOKENS": "context_window_tokens",
+    "MIRA_COMPACTION_TRIGGER_TOKENS": "compaction_trigger_tokens",
+}
+
+
+def _load_api_int_overrides() -> dict[str, int]:
+    """Load integer-valued ApiConfig overrides from the process environment.
+
+    Parsing is strict: a set variable must be a positive integer. Values are
+    checked by the ApiConfig validators at construction, so a compaction trigger
+    at or above the window raises at config load instead of surfacing mid-turn.
+    """
+    overrides: dict[str, int] = {}
+    for environment_name, field_name in API_INT_ENVIRONMENT_FIELDS.items():
+        raw_value = os.getenv(environment_name)
+        if raw_value is None or raw_value == "":
+            continue
+        try:
+            parsed = int(raw_value)
+        except ValueError:
+            raise ValueError(
+                f"{environment_name} must be an integer token count, got {raw_value!r}"
+            ) from None
+        if parsed <= 0:
+            raise ValueError(
+                f"{environment_name} must be a positive token count, got {raw_value!r}"
+            )
+        overrides[field_name] = parsed
     return overrides
 
 
@@ -142,10 +178,8 @@ class AppConfig(BaseModel):
     memory_curator: MemoryCuratorConfig = Field(default_factory=MemoryCuratorConfig)
 
 
-    # System prompt loaded once at startup
     system_prompt_text: str = Field(default="", exclude=True)
     
-    # Cache for tool configs (non-model field, excluded from serialization)
     tool_configs: Dict[str, BaseModel] = Field(default_factory=dict, exclude=True)
 
     @classmethod
@@ -155,6 +189,7 @@ class AppConfig(BaseModel):
         
         try:
             instance = cls(
+                api=ApiConfig(**_load_api_int_overrides()),
                 system=SystemConfig(
                     **_load_system_feature_flag_overrides(),
                     **_load_system_string_overrides(),
@@ -174,17 +209,14 @@ class AppConfig(BaseModel):
         parts = key.split(".")
         
         if len(parts) == 1:
-            # Top-level attribute
             return getattr(self, parts[0], default)
         
         if len(parts) == 2:
-            # Nested attribute
             section = getattr(self, parts[0], None)
             if section is None:
                 return default
             return getattr(section, parts[1], default)
         
-        # Unsupported nesting level
         return default
     
     def require(self, key: str) -> Any:
@@ -239,12 +271,9 @@ class AppConfig(BaseModel):
         
     def __getattr__(self, name: str) -> Any:
         """Dynamic tool configuration access via registry - enables config.tool_name syntax."""
-        # Check if this might be a tool configuration
         if name.endswith('_tool') or name in self.tool_configs:
-            # Get the tool configuration
             return self.get_tool_config(name)
             
-        # Not a tool config, raise normal attribute error
         raise AttributeError(f"'AppConfig' object has no attribute '{name}'")
     
     def get_tool_config(self, tool_name: str) -> BaseModel:
@@ -278,8 +307,6 @@ class AppConfig(BaseModel):
         config_class = type(default_config)
         return config_class(**{**default_config.model_dump(), **user_config})
     
-    # We don't need a discover_tools method anymore.
-    # Tools register themselves when they're imported naturally by the application.
             
     def list_available_tool_configs(self) -> List[str]:
         cached_configs = list(self.tool_configs.keys())
@@ -287,7 +314,6 @@ class AppConfig(BaseModel):
         return list(set(cached_configs + registry_configs))
 
 
-# Initialize configuration
 def initialize_config() -> AppConfig:
     """Initialize configuration and logging."""
     try:
@@ -312,5 +338,4 @@ def initialize_config() -> AppConfig:
         
         raise RuntimeError(error_msg)
 
-# Create the global configuration instance
 config = initialize_config()

@@ -20,7 +20,6 @@ from config import config
 
 logger = logging.getLogger(__name__)
 
-# Peanut Gallery tuning
 PG_TRIGGER_INTERVAL = 5      # Run observer every N turns (broad periodic correction)
 PG_GUIDANCE_TTL_TURNS = 2    # Short-lived directive: repair now or let it disappear
 
@@ -67,13 +66,8 @@ class PeanutGalleryService:
         if event.segment_turn_number % PG_TRIGGER_INTERVAL != 0:
             return
 
-        # Heartbeat turns are scheduler-initiated; observing them would fire
-        # PeanutGallery on MIRA talking to itself. The stimulus is the most
-        # recent user message of the turn.
         for message in reversed(event.continuum.messages):
             if message.role == "user":
-                if message.metadata.get("heartbeat") == "true":
-                    return
                 break
 
         logger.debug(

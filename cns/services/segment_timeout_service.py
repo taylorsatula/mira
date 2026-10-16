@@ -5,17 +5,25 @@ APScheduler job that runs every 5 minutes to find active segments
 that have exceeded their inactivity threshold and publishes SegmentTimeoutEvent.
 """
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, TypedDict
 
 from cns.core.events import SegmentTimeoutEvent
 from cns.integration.event_bus import EventBus
 from cns.infrastructure.continuum_repository import ActiveSegmentRow, get_continuum_repository
+from utils.distributed_lock import UserRequestLock
 from utils.database_session_manager import get_shared_session_manager
 from utils.timezone_utils import utc_now, convert_from_utc, parse_utc_time_string
 from config import config
 
 logger = logging.getLogger(__name__)
+
+# Per-user request lock, probed between timeout determination and
+# publication. Same key the transports acquire (`user_lock:{user_id}`,
+# pinned in UserRequestLock's constructor); probe-only use never acquires
+# or renews, and TTL is irrelevant to `is_locked` (key existence). Built
+# at module import, Valkey resolved lazily on first operation.
+_user_request_lock = UserRequestLock()
 
 
 class TimeoutCheckResult(TypedDict):
@@ -60,10 +68,8 @@ class SegmentTimeoutService:
         try:
             logger.debug("Starting segment timeout check")
 
-            # Clear timezone cache for fresh data
             self._user_timezone_cache.clear()
 
-            # Find all active segment sentinels (raises on database failure)
             active_segments = self._get_active_segments()
 
             if not active_segments:
@@ -76,9 +82,26 @@ class SegmentTimeoutService:
             current_time = utc_now()
 
             for segment in active_segments:
-                # Check if segment has timed out
                 if self._is_timed_out(segment, current_time):
-                    # Publish timeout event
+                    # Held lock means a turn is in flight: turn persistence is
+                    # atomic, so an uncommitted turn is invisible to the
+                    # inactivity clock no matter how active it is. Skip this
+                    # segment for this cycle: no event, no attempt, no claim;
+                    # the next cycle re-evaluates, and the turn's final
+                    # committed message re-anchors the clock at turn end.
+                    # `is_locked` raises when Valkey is down; the raise
+                    # propagates through this job's log-and-reraise. An
+                    # unverifiable "no turn in flight" must never default
+                    # to collapsing.
+                    if _user_request_lock.is_locked(segment['user_id']):
+                        logger.debug(
+                            "Deferring timeout for segment %s of user %s: "
+                            "turn in flight (user request lock held)",
+                            segment['metadata'].get('segment_id'),
+                            segment['user_id'],
+                        )
+                        continue
+
                     self._publish_timeout_event(segment, current_time)
                     timeouts_published += 1
 
@@ -94,7 +117,7 @@ class SegmentTimeoutService:
 
         except Exception as e:
             # Explicitly log full exception details before re-raising
-            # (journalctl may suppress APScheduler's traceback)
+            # (Observed: journalctl suppressed APScheduler's traceback)
             logger.error(
                 f"Segment timeout check failed: {type(e).__name__}: {e}",
                 exc_info=True
@@ -111,7 +134,6 @@ class SegmentTimeoutService:
         Raises:
             RuntimeError: If database query fails
         """
-        # Admin query - need to see all users' segments
         return self.continuum_repository.find_all_active_segments_admin()
 
     def _get_user_timezone(self, user_id: str) -> str:
@@ -127,24 +149,20 @@ class SegmentTimeoutService:
         Raises:
             Exception: If database query fails (infrastructure issue)
         """
-        # Check cache first
         if user_id in self._user_timezone_cache:
             return self._user_timezone_cache[user_id]
 
-        # Query from database - raises on infrastructure failure
         with self.session_manager.get_admin_session() as session:
             row = session.execute_single(
                 "SELECT timezone FROM users WHERE id = %s",
                 (user_id,)
             )
 
-            # User has configured timezone
             if row and row.get('timezone'):
                 timezone = row['timezone']
                 self._user_timezone_cache[user_id] = timezone
                 return timezone
 
-        # User has no timezone configured - system default is correct fallback
         default_tz = config.system.timezone
         self._user_timezone_cache[user_id] = default_tz
         logger.debug(f"User {user_id} has no timezone configured, using system default: {default_tz}")
@@ -161,50 +179,12 @@ class SegmentTimeoutService:
         Returns:
             True if segment has timed out
         """
-        # Keepsleeping heartbeat turns are not activity: a sleeping MIRA
-        # must not reset the collapse clock every tick (observed live holding
-        # a segment open for days, 2026-10-08). Only real conversation —
-        # chat turns and breakout heartbeats — feeds the inactivity clock,
-        # and the wake schedule itself defers nothing: each keepsleeping
-        # re-arms one more wake on the dispatcher's pacing, and a wake that
-        # fires after the segment collapsed makes a new segment instead.
-        #
-        # Query for last message in segment, keyed on the segment's own
-        # identity. Messages of OTHER segments — including a successor
-        # segment's heartbeat ticks — are not this segment's activity and
-        # must not feed its timeout decision (a stranded mid-collapse
-        # sentinel whose recovery re-match computed end_time from a
-        # successor's fresh messages never looked timed out, so the stale
-        # claim was never re-claimed).
-        end_time = self._get_last_message_time(
-            segment['continuum_id'],
-            segment['user_id'],
-            segment['metadata'].get('segment_id')
-        )
+        end_time = self._segment_activity_anchor(segment)
 
-        if not end_time:
-            # No messages found — use sentinel creation time as last activity.
-            # Lets orphaned segments (empty, lost messages, race conditions)
-            # reach the collapse handler's tombstone circuit breaker naturally.
-            end_time = segment['created_at']
-
-        # Race condition guard: increment_segment_turn() stamps last_turn_at
-        # atomically when a user message arrives, BEFORE the message is committed
-        # via uow.commit(). Without this, a segment resumed after a long pause
-        # appears timed-out because the last committed message is hours old.
-        last_turn_at_str = segment['metadata'].get('last_turn_at')
-        if last_turn_at_str:
-            last_turn_at = parse_utc_time_string(last_turn_at_str)
-            if last_turn_at > end_time:
-                end_time = last_turn_at
-
-        # Calculate inactive duration
         inactive_duration = current_time - end_time
         inactive_minutes = inactive_duration.total_seconds() / 60
 
-        # Time-of-day aware staleness threshold, evaluated in the segment
-        # owner's local time. Optional per-window overrides fall back to the
-        # base segment_timeout when unset.
+        # Optional per-window overrides fall back to the base segment_timeout when unset.
         threshold = config.system.segment_timeout
         user_tz = self._get_user_timezone(segment['user_id'])
         local_hour = convert_from_utc(current_time, user_tz).hour
@@ -213,7 +193,6 @@ class SegmentTimeoutService:
         elif 23 <= local_hour or local_hour <= 6:
             threshold = config.system.segment_timeout_late_night or threshold
 
-        # Check if timeout exceeded
         timed_out = inactive_minutes >= threshold
 
         if timed_out:
@@ -225,6 +204,52 @@ class SegmentTimeoutService:
 
         return timed_out
 
+    def _segment_activity_anchor(self, segment: ActiveSegmentRow) -> datetime:
+        """
+        Compute a segment's last-activity anchor: max of its last committed
+        message, the sentinel's last_turn_at stamp, and (fallback) the
+        sentinel's creation time.
+
+        Single source for the timeout decision and the published event's
+        inactive_duration_minutes: the two must agree by construction.
+        """
+        # Keyed on the segment's own identity (see _get_last_message_time):
+        # a stranded sentinel whose end_time once came from a successor's
+        # messages never looked timed out, so the stale claim was never
+        # re-claimed.
+        end_time = self._get_last_message_time(
+            segment['continuum_id'],
+            segment['user_id'],
+            segment['metadata'].get('segment_id')
+        )
+
+        if not end_time:
+            # Sentinel creation time lets orphaned segments (empty, lost
+            # messages, race conditions) reach the collapse handler's
+            # tombstone circuit breaker naturally.
+            end_time = segment['created_at']
+
+        # last_turn_at is a bounded crash grace, not the live-turn guard (the
+        # lock probe in check_timeouts owns that): a turn that died without
+        # committing leaves the arrival stamp (increment_segment_turn) as the
+        # only fresher-than-committed signal once its lock expires; without
+        # this read such a segment collapses on stale committed messages alone.
+        last_turn_at_str = segment['metadata'].get('last_turn_at')
+        if last_turn_at_str:
+            try:
+                last_turn_at = parse_utc_time_string(last_turn_at_str)
+            except (ValueError, TypeError):
+                logger.warning(
+                    "Unparseable last_turn_at %r on segment %s; "
+                    "ignoring the stamp",
+                    last_turn_at_str, segment['metadata'].get('segment_id'),
+                )
+            else:
+                if last_turn_at > end_time:
+                    end_time = last_turn_at
+
+        return end_time
+
     def _get_last_message_time(
         self,
         continuum_id: str,
@@ -232,16 +257,12 @@ class SegmentTimeoutService:
         segment_id: str
     ) -> Optional[datetime]:
         """
-        Query for timestamp of last REAL message in segment, keyed on segment identity.
+        Query for timestamp of last message in segment, keyed on segment identity.
 
         Every turn message (assistant, tool result, user) carries the segment's
         id in metadata — membership is keyed on identity, not on a position in
-        the continuum, so a successor segment's messages (including its
-        heartbeat ticks) can never masquerade as this segment's activity.
-        Keepsleeping heartbeat turns are excluded by the same predicate
-        `continuum_repository.load_segment_messages` uses (heartbeat-stamped
-        rows, plus unstamped stimuli, plus their same-turn_id sibling rows);
-        breakout heartbeats are real conversation and count.
+        the continuum, so a successor segment's messages can never masquerade
+        as this segment's activity.
 
         Args:
             continuum_id: Continuum UUID
@@ -249,7 +270,7 @@ class SegmentTimeoutService:
             segment_id: Segment UUID whose activity is being measured
 
         Returns:
-            Timestamp of last real message, or None if the segment has none
+            Timestamp of last message, or None if no messages in segment
 
         Raises:
             RuntimeError: If database query fails
@@ -264,28 +285,10 @@ class SegmentTimeoutService:
                          OR metadata->>'is_segment_boundary' = 'false')
                     AND (metadata->>'system_notification' IS NULL
                          OR metadata->>'system_notification' = 'false')
-                    AND NOT (
-                        COALESCE(metadata->>'heartbeat', 'false') = 'true'
-                        AND COALESCE(metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'
-                    )
-                    AND (
-                        metadata->>'turn_id' IS NULL
-                        OR NOT EXISTS (
-                            -- turn_id is a per-turn UUID: equality alone identifies
-                            -- the turn, and avoiding the continuum_id correlation
-                            -- keeps this an index probe (idx_messages_keepsleeping_turn_id)
-                            -- instead of a per-row re-scan of messages.
-                            SELECT 1 FROM messages other
-                            WHERE other.metadata->>'turn_id' = messages.metadata->>'turn_id'
-                                AND other.metadata->>'heartbeat' = 'true'
-                                AND COALESCE(other.metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout'
-                        )
-                    )
                 ORDER BY created_at DESC
                 LIMIT 1
             """, (continuum_id, user_id, segment_id))
 
-            # Database returns datetime objects directly (no normalization to strings)
             if row and row.get('created_at'):
                 return row['created_at']
             return None
@@ -301,29 +304,20 @@ class SegmentTimeoutService:
         metadata = segment['metadata']
         segment_id = metadata.get('segment_id')
 
-        # Query for last message time, keyed on segment identity exactly as
-        # the timeout check does — the two computations must agree.
-        end_time = self._get_last_message_time(
-            segment['continuum_id'],
-            segment['user_id'],
-            segment_id
-        )
+        # Same anchor helper as the timeout decision (agreement invariant: see
+        # its docstring).
+        end_time = self._segment_activity_anchor(segment)
 
-        if not end_time:
-            # No messages found — use sentinel creation time (same fallback as _is_timed_out)
-            end_time = segment['created_at']
-
-        # Calculate inactive duration
         inactive_duration = current_time - end_time
         inactive_minutes = int(inactive_duration.total_seconds() / 60)
 
-        # Get local hour for event metadata (even though not used for threshold)
         user_id = segment['user_id']
         user_tz = self._get_user_timezone(user_id)
         local_time = convert_from_utc(current_time, user_tz)
         local_hour = local_time.hour
 
-        # Publish event
+        # Get local hour for event metadata (even though not used for threshold)
+
         event = SegmentTimeoutEvent.create(
             continuum_id=segment['continuum_id'],
             user_id=user_id,
@@ -340,7 +334,6 @@ class SegmentTimeoutService:
         )
 
 
-# Singleton instance
 _timeout_service = None
 
 
@@ -370,9 +363,7 @@ def register_timeout_job(scheduler_service, event_bus: EventBus) -> None:
 
     timeout_service = get_timeout_service(event_bus)
 
-    # Wrap with monitoring and timeout. The ceiling comes from
-    # config.scheduled_jobs.job_timeout_seconds so operators can tune it per
-    # deployment; keep it below the 5-minute interval to avoid overlapping runs.
+    # Keep the ceiling below the 5-minute interval to avoid overlapping runs.
     monitored_check_timeouts = ScheduledTaskMonitor.wrap_scheduled_job(
         job_id="segment_timeout_detection",
         func=timeout_service.check_timeouts,

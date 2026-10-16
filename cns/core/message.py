@@ -66,8 +66,8 @@ class ReasoningBlock(TypedDict, total=False):
 
 ContentBlock = TextBlock | ImageBlock | DocumentBlock | FileRefBlock | ToolCallBlock | ReasoningBlock
 
-# --- Content block preprocessing (shared across extraction, summarization, peanut gallery) ---
 
+# --- Content block preprocessing (shared across extraction, summarization, peanut gallery) ---
 _MEDIA_BLOCK_TYPES = frozenset({"image", "document", "file_ref"})
 
 
@@ -123,7 +123,6 @@ def preprocess_content_blocks(content: str | list[ContentBlock]) -> Preprocessed
 
 class MessageMetadata(TypedDict, total=False):
     """All known metadata keys on Message.metadata."""
-    # Segment boundary fields
     is_segment_boundary: bool
     status: str  # "active" | "collapsing" (mid-claim; transient) | "collapsed"
     segment_id: str
@@ -139,28 +138,15 @@ class MessageMetadata(TypedDict, total=False):
     has_segment_embedding: bool
     collapse_attempts: int
     extraction_attempts: int
-    # Tool call fields
     has_tool_calls: bool
     tool_calls: list[dict[str, object]]
     tool_name: str
     tool_arguments: dict[str, object]
-    # Heartbeat wake-cycle fields (cns/services/heartbeat_service.py)
-    heartbeat: str  # 'true' on a heartbeat stimulus user message
-    tick_id: str  # hb_ identifier tying the stimulus to its decision record
-    heartbeat_decision: str  # 'keepsleeping' | 'breakout', stamped post-turn
-    tool_result_id: str
-    tool_result_session_id: str
-    tool_result_compacted: bool
-    tool_result_original_chars: int
-    tool_result_retrieved: bool
-    tool_result_source_id: str
     # Reasoning round-trip fields (Anthropic dialect reads these)
     thinking_signatures: list[dict[str, object]]
     reasoning_details: list[dict[str, object]]
-    # System notification fields
     system_notification: bool | str
     notification_type: str
-    # LLM response fields
     emotion: str
     thinking: str
     model_error: bool
@@ -169,17 +155,10 @@ class MessageMetadata(TypedDict, total=False):
     partial_response: bool
     stop_reason: CancelReason
     provider_stop_reason: str
-    # Embedding fields
     embedding_value: list[float]
-    # Memory fields
     referenced_memories: list[str]
     surfaced_memories: list[str]
     pinned_memory_ids: list[str]
-    # Compaction fields
-    is_compaction_synopsis: bool
-    compacted_count: int
-    original_start_time: str
-    original_end_time: str
     # Content-type identity tag: stamped at every persisted write and read
     # back by name to reconstitute content (continuum_repository save paths)
     content_type: Literal["json", "text"]
@@ -199,18 +178,9 @@ class MessageMetadata(TypedDict, total=False):
     downstream_failed_at: str
     extraction_abandoned: bool
     extraction_content_failures: int
-    # Heartbeat scheduling fields, stamped on the segment sentinel
-    # (heartbeat_wake_at is a sleep commitment; heartbeat_retry_at a backoff;
-    # both survive segment collapse so the wake cycle outlives segments)
-    heartbeat_wake_at: str
-    heartbeat_retry_at: str
-    # Quiet close of a keepsleeping-only segment (segment_collapse_handler)
-    sleep_segment: bool
     # API rejection marker (api/chat.py)
     type: str  # e.g. "size_limit_rejection"
-    # Same-hazard extension found by the fix-time probe (wider net than the
-    # ticket's sweep: Message(metadata={...}) literals): stamped on
-    # persisted bootstrap messages alongside system_notification (auth/database.py)
+    # Stamped on persisted bootstrap messages alongside system_notification (auth/database.py)
     system_generated: bool
 
 
@@ -235,7 +205,6 @@ class Message:
         if self.role not in ["user", "assistant", "tool"]:
             raise ValueError(f"Invalid role: {self.role}. Must be 'user', 'assistant', or 'tool'")
         
-        # Check for empty content - handle both None and empty strings
         # Allow assistant messages with tool calls but no content
         # Allow tool messages with tool_call_id (may have empty text with image content)
         if self.content is None or (isinstance(self.content, str) and self.content.strip() == ""):

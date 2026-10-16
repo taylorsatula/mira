@@ -11,7 +11,9 @@
 --
 -- This is deliberately not a migration. It contains no compatibility DDL,
 -- embedded credentials, database creation, or default privileges.
--- mira-OSS 2.0 is a fresh install: 1.x -> 2.0 is a reinstall, not an upgrade.
+-- deploy/migrations/ carries an installed database forward; schema_migrations
+-- (created at the end of the grants block) is its ledger.
+-- MIRA 2.0 is a fresh install: 1.x -> 2.0 is a reinstall, not an upgrade.
 
 \if :{?embedding_provider}
 \if :{?embedding_model}
@@ -386,20 +388,30 @@ CREATE TABLE messages (
 CREATE INDEX idx_messages_user ON messages(user_id);
 CREATE INDEX idx_messages_continuum_time ON messages(continuum_id, created_at);
 CREATE INDEX idx_messages_tool_call ON messages(tool_call_id) WHERE tool_call_id IS NOT NULL;
-CREATE UNIQUE INDEX idx_messages_active_segment_unique ON messages(continuum_id)
+-- One live sentinel per continuum: active or paused. A paused segment is
+-- still the current segment (find_active_segment's contract); leaving paused
+-- outside the index let a save mint a second live sentinel behind a paused
+-- one, and increment_segment_turn's resume then violated the index on every
+-- subsequent message (2026-10-10 lockout).
+CREATE UNIQUE INDEX idx_messages_live_segment_unique ON messages(continuum_id)
     WHERE metadata->>'is_segment_boundary' = 'true'
-      AND metadata->>'status' = 'active';
+      AND metadata->>'status' IN ('active', 'paused');
 CREATE INDEX idx_messages_active_segments ON messages(continuum_id, created_at)
     WHERE metadata->>'is_segment_boundary' = 'true'
       AND metadata->>'status' IN ('active', 'paused');
 CREATE INDEX idx_messages_segment_metadata ON messages USING gin(metadata)
     WHERE metadata->>'is_segment_boundary' = 'true';
--- Keepsleeping heartbeat-turn identification for the NOT EXISTS turn exclusion
--- (history, live context, previous-session context): one index probe instead of
--- a per-row scan. Predicate mirrors the exclusion exactly so the planner can use it.
-CREATE INDEX idx_messages_keepsleeping_turn_id ON messages((metadata->>'turn_id'))
-    WHERE metadata->>'heartbeat' = 'true'
-      AND COALESCE(metadata->>'heartbeat_decision', 'keepsleeping') != 'breakout';
+-- Heartbeat briefs: armed-user presence for dispatcher eligibility and
+-- device-power aggregation. Content lives in per-user SQLite (briefs table,
+-- tools/implementations/heartbeat_tool.py); this table carries presence only.
+-- The dispatcher's user enumeration unions this table so dormant users with
+-- armed briefs stay pollable (a daily brief must fire on day 40 of silence).
+CREATE TABLE IF NOT EXISTS heartbeat_armed_users (
+    user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    earliest_wake_at TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_heartbeat_armed_wake ON heartbeat_armed_users(earliest_wake_at);
 CREATE INDEX idx_messages_segment_embedding ON messages
     USING hnsw (segment_embedding vector_cosine_ops)
     WHERE metadata->>'is_segment_boundary' = 'true'
@@ -865,6 +877,20 @@ REVOKE EXECUTE ON FUNCTION can_read_global_memories() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION provision_baseline_persona() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION resolve_active_user_identity(text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION active_user_identity(uuid) FROM PUBLIC;
+
+-- BEGIN GENERATED LEDGER DDL (utils/schema_migrations.py:ledger_ddl)
+CREATE TABLE schema_migrations (
+    revision    TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('versioned', 'repeatable')),
+    store       TEXT NOT NULL CHECK (store IN ('postgres', 'vault', 'env', 'valkey')),
+    checksum    TEXT NOT NULL,
+    applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    applied_by  TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0
+);
+GRANT SELECT ON schema_migrations TO mira_dbuser;
+-- END GENERATED LEDGER DDL
 
 -- ---------------------------------------------------------------------------
 -- Comments

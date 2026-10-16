@@ -466,6 +466,11 @@ elif [ "$OS" = "linux" ]; then
     exit 1
 fi
 
+# 17 is the floor because it is the one PostgreSQL major the container image
+# and the macOS keg ship; a Debian host whose port-5432 cluster is older would
+# otherwise take the schema on a server the backup tools cannot match.
+require_pg_floor 17
+
 print_success "System dependencies installed"
 
 # Local LLM setup via llama.cpp (only for offline/local mode)

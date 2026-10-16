@@ -34,7 +34,6 @@ from config import config
 from cns.core.continuum import Continuum
 from cns.core.events import (
     ContinuumEvent,
-    ToolResultHistoryCommittedEvent,
     TurnCompletedEvent,
 )
 from clients.llm.events import (
@@ -72,15 +71,20 @@ from lt_memory.proactive import (
 from utils.tag_parser import TagParser, match_memory_id
 from utils.user_context import get_cancel_reason, get_current_segment_id
 
-# Context overflow remediation
 CONTEXT_OVERFLOW_FALLBACK_TEXT_LIMIT = 400
 CONTEXT_OVERFLOW_RECENT_USER_TURNS = 10
 
 TOOL_RESULT_MAX_CHARS = 31999  # Max chars for single tool result before truncation
 
-# Tool result persistence
 TOMBSTONE_MODE = False  # When True, tool results not persisted to history
-MAX_LOCAL_TOOL_CALLS_PER_TURN = 50
+
+# Ceiling on local tool calls in one user turn. Reaching it disables tools and
+# gives the model one final generation step to answer from what it gathered, so
+# this bounds turn length alongside api.timeout (per model step) rather than
+# standing in for a wall-clock deadline. Derived consumers: the HTTP chat lock
+# TTL and the websocket/MCP timeout rationales (cns/api/chat.py, mcp.py),
+# which size themselves from this plus the provider timeouts.
+MAX_LOCAL_TOOL_CALLS_PER_TURN = 1000
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +128,6 @@ def _try_json_list_truncation(result: str, limit: int) -> tuple[str, str] | None
 
     total = len(parsed)
 
-    # Binary search: find max N where json.dumps(parsed[:N]) fits within limit
     lo, hi = 0, total
     while lo < hi:
         mid = (lo + hi + 1) // 2
@@ -147,7 +150,6 @@ def _truncate_tool_result(result: str, limit: int, tool_name: str) -> str:
     """
     original_len = len(result)
 
-    # Handler chain: try each format, first match wins
     json_result = _try_json_list_truncation(result, limit)
     if json_result is not None:
         truncated, description = json_result
@@ -161,7 +163,6 @@ def _truncate_tool_result(result: str, limit: int, tool_name: str) -> str:
         )
         return truncated + marker
 
-    # Raw fallback
     truncated = result[:limit]
     marker = (
         f"\n\n[Truncated: {tool_name} returned {original_len:,} chars, "
@@ -354,20 +355,15 @@ class ContinuumOrchestrator:
         self.live_context_compaction_service = live_context_compaction_service
         self.event_bus = event_bus
 
-        # Get singleton embeddings provider for generating embeddings once
         self.embeddings_provider = get_embeddings_provider()
 
-        # Store composed prompt sections when received via event
         self._cached_content = None
         self._non_cached_content = None
-        self._conversation_prefix_items = ()  # Before history (set from event.conversation_prefix_items)
         self._post_history_items = ()  # After history, before HUD (domaindoc, BP4)
         self._notification_center = None
 
-        # In-memory cache of provider-reported input tokens per continuum
-        self._last_turn_usage: dict[str, int] = {}  # {continuum_id: input_tokens}
+        self._last_turn_prompt_tokens: dict[str, int] = {}
 
-        # Subscribe to events
         self.event_bus.subscribe('SystemPromptComposedEvent', self._handle_system_prompt_composed)
         self.event_bus.subscribe('SegmentCollapsedEvent', self._invalidate_on_segment_collapse)
 
@@ -461,42 +457,24 @@ class ContinuumOrchestrator:
                 if interaction is None or tool_call.id not in persisted_tool_ids:
                     continue
                 tool_result = interaction.result
-                is_retrieved_result = (
-                    interaction.tool_name == "continuum_tool"
-                    and interaction.arguments.get("operation") == "get_tool_result"
-                )
                 if isinstance(tool_result, list):
                     tool_result = json.dumps(tool_result)
-                if (
-                    not is_retrieved_result
-                    and isinstance(tool_result, str)
-                    and len(tool_result) > TOOL_RESULT_MAX_CHARS
-                ):
+                if isinstance(tool_result, str) and len(tool_result) > TOOL_RESULT_MAX_CHARS:
                     tool_result = _truncate_tool_result(
                         tool_result,
                         TOOL_RESULT_MAX_CHARS,
                         interaction.tool_name,
                     )
 
-                message_id = uuid4()
                 tool_metadata: MessageMetadata = {
                     "turn_id": str(turn_id),
                     "segment_id": segment_id,
                     "tool_name": interaction.tool_name,
                     "tool_arguments": interaction.arguments,
                 }
-                if is_retrieved_result:
-                    tool_metadata["tool_result_retrieved"] = True
-                    source_id = interaction.arguments.get("tool_result_id")
-                    if isinstance(source_id, str):
-                        tool_metadata["tool_result_source_id"] = source_id
-                elif not interaction.is_error and isinstance(tool_result, str):
-                    session_prefix = segment_id.replace("-", "")[:8]
-                    tool_metadata["tool_result_id"] = f"tr_{session_prefix}_{message_id.hex}"
-                    tool_metadata["tool_result_session_id"] = segment_id
 
                 messages.append(Message(
-                    id=message_id,
+                    id=uuid4(),
                     content=tool_result,
                     role="tool",
                     metadata=tool_metadata,
@@ -516,7 +494,6 @@ class ContinuumOrchestrator:
         self,
         continuum: Continuum,
         system_prompt: str,
-        active_turn_id: str | None = None,
     ) -> list[dict[str, object]]:
         from cns.core.events import ComposeSystemPromptEvent
         from working_memory.core import _compose_lock
@@ -524,15 +501,14 @@ class ContinuumOrchestrator:
         with _compose_lock:
             self._cached_content = None
             self._non_cached_content = None
-            self._conversation_prefix_items = ()
             self._post_history_items = ()
             self._notification_center = None
             self.event_bus.publish(ComposeSystemPromptEvent.create(
                 continuum_id=str(continuum.id),
                 base_prompt=system_prompt,
             ))
-            # None means the compose handler failed — never proceed with an empty
-            # system prompt. (None, not falsy: trinket sections may be empty strings.)
+            # _cached_content None = compose handler failed; never proceed on an
+            # empty system prompt. is-None not falsy: trinket sections may be empty strings.
             if self._cached_content is None:
                 raise RuntimeError(
                     f"System prompt composition failed for continuum {continuum.id}"
@@ -540,7 +516,6 @@ class ContinuumOrchestrator:
 
             cached_content = self._cached_content or ""
             non_cached_content = self._non_cached_content or ""
-            conversation_prefix_items = self._conversation_prefix_items or ()
             post_history_items = self._post_history_items or ()
             notification_center = self._notification_center or ""
 
@@ -556,15 +531,6 @@ class ContinuumOrchestrator:
                 "type": "text",
                 "text": "\n\n".join(all_system_parts),
             })
-
-        prefix_messages = [
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": item}],
-                "_is_scaffold": True,
-            }
-            for item in conversation_prefix_items
-        ]
 
         # Post-history messages are recomposed before every local tool follow-up
         # turn so tool mutations to domaindocs/reminders are visible immediately.
@@ -586,15 +552,12 @@ class ContinuumOrchestrator:
                 "content": item,
             })
 
-        messages = self.live_context_compaction_service.format_messages_for_api(
-            continuum, active_turn_id
-        )
+        messages = self.live_context_compaction_service.format_messages_for_api(continuum)
         current_user_msg = messages[-1]
         history_messages = messages[:-1]
 
         stable_messages = [
             {"role": "system", "content": system_blocks},
-            *prefix_messages,
             *history_messages,
             *post_history_messages,
         ]
@@ -611,8 +574,7 @@ class ContinuumOrchestrator:
             current_user_msg,
         ]
         logger.debug(
-            f"Injected {len(prefix_messages)} prefix msgs + "
-            f"{len(history_messages)} history msgs + "
+            f"Injected {len(history_messages)} history msgs + "
             f"{len(post_history_messages)} post-history msgs + "
             f"notification center ({len(notification_center)} chars)"
         )
@@ -850,7 +812,7 @@ class ContinuumOrchestrator:
         # terminal CompleteEvent carries usage accumulated across every step,
         # so this running total lets the accounting recover the last step's
         # own input tokens (the live context size) from that sum.
-        intermediate_input_tokens = 0
+        intermediate_prompt_tokens = 0
 
         for event in stream_events:
             # A tool invocation that has already started is allowed to finish.
@@ -860,7 +822,6 @@ class ContinuumOrchestrator:
 
             synthetic_text: str | None = None
 
-            # Tool execution tracking
             if isinstance(event, ToolExecutingEvent):
                 acc.tool_interactions.append(ToolInteraction(
                     tool_name=event.tool_name,
@@ -884,7 +845,6 @@ class ContinuumOrchestrator:
                         sorted(event.arguments.keys())
                     )
 
-            # Tool completion — capture result and touch results
             if isinstance(event, ToolCompletedEvent):
                 for interaction in acc.tool_interactions:
                     if interaction.tool_id == event.tool_id:
@@ -931,7 +891,6 @@ class ContinuumOrchestrator:
                     except (json.JSONDecodeError, AttributeError):
                         logger.warning("Failed to parse invokeother_tool result")
                 elif isinstance(event.result, list):
-                    # Content blocks (images) — log text blocks only, skip base64
                     text_block_count = sum(1 for b in event.result if b.get('type') == 'text')
                     logger.info(
                         "Tool completed: %s with %s content blocks and %s text blocks",
@@ -946,7 +905,6 @@ class ContinuumOrchestrator:
                         type(event.result).__name__
                     )
 
-                # Check for inline image artifact in tool result
                 try:
                     tool_result = json.loads(event.result) if isinstance(event.result, str) else event.result
                     image_artifact = tool_result.get("_image_artifact") if isinstance(tool_result, dict) else None
@@ -956,9 +914,8 @@ class ContinuumOrchestrator:
                         image_tag = f"\n\n![{alt}](/v0/api/images/{fid})\n\n📥 [Download full resolution](/v0/api/files/{fid})\n\n"
                         synthetic_text = image_tag
                 except (json.JSONDecodeError, KeyError, TypeError):
-                    pass  # Not an image-producing tool, ignore
+                    pass
 
-            # Tool errors
             if isinstance(event, ToolErrorEvent):
                 for interaction in acc.tool_interactions:
                     if interaction.tool_id == event.tool_id:
@@ -980,7 +937,6 @@ class ContinuumOrchestrator:
             if isinstance(event, TextEvent):
                 entry_id = acc.append_text(event.content)
 
-            # Stream to callback
             if stream and stream_callback:
                 if isinstance(event, TextEvent):
                     stream_callback({
@@ -993,12 +949,9 @@ class ContinuumOrchestrator:
                 elif (tool_frame := tool_stream_frame(event)) is not None:
                     stream_callback(tool_frame)
                 elif isinstance(event, CircuitBreakerEvent):
-                    # The breaker's trip reason is matched on the text it
-                    # actually emits. The retired phrase was "failed after
-                    # correction"; a tool that fails twice on identical
-                    # arguments is the current one, and it is the only trip
-                    # reason that means "the model misused a tool" rather than
-                    # "the turn ran out of tool budget".
+                    # "failed on repeated attempt" — model-misuse trip reason emitted by
+                    # CircuitBreaker.should_continue (cns/services/tool_loop.py); matched here
+                    # and in the blank-response guard, never by tool-budget finalization.
                     if "failed on repeated attempt" in event.reason:
                         stream_callback({
                             "type": "model_error",
@@ -1028,9 +981,8 @@ class ContinuumOrchestrator:
                     })
             acc.events.append(event)
 
-            # Capture model-step responses for replay separately from the
-            # terminal turn response. CompleteEvent is terminal for this
-            # orchestrator stream; ModelStepCompletedEvent is not.
+            # CompleteEvent is terminal for this orchestrator stream;
+            # ModelStepCompletedEvent is not.
             if isinstance(event, ModelStepCompletedEvent):
                 acc.tool_call_results.append(event.response)
                 acc.finish_step(event.response)
@@ -1040,26 +992,24 @@ class ContinuumOrchestrator:
                 acc.finish_step(event.response)
 
             if isinstance(event, (ModelStepCompletedEvent, CompleteEvent)):
-                # Store container_id in Valkey for reuse (1-hour TTL)
                 if event.response.container_id:
                     valkey_key = f"container:{continuum_id}"
                     valkey.setex(valkey_key, 3600, event.response.container_id)
                     logger.info(f"📦 Stored container ID in Valkey: {event.response.container_id}")
 
-                # Log provider cache metrics and track input tokens for next turn.
                 if event.response.usage:
                     usage = event.response.usage
                     if isinstance(event, ModelStepCompletedEvent):
                         # Intermediate step: usage is this step's own bill.
-                        intermediate_input_tokens += usage.input_tokens
-                        self._last_turn_usage[continuum_id] = usage.input_tokens
+                        intermediate_prompt_tokens += usage.total_input_tokens
+                        self._last_turn_prompt_tokens[continuum_id] = usage.total_input_tokens
                     else:
                         # Terminal event: usage is accumulated across every
                         # step of the turn. The compaction baseline must
                         # measure the turn's context size, so store the final
-                        # step's input tokens (last-value), not the sum.
-                        self._last_turn_usage[continuum_id] = (
-                            usage.input_tokens - intermediate_input_tokens
+                        # step's prompt size (last-value), not the sum.
+                        self._last_turn_prompt_tokens[continuum_id] = (
+                            usage.total_input_tokens - intermediate_prompt_tokens
                         )
                     cache_created = usage.cache_creation_input_tokens
                     cache_read = usage.cache_read_input_tokens
@@ -1120,7 +1070,6 @@ class ContinuumOrchestrator:
         if unit_of_work is None:
             raise ValueError("Unit of Work is required for message persistence")
 
-        # Add user message to continuum cache (no persistence yet)
         user_metadata: MessageMetadata = {
             "turn_id": str(active_turn_id),
             "segment_id": segment_id,
@@ -1159,7 +1108,6 @@ class ContinuumOrchestrator:
             )
             unit_of_work.add_messages(persist_user_msg)
 
-        # Extract text content for weighted context (bypass for multimodal)
         text_for_context = user_message
         if isinstance(user_message, list):
             text_parts = [item['text'] for item in user_message if item.get('type') == 'text']
@@ -1187,11 +1135,9 @@ class ContinuumOrchestrator:
         stopped = False
         stop_reason: str | None = None
         try:
-            # Memory surfacing, or the configured direct-response fast path.
             previous_memories = self._get_previous_memories()
             mem = self._surface_memories(continuum, text_for_context, previous_memories)
 
-            # Publish merged memories to ProactiveMemoryTrinket
             from cns.core.events import UpdateTrinketEvent
             self.event_bus.publish(UpdateTrinketEvent.create(
                 continuum_id=str(continuum.id),
@@ -1237,21 +1183,18 @@ class ContinuumOrchestrator:
                 logger.info(f"Thinking: complexity={mem.subcortical_result.complexity} effort={effort_level}")
 
             def compose_messages() -> list[dict[str, object]]:
-                return self._compose_llm_messages(continuum, system_prompt, str(active_turn_id))
+                return self._compose_llm_messages(continuum, system_prompt)
 
             complete_messages = compose_messages()
             messages_for_llm = complete_messages
 
-            # Use last turn's actual provider-reported input tokens for compaction check.
-            # Segment collapse invalidation via _invalidate_on_segment_collapse event handler.
             continuum_id_str = str(continuum.id)
-            last_input = self._last_turn_usage.get(continuum_id_str)
+            last_prompt_tokens = self._last_turn_prompt_tokens.get(continuum_id_str)
             self._maybe_prefetch_context_compaction(
                 continuum_id=continuum_id_str,
-                input_tokens=last_input,
+                prompt_tokens=last_prompt_tokens,
             )
 
-            # Stream LLM response with overflow remediation
             overflow_attempt = 0
             deep_fallback_active = False
 
@@ -1271,7 +1214,7 @@ class ContinuumOrchestrator:
                         ),
                         acc, continuum_id, stream, stream_callback, show_thinking_stream,
                     )
-                    break  # Success
+                    break
 
                 except ContextOverflowError as e:
                     overflow_attempt += 1
@@ -1317,13 +1260,10 @@ class ContinuumOrchestrator:
                 stop_reason, active_turn_id, continuum_id, segment_id,
             )
 
-        # Parse tags from the final response (preserve emotion tag for frontend
-        # extraction), then normalise every provider step the same way so the
-        # persisted text of each step matches the text streamed under its own
-        # entry_id. The retired synthetic tool-usage indicator is deliberately
-        # gone: it was prepended into acc.response_text, persisted, and re-fed
-        # to the model on every later turn, so the marker accumulated in
-        # durable history and polluted the context it was meant to inform.
+        # Normalise every provider step the same way so each step's persisted
+        # text matches the text streamed under its own entry_id. The retired
+        # synthetic tool-usage marker accumulated in durable history and
+        # polluted the context it was meant to inform.
         parsed_tags = self.tag_parser.parse_response(acc.response_text, preserve_tags=['my_emotion'])
         for step in acc.assistant_steps:
             step.text = self.tag_parser.parse_response(
@@ -1332,14 +1272,12 @@ class ContinuumOrchestrator:
             )['clean_text']
         clean_response_text = parsed_tags['clean_text']
 
-        # Process check-in response if Mira produced one
         if parsed_tags.get('checkin_response'):
             self._process_checkin_response(parsed_tags['checkin_response'])
 
         logger.debug(f"Emotion extracted: {parsed_tags.get('emotion')}")
         logger.debug(f"Emotion tag in clean_text: {'<mira:my_emotion>' in clean_response_text}")
 
-        # Check if model tool error caused a blank response - provide user-friendly fallback
         model_tool_error = next(
             (e for e in acc.events if isinstance(e, CircuitBreakerEvent)
              and "failed on repeated attempt" in e.reason),
@@ -1359,13 +1297,11 @@ class ContinuumOrchestrator:
             metadata["model_error"] = True
             metadata["model_error_reason"] = str(model_tool_error.reason)
 
-        # Validate response is not blank before saving. A halted turn is
-        # allowed to end with only partial text; that is not a blank response.
+        # A halted turn may end with only partial text — that is not a blank response.
         if not stopped and (not clean_response_text or not clean_response_text.strip()):
             logger.error("Attempted to save blank assistant response - rejecting")
             raise ValueError("Assistant response cannot be blank or empty. This may indicate an API error.")
 
-        # Build assistant metadata
         assistant_metadata = {
             "referenced_memories": acc.touch_resolved_uuids,
             "surfaced_memories": [m['id'] for m in mem.surfaced_memories],
@@ -1391,7 +1327,6 @@ class ContinuumOrchestrator:
 
         final_response = clean_response_text
 
-        # Update metadata
         metadata["tools_used"] = acc.tools_used
         metadata["referenced_memories"] = acc.touch_resolved_uuids
         metadata["surfaced_memories"] = [m['id'] for m in mem.surfaced_memories]
@@ -1414,18 +1349,6 @@ class ContinuumOrchestrator:
         continuum.add_tool_history(turn_messages)
         unit_of_work.add_messages(*turn_messages)
         unit_of_work.mark_metadata_updated()
-        committed_tool_messages = [
-            message for message in turn_messages
-            if message.role == "tool"
-        ]
-        if committed_tool_messages:
-            committed_event = ToolResultHistoryCommittedEvent.create(
-                continuum_id=continuum_id,
-                tool_messages=committed_tool_messages,
-            )
-            unit_of_work.add_post_commit_callback(
-                lambda event=committed_event: self._publish_events([event])
-            )
 
         # A stopped turn ends without a completed-turn event: subscribers
         # must not observe a halted turn as completed.
@@ -1461,13 +1384,11 @@ class ContinuumOrchestrator:
         assert isinstance(event, SystemPromptComposedEvent)
         self._cached_content = event.cached_content
         self._non_cached_content = event.non_cached_content
-        self._conversation_prefix_items = event.conversation_prefix_items
         self._post_history_items = event.post_history_items
         self._notification_center = event.notification_center
         logger.debug(
             f"Received system prompt: cached {len(event.cached_content)} chars, "
             f"non-cached {len(event.non_cached_content)} chars, "
-            f"{len(event.conversation_prefix_items)} prefix items, "
             f"{len(event.post_history_items)} post-history items, "
             f"notification center {len(event.notification_center)} chars"
         )
@@ -1528,7 +1449,6 @@ class ContinuumOrchestrator:
             previous_memories=previous_memories
         )
 
-        # LLM-guided retention
         pinned_ids = subcortical_result.pinned_memory_ids
         pinned_memories = self._apply_retention(previous_memories, pinned_ids)
 
@@ -1537,7 +1457,6 @@ class ContinuumOrchestrator:
             pinned_memories = pinned_memories[:max_pinned]
             logger.info(f"Hard cap: truncated pinned from {len(pinned_ids)} to {max_pinned}")
 
-        # Sliding fresh budget: as pinned grows, fresh compresses
         fresh_limit = max(min_fresh, max_surfaced - len(pinned_memories))
 
         assistant_text = self._format_assistant_messages(continuum, NUM_ASSISTANT_MESSAGES)
@@ -1641,11 +1560,9 @@ class ContinuumOrchestrator:
         Returns:
             Merged list with pinned first, then fresh (no duplicates)
         """
-        # Start with pinned memories
         merged = list(pinned_memories)
         seen_ids = {m.get('id') for m in pinned_memories if m.get('id')}
 
-        # Add fresh memories that aren't already in pinned
         for memory in fresh_memories:
             memory_id = memory.get('id')
             if memory_id and memory_id not in seen_ids:
@@ -1747,31 +1664,29 @@ class ContinuumOrchestrator:
             for m in recent
         )
 
-    # =========================================================================
-    # Context Overflow Detection and Remediation
-    # =========================================================================
 
     def _invalidate_on_segment_collapse(self, event: "ContinuumEvent") -> None:
-        """Invalidate cached input-token baseline when segment collapse shrinks the message set."""
-        self._last_turn_usage.pop(event.continuum_id, None)
+        """Drop the prompt-size baseline and the segment's compaction report on segment collapse."""
+        self._last_turn_prompt_tokens.pop(event.continuum_id, None)
+        self.live_context_compaction_service.clear_report(event.user_id)
 
     def _maybe_prefetch_context_compaction(
         self,
         *,
         continuum_id: str,
-        input_tokens: int | None,
+        prompt_tokens: int | None,
     ) -> None:
-        """Speculatively pre-compute a context compaction brief so it can be injected with zero latency when ready."""
-        if input_tokens is None:
+        """Schedule a background compaction when the previous turn's full prompt size reached the trigger."""
+        if prompt_tokens is None:
             return
         try:
-            if not self.live_context_compaction_service.should_schedule(input_tokens):
+            if not self.live_context_compaction_service.should_schedule(prompt_tokens):
                 return
             scheduled = self.live_context_compaction_service.schedule(continuum_id)
             if scheduled:
                 logger.info(
-                    "Scheduled live context compaction: input_tokens=%d trigger=%d",
-                    input_tokens,
+                    "Scheduled live context compaction: prompt_tokens=%d trigger=%d",
+                    prompt_tokens,
                     config.api.compaction_trigger_tokens,
                 )
         except Exception:
@@ -1930,7 +1845,6 @@ class ContinuumOrchestrator:
             logger.error("Failed to process check-in response: %s", e, exc_info=True)
 
 
-# Global orchestrator instance (singleton pattern)
 _orchestrator_instance = None
 
 

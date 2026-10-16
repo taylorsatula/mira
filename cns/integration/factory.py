@@ -78,12 +78,10 @@ class CNSIntegrationFactory:
         # Create event bus early as it's needed by working memory
         event_bus = self._get_event_bus()
         
-        # Create working memory with event bus
         working_memory = self._get_working_memory(event_bus)
 
         tool_repo = self._get_tool_repository(working_memory)
 
-        # Wire ephemeral tool cleanup on turn end
         from tools.repo import ESSENTIAL_TOOLS
         essential_set = set(ESSENTIAL_TOOLS)
         event_bus.subscribe('TurnCompletedEvent',
@@ -92,8 +90,8 @@ class CNSIntegrationFactory:
         llm_provider = self._get_llm_provider()
         tag_parser = self._get_tag_parser()
 
-        # Create CNS services - first create repo without cache manager
         from ..infrastructure.continuum_repository import get_continuum_repository
+        # Create CNS services - first create repo without cache manager
         continuum_repo = get_continuum_repository()  # Use singleton
 
         live_context_compaction_service = self._get_live_context_compaction_service(
@@ -101,32 +99,22 @@ class CNSIntegrationFactory:
             llm_provider,
         )
 
-        # Create memory relevance service for surfacing memories
         memory_relevance_service = self._get_memory_relevance_service()
 
-        # Create the optional subcortical layer for retrieval query expansion.
         subcortical_layer = self._get_subcortical_layer(llm_provider)
 
-        # Initialize session cache loader
         self._initialize_session_cache(continuum_repo, event_bus)
 
-        # Initialize domain knowledge service with event bus and continuum pool
-        # Initialize segment collapse handler with event bus
         self._initialize_segment_collapse_handler(event_bus)
 
-        # Initialize UserDataManager cleanup handler for session collapse cleanup
         self._initialize_userdata_cleanup_handler(event_bus)
 
-        # Initialize manifest query service with event bus
         self._initialize_manifest_query_service(event_bus)
 
-        # Initialize Peanut Gallery metacognitive observer service with event bus
         self._initialize_peanutgallery_service(event_bus, llm_provider)
 
-        # Initialize inbox poller for email awareness during active segments
         self._initialize_inbox_poller(event_bus)
 
-        # Create orchestrator with all dependencies
         orchestrator = ContinuumOrchestrator(
             llm_provider=llm_provider,
             continuum_repo=continuum_repo,
@@ -138,26 +126,6 @@ class CNSIntegrationFactory:
             event_bus=event_bus,
             live_context_compaction_service=live_context_compaction_service,
         )
-
-        # Initialize async work barrier (shared gate for cross-turn async tasks)
-        from cns.services.async_work_barrier import initialize_async_work_barrier
-        initialize_async_work_barrier()
-
-        # Tool-result compaction is DEADHEADED (2026-09-30, human-directed):
-        # the existing design is too convoluted (two uncoordinated size-reduction
-        # layers whose interaction is self-defeating — see census run
-        # census-20260930b and the compaction-flow map attached to that run's
-        # sqdf ticket) and will be REDESIGNED soon. Until the redesign lands,
-        # the hot cache keeps full tool results; the only bound is
-        # orchestrator._truncate_tool_result's raw 31999-char truncation.
-        # Do not re-enable initialize_tool_result_summarizer() piecemeal —
-        # replace this whole block with the redesigned mechanism.
-        # from cns.services.tool_result_summarizer import initialize_tool_result_summarizer
-        # initialize_tool_result_summarizer(
-        #     llm_provider,
-        #     event_bus,
-        #     get_continuum_pool().valkey_cache,
-        # )
 
         logger.info("CNS orchestrator initialized successfully with full integration")
         return orchestrator
@@ -187,20 +155,16 @@ class CNSIntegrationFactory:
             from working_memory import WorkingMemory
             self._working_memory = WorkingMemory(event_bus)
             
-            # Create and register trinkets with event bus
             from working_memory.trinkets.time_manager import TimeManager
             from working_memory.trinkets.reminder_manager import ReminderManager
             from working_memory.trinkets.manifest_trinket import ManifestTrinket
             from working_memory.trinkets.proactive_memory_trinket import ProactiveMemoryTrinket
             from working_memory.trinkets.domaindoc_trinket import DomaindocTrinket
-            from working_memory.trinkets.forage_trinket import ForageTrinket
-            from working_memory.trinkets.whilethecatsaway_trinket import WhileTheCatsAwayTrinket
+            from working_memory.trinkets.subagent_results_trinket import SubagentResultsTrinket
             from working_memory.trinkets.lora_trinket import LoraTrinket
             from working_memory.trinkets.persona_trinket import PersonaTrinket
             from working_memory.trinkets.location_trinket import LocationTrinket
             from working_memory.trinkets.asyncactivity_trinket import AsyncActivityTrinket
-            from working_memory.trinkets.live_context_compaction_trinket import LiveContextCompactionTrinket
-            from working_memory.trinkets.memory_curator_trinket import MemoryCuratorTrinket
             from working_memory.trinkets.skills_catalog_trinket import SkillsCatalogTrinket
             from working_memory.trinkets.active_skills_trinket import ActiveSkillsTrinket
 
@@ -208,15 +172,10 @@ class CNSIntegrationFactory:
             # auto-registration. Trinkets self-register with working memory.
             TimeManager(event_bus, self._working_memory)
             ReminderManager(event_bus, self._working_memory)
-            LiveContextCompactionTrinket(
-                event_bus,
-                self._working_memory,
-            )
             ManifestTrinket(event_bus, self._working_memory)
             ProactiveMemoryTrinket(event_bus, self._working_memory)
             DomaindocTrinket(event_bus, self._working_memory)
-            ForageTrinket(event_bus, self._working_memory)
-            WhileTheCatsAwayTrinket(event_bus, self._working_memory)
+            SubagentResultsTrinket(event_bus, self._working_memory)
             LoraTrinket(event_bus, self._working_memory)
             # Persona is a second parallel system, not a replacement for the user
             # model above. It renders its own slot, so both inject in one prompt.
@@ -226,7 +185,6 @@ class CNSIntegrationFactory:
                 logger.info("Persona trinket disabled in config")
             LocationTrinket(event_bus, self._working_memory)
             AsyncActivityTrinket(event_bus, self._working_memory)
-            MemoryCuratorTrinket(event_bus, self._working_memory)
             SkillsCatalogTrinket(event_bus, self._working_memory)
             ActiveSkillsTrinket(event_bus, self._working_memory)
             # Boot collection of the global skills catalog — the one moment
@@ -244,11 +202,9 @@ class CNSIntegrationFactory:
             logger.info("Initializing tool repository")
             self._tool_repo = ToolRepository(working_memory=working_memory)
 
-            # Follow original initialization pattern
             self._tool_repo.discover_tools()
             self._tool_repo.enable_tools_from_config()
 
-            # Register gated tools - tools that self-determine availability
             self._register_gated_tools()
 
             logger.info(f"Tool repository initialized with {len(self._tool_repo.get_enabled_tools())} enabled tools")
@@ -298,11 +254,9 @@ class CNSIntegrationFactory:
         # Create summary generator (pre-warms the singleton; the value itself is unused)
         _ = self._get_summary_generator()
 
-        # Create session cache loader
         self._session_cache_loader = SegmentCacheLoader(repository=continuum_repo)
         logger.info("Session cache loader initialized")
 
-        # Initialize continuum pool with session loader
         initialize_continuum_pool(continuum_repo, self._session_cache_loader)
 
     def _get_memory_relevance_service(self) -> MemoryRelevanceService:
@@ -310,14 +264,11 @@ class CNSIntegrationFactory:
         if self._memory_relevance_service is None:
             logger.info("Initializing Memory Relevance Service")
 
-            # Import new CNS service and lt_memory factory
             from cns.services.memory_relevance_service import MemoryRelevanceService
             from lt_memory.factory import get_lt_memory_factory
 
-            # Get lt_memory factory singleton with all services initialized
             lt_memory_factory = get_lt_memory_factory()
 
-            # Create CNS memory relevance service wrapping ProactiveService
             self._memory_relevance_service = MemoryRelevanceService(
                 proactive_service=lt_memory_factory.proactive
             )
@@ -384,7 +335,6 @@ class CNSIntegrationFactory:
         # Get lt_memory factory for downstream processing (required)
         lt_memory_factory = get_lt_memory_factory()
 
-        # Create and register collapse handler
         collapse_handler = SegmentCollapseHandler(
             continuum_repo=continuum_repo,
             summary_generator=summary_generator,
@@ -396,7 +346,6 @@ class CNSIntegrationFactory:
             persona_enabled=self.config.system.persona_enabled,
         )
 
-        # Store singleton for API access
         from ..services.segment_collapse_handler import initialize_segment_collapse_handler
         initialize_segment_collapse_handler(collapse_handler)
 
@@ -424,7 +373,6 @@ class CNSIntegrationFactory:
 
         from cns.services.manifest_query_service import initialize_manifest_query_service
 
-        # Initialize service with event bus (singleton pattern)
         # Pre-warm the singleton; the value itself is unused
         _ = initialize_manifest_query_service(event_bus=event_bus)
 
@@ -482,10 +430,8 @@ class CNSIntegrationFactory:
         from cns.services.pollers.inbox_poller import InboxPollerService
         from working_memory.trinkets.email_trinket import EmailTrinket
 
-        # Trinket self-registers with working memory
         EmailTrinket(event_bus, self._working_memory)
 
-        # Service subscribes to lifecycle events in constructor
         self._inbox_poller = InboxPollerService(event_bus)
 
         logger.info("Inbox poller service initialized")

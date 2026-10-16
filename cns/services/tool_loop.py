@@ -11,7 +11,13 @@ from contextvars import copy_context
 from dataclasses import dataclass, field
 from typing import Any
 
-from clients.llm.events import StreamEvent, ToolCompletedEvent, ToolErrorEvent, ToolExecutingEvent
+from clients.llm.events import (
+    GenerationCancelled,
+    StreamEvent,
+    ToolCompletedEvent,
+    ToolErrorEvent,
+    ToolExecutingEvent,
+)
 from clients.llm.types import ToolCall, ToolResult
 from tools.repo import ParameterError
 from utils.user_context import check_cancelled, get_cancel_event
@@ -142,6 +148,7 @@ class ToolLoopExecutor:
         if parallel:
             check_cancelled()
             context = copy_context()
+            deferred_cancel: GenerationCancelled | None = None
             with concurrent.futures.ThreadPoolExecutor() as executor:
                 futures = {}
                 for tool_call in parallel:
@@ -159,9 +166,21 @@ class ToolLoopExecutor:
                         arguments=dict(tool_call.input),
                     )
                 for future in concurrent.futures.as_completed(futures):
-                    execution = future.result()
+                    try:
+                        execution = future.result()
+                    except GenerationCancelled as cancelled:
+                        # A sibling tool observed the cancel signal and
+                        # aborted. Every other started tool still owes its
+                        # terminal event, so the remaining futures are drained
+                        # and their events yielded before the cancellation is
+                        # re-raised after the batch (the aborted tool has no
+                        # result of its own to report).
+                        deferred_cancel = cancelled
+                        continue
                     self._emit_tool_result(execution, breaker, results)
                     yield from self._events_for_tool_execution(execution)
+            if deferred_cancel is not None:
+                raise deferred_cancel
             check_cancelled()
 
         return tuple(results)
@@ -182,8 +201,27 @@ class ToolLoopExecutor:
         try:
             raw_result = self.tool_repo.invoke_tool(tool_call.tool_name, dict(tool_call.input))
             if isinstance(raw_result, list):
-                # Tools returning content blocks directly (e.g. imagegen_tool)
                 result_content = raw_result
+            elif isinstance(raw_result, dict) and raw_result.get("context_files"):
+                # Directory context maps (bash_tool): the command output stays
+                # one JSON block; each AGENTS.md map is its own text block so
+                # the model reads it as a separate attachment, the way context
+                # files ride alongside tool results elsewhere.
+                payload = {k: v for k, v in raw_result.items() if k != "context_files"}
+                result_content = [
+                    {"type": "text", "text": json.dumps(payload)},
+                    *(
+                        {
+                            "type": "text",
+                            "text": (
+                                f'<context_file path="{entry["path"]}">\n'
+                                f"{entry['content']}\n"
+                                "</context_file>"
+                            ),
+                        }
+                        for entry in raw_result["context_files"]
+                    ),
+                ]
             elif isinstance(raw_result, dict):
                 result_content = json.dumps(raw_result)
             else:
@@ -209,6 +247,13 @@ class ToolLoopExecutor:
                 self._tool_result_hash_material(raw_result, result_content),
                 None,
             )
+        except GenerationCancelled:
+            # A cancellation signal raised inside a tool must reach the
+            # orchestrator's stopped-turn semantics. The broad handler
+            # below would otherwise convert it into model-facing error
+            # feedback and the turn would continue as if the tool had
+            # merely failed — the cancel signal downgraded to content.
+            raise
         except Exception as error:
             logger.error("Tool execution failed for %s: %s", tool_call.tool_name, error, exc_info=True)
             result_content = f"Error: {error}{self._schema_hint(tool_call.tool_name, error)}"
@@ -222,11 +267,11 @@ class ToolLoopExecutor:
         return raw_result
 
     def _schema_hint(self, tool_name: str, error: Exception, *, invalid_reason: str | None = None) -> str:
-        # Match by type, never by message substring: only genuine argument
-        # errors (ParameterError from tools.repo, or a provider-rejected
-        # call flagged with invalid_reason) get the CORRECT PARAMETERS hint.
-        # Operational failures (connection errors, tool-body TypeErrors,
-        # arbitrary ValueErrors) must not misdirect the model's recovery.
+        # Match by type, never message substring: only genuine argument errors
+        # (ParameterError from tools.repo, a provider-rejected call flagged
+        # invalid_reason) get the CORRECT PARAMETERS hint — operational
+        # failures (connection errors, tool-body TypeErrors, arbitrary
+        # ValueErrors) would misdirect the model's recovery.
         is_parameter_error = isinstance(error, ParameterError) or invalid_reason is not None
         if not is_parameter_error:
             return ""

@@ -16,11 +16,9 @@ from utils.timezone_utils import get_default_timezone, validate_timezone
 class ApiConfig(BaseModel):
     """LLM API and provider dialect configuration."""
 
-    # Feature flags
     subcortical_prefill_warmup: bool = Field(default=False, description="Pre-warm subcortical KV cache after each turn (vLLM prefix-cache deployments only — wastes billed tokens on cloud providers)")
     show_openai_compat_thinking: bool = Field(default=True, description="Show thinking blocks from OpenAI-compatible dialects to end user")
 
-    # Operational limits
     # Both bounds sit at 15 minutes: a large non-streaming completion (segment
     # collapse summaries over a long segment, batch passes) can legitimately
     # take many minutes on a loaded gateway, and a bound that fires first
@@ -28,21 +26,50 @@ class ApiConfig(BaseModel):
     # every large-segment collapse on 2026-10-08 (jammed the sweep for hours).
     timeout: int = Field(default=900, description="Max seconds an LLM provider HTTP request (socket/connect/read) may run before it is aborted. Distinct from provider_response_timeout, which bounds no-progress stalls. The two move together: an HTTP bound below the stall bound makes the stall bound moot for non-streaming calls.")
     provider_response_timeout: int = Field(default=900, description="Max seconds an LLM provider call may show no progress before the lifecycle aborts it (stall detection). Distinct from timeout, which bounds the HTTP request itself. The two move together: an HTTP bound below this makes this moot for non-streaming calls.")
-    async_work_barrier_timeout_seconds: float = Field(
-        default=30.0,
-        gt=0,
-        description="Max seconds a new chat turn waits for previous-turn background cache work.",
-    )
 
-    # Request sizing
-    context_window_tokens: int = Field(default=200000, description="Total context window size in tokens")
+    context_window_tokens: int = Field(default=256000, description="Total context window size in tokens")
     temperature: float = Field(default=1.0, description="Temperature for response generation (Anthropic default: 1.0)")
     compaction_trigger_tokens: int = Field(
-        default=40_000,
+        default=225000,
         ge=1,
-        description="Estimated input-token count at which to trigger live context compaction.",
+        description="Previous turn's full prompt size in tokens (uncached input plus cache writes plus cache reads) at which to schedule live context compaction.",
     )
     compaction_raw_user_turns_to_preserve: int = Field(default=10, description="Number of recent user turns to preserve in raw format without compaction.")
+
+    # Provider failover (diverter): while tripped, ModelResolver diverts every
+    # route to the backup target carrying the original route name (pricing
+    # continuity). Probe/recovery mechanics: see the Field descriptions below
+    # and clients/llm/diverter.py.
+    failover_enabled: bool = Field(default=False, description="Enable the provider failover diverter: after N consecutive retryable provider failures, route all LLM calls to the backup target below until the recovery probe confirms the primary recovered.")
+    failover_endpoint_url: Optional[str] = Field(default=None, description="Backup provider endpoint (OpenAI-compatible or the dialect's native shape). Required when failover_enabled.")
+    failover_model: Optional[str] = Field(default=None, description="Backup provider model name. Required when failover_enabled.")
+    failover_dialect_name: Optional[str] = Field(default=None, description="Dialect for the backup provider: openai, anthropic, openrouter, or groq. Required when failover_enabled.")
+    failover_api_key_name: Optional[str] = Field(default=None, description="Vault key name holding the backup provider credential; empty/None for an unauthenticated endpoint (e.g. local llama-server).")
+    failover_max_tokens_cap: Optional[int] = Field(default=None, description="Ceiling applied to each route's max_tokens while diverted (the backup may accept fewer output tokens than the primary route allows); None keeps each route's own ceiling.")
+    failover_recovery_probe_seconds: int = Field(default=120, ge=30, description="Interval of the recovery probe job while the diverter is tripped: probe every primary target with a first-token reachability probe; flip back after failover_flipback_consecutive_passes consecutive full passes. No probes are billed while healthy.")
+    failover_trip_consecutive_failures: int = Field(default=3, ge=1, description="Consecutive retryable provider failures (ProviderRetryableError, including stalls) from the same primary endpoint that trip the diverter. A single success resets the counter; auth and context-overflow errors never count.")
+    failover_flipback_consecutive_passes: int = Field(default=2, ge=1, description="Consecutive passing primary probes required before traffic returns to the primary; one lucky probe cannot cause an outage-flap loop.")
+
+    @model_validator(mode="after")
+    def validate_failover_block(self) -> "ApiConfig":
+        """When the diverter is enabled, its transport coordinates are required."""
+        if not self.failover_enabled:
+            return self
+        missing = [
+            name for name, value in (
+                ("failover_endpoint_url", self.failover_endpoint_url),
+                ("failover_model", self.failover_model),
+                ("failover_dialect_name", self.failover_dialect_name),
+            ) if not value or not str(value).strip()
+        ]
+        if missing:
+            raise ValueError(
+                "failover_enabled requires " + ", ".join(missing) +
+                " (the backup provider's transport coordinates)"
+            )
+        if self.failover_max_tokens_cap is not None and self.failover_max_tokens_cap <= 0:
+            raise ValueError("failover_max_tokens_cap must be a positive integer or None")
+        return self
 
     @model_validator(mode="after")
     def validate_compaction_trigger_tokens(self) -> "ApiConfig":
@@ -65,7 +92,6 @@ class ApiConfig(BaseModel):
 class ApiServerConfig(BaseModel):
     """FastAPI server deployment configuration."""
 
-    # Infrastructure
     host: str = Field(default="0.0.0.0", description="Host address for the FastAPI server")
     port: int = Field(default=1993, description="Port for the FastAPI server")
     workers: int = Field(default=1, description="Number of uvicorn workers")
@@ -74,21 +100,18 @@ class ApiServerConfig(BaseModel):
         description="Max concurrent threads FastAPI uses for synchronous endpoints (per worker process). Lower it on single-user installs; raise it for high-concurrency multi-user deployments"
     )
 
-    # CORS
     enable_cors: bool = Field(default=True, description="Enable CORS middleware")
     cors_origins: List[str] = Field(
         default=["https://miraos.org", "http://localhost:1993", "http://127.0.0.1:1993"],
         description="Allowed CORS origins"
     )
 
-    # Operational
     log_level: str = Field(default="warning", description="Log level for uvicorn server")
 
 
 class SystemConfig(BaseModel):
     """System-level settings and feature flags."""
 
-    # Feature flags
     subcortical_enabled: bool = Field(default=True, description="Enable subcortical memory surfacing and complexity assessment")
     peanutgallery_enabled: bool = Field(default=True, description="Enable peanut gallery metacognitive observer")
     persona_enabled: bool = Field(default=True, description="Enable Persona evaluation, refinement, and prompt injection")
@@ -101,7 +124,6 @@ class SystemConfig(BaseModel):
         description="Enable the MCP endpoint at /v0/mcp exposing one tool (check_in: a complete chat turn via the same path as POST /v0/api/chat). Disabled constructs nothing — the route is not mounted and the mcp SDK is never imported. Overridable via MIRA_MCP_ENABLED (strict 0/1)",
     )
 
-    # Operational
     log_level: str = Field(default="WARNING", description="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)")
     anthropic_sdk_content_logging: bool = Field(
         default=False,
@@ -110,6 +132,10 @@ class SystemConfig(BaseModel):
     timezone: str = Field(
         default_factory=get_default_timezone,
         description="Default timezone (IANA name); defaults to the host system timezone, overridable via MIRA_TIMEZONE"
+    )
+    local_session_first_name: str = Field(
+        default="Friend",
+        description="First name for the single-mode local account (auth/service.py create_local_session) and its orientation content; deploy collects it and writes MIRA_LOCAL_SESSION_FIRST_NAME, and the app-side default is the historical 'Friend'"
     )
 
     @field_validator("timezone")
@@ -193,7 +219,6 @@ class WorkerPoolsConfig(BaseModel):
     """Background executor thread-pool sizes."""
 
     peanutgallery_workers: int = Field(default=1, ge=1, description="Peanut-gallery commentary executor workers")
-    tool_result_summarizer_workers: int = Field(default=2, ge=1, description="Tool-result summarization executor workers")
     orchestrator_encode_workers: int = Field(default=2, ge=1, description="Orchestrator dual-embedding encode executor workers")
     repulsion_rewriter_workers: int = Field(default=4, ge=1, description="Repulsion-rewrite executor workers")
 
@@ -303,7 +328,7 @@ class SidebarDispatcherConfig(BaseModel):
 
     enabled: bool = Field(default=True, description="Enable the sidebar dispatcher polling loop")
     poll_interval_minutes: int = Field(default=1, description="Minutes between dispatcher poll cycles")
-    max_concurrent_agents: int = Field(default=3, ge=1, description="Maximum sidebar agent threads running simultaneously")
+    max_concurrent_agents: int = Field(default=8, ge=1, description="Maximum agent threads running simultaneously, process-global across every spawn site (dispatcher, subagent_tool, collapse handler) — enforced by agents/spawn.py")
     agent_timeout_seconds: int = Field(default=120, ge=1, description="Wall-clock seconds before a running sidebar agent is considered timed out")
     agent_iteration_timeout_seconds: int = Field(
         default=300, ge=1,
@@ -321,14 +346,13 @@ class SidebarDispatcherConfig(BaseModel):
         description="Per-agent wall-clock timeout overrides keyed by agent class name lowercased with the 'Agent' suffix stripped (e.g. ForageAgent -> 'forage')"
     )
     blocking_agent_timeout_seconds: int = Field(
-        default=120, ge=1,
+        default=420, ge=1,
         description=(
             "Wall-clock bound for blocking-mode agent runs (SidebarAgent.run_blocking): "
-            "a blocking run executes inline on the caller's thread inside a turn that is "
-            "itself deadline-bounded — a heartbeat turn's cancel event stops the turn "
-            "only at the next tool boundary, so this, not agent_timeout_overrides, is "
-            "what bounds how long a blocking call can stretch that turn. Must stay at or "
-            "below heartbeat.turn_deadline_seconds for heartbeat use"
+            "a blocking run executes inline on the caller's thread inside a turn, so "
+            "this, not agent_timeout_overrides, is what bounds how long a blocking "
+            "call can stretch the calling turn. The caller's own turn deadline "
+            "(api turn cancel event) still applies on top"
         )
     )
 
@@ -359,78 +383,49 @@ class DevicePowerBindingConfig(BaseModel):
 
 
 class HeartbeatConfig(BaseModel):
-    """Heartbeat wake-cycle configuration.
+    """Heartbeat (briefs) configuration.
 
-    The heartbeat scheduler wakes MIRA periodically with a synthetic stimulus;
-    MIRA decides via heartbeat_tool whether to keep sleeping or break out into
-    a full conversational turn. See cns/services/heartbeat_service.py.
+    A brief is a persisted wake-up carrying a mission, a condition to
+    check at wake, and (one-offs) a bail_if early-exit. The HeartbeatTrigger
+    surfaces due armed briefs to the HeartbeatAgent on the sidebar
+    dispatcher's poll cadence; the agent evaluates each brief and reports
+    its outcome via heartbeat_tool. See tools/implementations/heartbeat_tool.py
+    and agents/triggers/heartbeat_trigger.py.
     """
 
-    enabled: bool = Field(default=True, description="Enable the heartbeat wake cycle")
-    interval_seconds: int = Field(
-        default=300, ge=30,
+    enabled: bool = Field(default=True, description="Enable the heartbeat brief system")
+    default_interval_seconds: int = Field(
+        default=600, ge=60,
         description=(
-            "Default seconds between heartbeat wakes — the delay applied when "
-            "MIRA confirms keepsleeping without requesting a custom sleep"
-        )
+            "Default re-arm cadence in seconds when a brief's condition is false at wake"
+        ),
     )
-    ticker_interval_seconds: int = Field(
-        default=60, ge=15,
+    max_interval_seconds: int = Field(
+        default=4800, ge=60,
         description=(
-            "Scheduler cadence of the wake dispatcher. The dispatcher runs this "
-            "often but a user's tick only fires once now has reached the wake "
-            "time stamped on the segment sentinel (heartbeat_wake_at), so this "
-            "value sets wake-time precision, not wake frequency"
-        )
+            "Ceiling for decayed false re-arms and failure backoff: interval * "
+            "2^count is clamped to this"
+        ),
     )
-    max_sleep_seconds: int = Field(
-        default=21600, ge=60,
+    max_failures: int = Field(
+        default=3, ge=1,
         description=(
-            "Ceiling on a MIRA-requested sleep (heartbeat_tool wake_in_seconds); "
-            "larger values are rejected, not clamped"
-        )
-    )
-    wake_mode: Literal["literal", "pregated"] = Field(
-        default="literal",
-        description=(
-            "literal: MIRA wakes and decides on every tick. pregated: the tick "
-            "first checks for new terminal sidebar-activity records since the "
-            "last wake and skips the LLM turn when nothing new appeared"
-        )
-    )
-    turn_lock_ttl_seconds: int = Field(
-        default=900, ge=60,
-        description=(
-            "TTL for the per-user request lock a heartbeat turn holds. Must "
-            "exceed the longest expected heartbeat turn; renewed in the "
-            "background for the turn's lifetime, so expiry only matters if "
-            "renewal itself fails"
-        )
-    )
-    turn_deadline_seconds: int = Field(
-        default=120, ge=30,
-        description=(
-            "Wall-clock deadline for one heartbeat turn, enforced by setting "
-            "the turn's cancel event: the orchestrator stops the turn at the "
-            "next stream or tool boundary, the stop counts as neither a "
-            "decision nor a failure (keepsleeping fallback, normal re-arm). "
-            "A heartbeat turn holds the same per-user lock a chat turn needs, "
-            "so this bounds how long chat can bounce TURN_BUSY on a tick's "
-            "account — without it a slow gateway plus tool-loop retries can "
-            "stretch one background turn to minutes. Worst-case lock hold is "
-            "this deadline plus one stalled provider pull (up to "
-            "api.provider_response_timeout): a cancel cannot interrupt a "
-            "stream already stalled mid-pull; the bounded async-work-barrier "
-            "wait before the timer starts adds api.async_work_barrier_timeout"
-        )
+            "Consecutive failed agent runs (no valid report) before a brief goes "
+            "failed_permanently with an exit note. Deliberate exemption from the "
+            "infrastructure-failure exclusion rule: a brief whose runs keep dying "
+            "has no separate signal to distinguish provider outage from a "
+            "mission that can never succeed, and an underivable distinction "
+            "must fail closed — the brief parks itself with an exit note and "
+            "the failure history in last_result rather than waking forever. A "
+            "healthy install's briefs re-arm fine after transient blips "
+            "because the backoff (interval x 2^failures) spaces attempts out."
+        ),
     )
     device_power_binding: DevicePowerBindingConfig = Field(
         default_factory=DevicePowerBindingConfig,
         description=(
-            "Low-power device binding for the wake cycle: publishes the "
-            "earliest next wake time to a deployer-supplied shim so the "
-            "metal can sleep between wakes (utils/device_binding.py)"
-        )
+            "Low-power device binding: publishes the earliest armed brief's next "
+            "wake to a deployer-supplied shim so the metal can sleep between "
+            "wakes (utils/device_binding.py)"
+        ),
     )
-
-
