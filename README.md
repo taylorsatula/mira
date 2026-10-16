@@ -277,3 +277,5 @@ conversation segment (an unrecognized `/word` is an error, not a message).
 I run a hosted copy of MIRA on [miraos.org](https://miraos.org/). It has a macOS app that can be downloaded [here](https://miraos.org/assets/MIRA-for-Mac.dmg).
 
 The hosted version has a nice web interface, a native macOS app, and gets improvements as soon as they are tested and complete. The account setup process involves entering your email address, clicking on the login link you receive, and you start chatting. Easy as that. Hosted usage is managed through the service's credit and billing system.
+
+Requirements are installed by deploy/python.sh into the server venv.
