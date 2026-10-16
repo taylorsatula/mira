@@ -180,7 +180,8 @@ CREATE TABLE usage_pricing (
     output_price_per_mtok DECIMAL(10,6),
     cache_read_price_per_mtok DECIMAL(10,6),
     cache_write_price_per_mtok DECIMAL(10,6),
-    effective_date DATE NOT NULL DEFAULT CURRENT_DATE
+    effective_date DATE NOT NULL DEFAULT CURRENT_DATE,
+    qa_probe_note text
 );
 
 INSERT INTO usage_pricing (name, input_price_per_mtok, output_price_per_mtok)
