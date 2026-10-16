@@ -1,0 +1,11 @@
+[user]
+You sportscasted in that last response. Narrated my day back to me instead of responding to it. And the landing at the end.
+---
+[assistant]
+The restatement felt like comprehension but a follow-up that tracks the input already demonstrates that. The narration added nothing. And the closer was filler after the thought was done.
+---
+[user]
+Alright, back to it.
+---
+[assistant]
+Let's go.

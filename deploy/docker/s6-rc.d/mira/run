@@ -1,0 +1,51 @@
+#!/bin/bash
+# MIRA application runner for s6-overlay
+
+echo "Starting MIRA application..."
+
+# Set Vault environment
+export VAULT_ADDR="http://127.0.0.1:8200"
+
+# Wait for Vault to be unsealed (vault-init should have done this)
+echo "Waiting for Vault to be unsealed..."
+attempts=0
+while true; do
+    SEALED=$(curl -sf http://127.0.0.1:8200/v1/sys/health | jq -r '.sealed' 2>/dev/null || echo "error")
+    if [ "$SEALED" = "false" ]; then
+        echo "Vault is unsealed"
+        break
+    fi
+    attempts=$((attempts + 1))
+    if [ $attempts -gt 60 ]; then
+        echo "ERROR: Vault not unsealed after 60 seconds"
+        exit 1
+    fi
+    sleep 1
+done
+
+# Read Vault AppRole credentials
+if [ ! -f /opt/vault/role-id.txt ] || [ ! -f /opt/vault/secret-id.txt ]; then
+    echo "ERROR: Vault AppRole credential files not found"
+    exit 1
+fi
+
+export VAULT_ROLE_ID=$(cat /opt/vault/role-id.txt)
+export VAULT_SECRET_ID=$(cat /opt/vault/secret-id.txt)
+
+# Change to app directory and run as mira user
+# Set HOME and HF_HOME so sentence-transformers finds the cached model
+export HOME=/home/mira
+export HF_HOME=/home/mira/.cache/huggingface
+export MIRA_LOG_DIR=/opt/mira/logs
+# System One injection-screen settings: same file and variables as the
+# systemd path (/opt/mira/systemone.env, written by finalize.sh). The
+# init-mira.sh's first boot writes /opt/mira/systemone.env when a System One
+# token was collected (wizard step 4); absent -> the fallback below keeps the
+# screen off. A docker recreate re-runs the first-boot gate against the
+# persisted Vault and re-provisions the file.
+if [ -f /opt/mira/systemone.env ]; then
+    . /opt/mira/systemone.env
+fi
+export MIRA_INJECTION_SCREEN_ENABLED="${MIRA_INJECTION_SCREEN_ENABLED:-0}"
+cd /opt/mira/app
+exec s6-setuidgid mira /opt/mira/venv/bin/python3 main.py

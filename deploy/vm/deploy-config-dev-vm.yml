@@ -1,0 +1,43 @@
+# MIRA deployment configuration — dev-VM on a libvirt host.
+# Used by oneshot.sh: pushed to the VM and passed to deploy.sh via --config.
+# Keys mirror deploy/deploy-config.example.yml (every key required; "" = skip
+# with a placeholder — inject.sh replaces the Vault wholesale from the
+# sarcophagus, which carries the real lunaroute key, so no secrets live here).
+offline_mode: no
+build_llama_cpp: no
+llama_main_url: "http://localhost:3090/v1/chat/completions"
+llama_main_model: local-main
+llama_small_url: "http://localhost:3092/v1/chat/completions"
+llama_small_model: local-small
+local_model_choice: auto
+custom_gguf: ""
+chat_provider_type: openai
+chat_endpoint: "https://gw.lunaroute.com/v1/chat/completions"
+chat_api_key: ""
+chat_model: "glm-5.3"
+anthropic_key: ""
+anthropic_batch_key: ""
+subcortical_endpoint: "https://gw.lunaroute.com/v1/chat/completions"
+subcortical_api_key: ""
+subcortical_model: "glm-5.3-flash"
+kagi_api_key: ""
+embedding_provider: local
+embedding_endpoint: ""
+embedding_model: ""
+embedding_api_key: ""
+# This file carries no secrets by design (inject.sh replaces the Vault from
+# the sarcophagus), and a remote System One endpoint requires an explicit key —
+# so the dev-VM deploys with the screen off; flip to yes with a real key (or a
+# local unkeyed endpoint) for a screen-on dev instance.
+injection_screen: no
+systemone_provider: ""
+systemone_endpoint: ""
+systemone_model: ""
+systemone_api_key: ""
+db_password: ""
+timezone: ""
+install_playwright: yes
+install_systemd: yes
+start_mira_now: yes
+overwrite_existing: yes
+stop_occupied_ports: yes

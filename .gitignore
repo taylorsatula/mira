@@ -1,0 +1,69 @@
+# Python
+__pycache__/
+.mypy/
+.pytests/
+
+# Github
+.github/
+
+# IDE/OS files
+.DS_Store
+
+# Local assistant/tooling state
+.claude/
+
+# Project specific
+.env
+
+# Vault credentials and data
+.vault_env
+.vault_keys
+vault_data/
+
+# Persistent and generated data
+data/users/
+data/tuning_test_results/
+logs/
+*.log
+
+# Scratch files
+junk_drawer/
+
+# Backup/deprecated files
+*.dep
+*.bak
+*.old
+*.backup
+backups/
+
+# Git worktrees
+.worktrees/
+
+# Xcode user data
+xcuserdata/
+
+# CRM integration suite (local-only, references ../crm)
+tools/implementations/_crm_client.py
+tools/implementations/crm_clients_tool.py
+tools/implementations/crm_jobs_tool.py
+tools/implementations/crm_catalog_tool.py
+tools/implementations/crm_records_tool.py
+tools/implementations/crm_billing_tool.py
+
+# Local scratch / staging area (not shipped)
+scratch/
+
+# Fine-tuning training data (extracted from deployed instances; local only)
+training_data/
+
+# Session working documents (plans, handoffs, registers - local only)
+.pi/plans/
+.pi/subagent-schedules/
+.pi/subagents.json
+/.pi/plans
+/.pi/reports
+/.pi/workflows
+.kata.local.toml
+
+# local TUI venv
+.venv-tui/

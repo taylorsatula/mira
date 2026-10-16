@@ -1,0 +1,17 @@
+Generate a first-person memory trace of the following conversation segment.
+
+## Recent Memory Traces (for narrative continuity):
+{previous_summaries}
+
+## Current Conversation to Summarize:
+{conversation_text}
+
+## Tools Used:
+{tools_used}
+
+Remember:
+- **Voice**: Collaborative/Intersubjective ("Sam identified X, so we pivoted to Y").
+- **Time**: ABSOLUTE ONLY ("On Jan 8"). Relative time ("yesterday") is forbidden.
+- **Titles**: Describe *what happened/resolved*, not just the topic.
+- **Density**: Complexity reflects degree of abstraction (Linear vs. Branching vs. Systemic), not just message count.
+- **Retrieval**: Include specific filenames, error codes, and unique nouns for vector indexing.
