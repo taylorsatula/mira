@@ -34,7 +34,7 @@ if [ "$rc" -eq 1 ] && [ -f "/opt/mira/backups/${STAMP}/manifest.json" ]; then
     if [ "$restore_rc" -eq 0 ]; then
         echo "MIRA did not start: the database upgrade failed and the data was put back. Run the previous image on the same volumes."
     else
-        echo "MIRA did not start: the database upgrade failed and the data was NOT put back. Follow the hand-restore steps printed above to put it back by hand."
+        echo "MIRA did not start: the database upgrade failed and the data was NOT put back. Do what the message above says about your data."
     fi
 fi
 exit "$rc"

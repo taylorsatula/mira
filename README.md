@@ -121,7 +121,7 @@ This project would not be possible without the hard work and dedication of peopl
 ```bash
 curl -fsSL https://raw.githubusercontent.com/taylorsatula/mira/main/install.sh | bash
 ```
-That's it. The installer resolves the newest published release and runs that release's installer. Answer the configuration questions onscreen and provide the provider credentials or local-provider settings you want MIRA to use.
+That's it. The installer resolves the newest published release and runs that release's installer. Answer the configuration questions onscreen and provide the provider credentials or local-provider settings you want MIRA to use. If an older MIRA is already installed, the installer says what kind of situation it sees: an install that can update itself is pointed at `mira update`, and an older one is offered a migration — your data carried forward in place after the installer shows you the plan and you confirm — or, when the database's shape is not one it recognizes, a fresh install with the old database kept aside, never deleted.
 
 The first questions choose where MIRA's model calls go. The recommended path is **LunaRoute** — unlimited API usage for a flat fee, one key for everything ([lunaroute.com](https://lunaroute.com)) — which prefills chat, memory, embeddings, and the injection screen and asks only for that key. Choose "no" and the installer falls through to the full granular provider interview; choose local (llama-server) for an air-gapped install.
 
@@ -141,7 +141,7 @@ The script handles:
 8. Service verification (PostgreSQL, Valkey, Vault running and accessible)
 9. A litany of other configuration steps
 
-Deployed installs update themselves in place with `mira update`: it shows what it will do and asks once before changing the database, takes a backup first, and puts the install back if anything fails; `mira restore <STAMP>` restores a backup. `mira status` shows the install's last official update, your own changes since, and where the database stands.
+Deployed installs update themselves in place with `mira update`: it shows what it will do and asks once before changing the database, takes a backup first, and puts the install back if anything fails; `mira restore <STAMP>` restores a backup. `mira status` shows the install's last official update, your own changes since, and where the database stands. A full backup of the install can be pulled at any time with `mira backup [--output DIR]` — database, credentials, settings, program files, and per-user data, written to a directory you choose without touching the running install.
 
 ## Injection Screen (optional)
 

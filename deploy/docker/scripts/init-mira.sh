@@ -14,9 +14,7 @@ source /opt/mira/app/deploy/lib/services.sh
 source /opt/mira/app/deploy/lib/embedding_config.sh
 LOUD_MODE=false
 
-# =============================================================================
 # First-Boot Detection
-# =============================================================================
 
 is_first_boot() {
     # Vault initialization creates init-keys.txt - its presence means we're configured
@@ -28,9 +26,7 @@ has_tty() {
     [ -t 0 ] && [ -t 1 ]
 }
 
-# =============================================================================
 # Environment Variable Configuration (non-interactive mode)
-# =============================================================================
 
 check_env_vars() {
     local missing=""
@@ -125,9 +121,7 @@ setup_from_env_vars() {
     print_info "  Provider Key: ****${CONFIG_PROVIDER_KEY: -4}"
 }
 
-# =============================================================================
 # Service Initialization
-# =============================================================================
 
 init_postgresql() {
     print_header "Initializing PostgreSQL"
@@ -352,9 +346,7 @@ EOF
     print_success "Vault initialized and secrets stored"
 }
 
-# =============================================================================
 # Main Entrypoint Logic
-# =============================================================================
 
 main() {
     echo ""

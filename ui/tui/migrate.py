@@ -13,7 +13,7 @@ Environment: ``MIRA_APP_DIR`` — the install root (default ``/opt/mira/app``),
 the same override ``ui/tui/update.py`` and ``deploy/update.sh`` honor; backups
 and the settings file are its parent's ``backups/`` and ``systemone.env``.
 The override scopes files, never the database (the AppRole and the connection
-come from the host's Vault, not from the root): ``migrate``/``restore`` refuse
+come from the host's Vault, not from the root): ``migrate``/``restore``/``backup`` refuse
 with exit 3 and ``status`` skips its database half under a root that is not
 the install root — the Vault-free ``lint``/``reconcile``/``generate`` commands
 of the runner are not refused.
@@ -21,18 +21,36 @@ of the runner are not refused.
 Exit codes: ``status`` 0 report printed, 1 not a MIRA install repository;
 ``migrate``/``restore`` — ``scripts/migrate.py``'s (0 ok, 1 step or restore
 failed, 2 refused, 3 blocked).
+
+Service management (canonical root only): ``mira restore`` stops the
+install's running service first — a restore under a live server is a minute
+of connection errors (M-4a) — and starts it again after success; a failed
+restore leaves it stopped with the start command (the park doctrine,
+``deploy/update.sh``'s twin). A successful ``migrate`` that ran while the
+service was parked starts it (the boot gate re-verifies; ``--plan``,
+``--dry-run``, and the Vault-free subcommands never do). The arms are
+launchd and systemd; a supervisorless install gets the honest message and
+the previous behavior.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 GIT_TIMEOUT_SECONDS = 30
 STATUS_TIMEOUT_SECONDS = 120
+# GIT_TIMEOUT bounds local git calls only (log/diff/ls-files on the install
+# repo — never network): 30 s is generous headroom so a hung filesystem cannot
+# hang `mira status`. STATUS_TIMEOUT bounds the runner child, whose own
+# connect bound is 10 s (utils/schema_migrations.py:CONNECT_TIMEOUT_SECONDS)
+# and whose slowest legal phase is the catalog fingerprint — 120 s is
+# headroom over both, not a calibration.
 VAULT_DIR = Path("/opt/vault")
 DEFAULT_VAULT_ADDR = "http://127.0.0.1:8200"
 VAULT_UNREADABLE = (
@@ -48,8 +66,8 @@ CANONICAL_APP_DIR = Path("/opt/mira/app")
 VAULT_FREE_COMMANDS = ("lint", "reconcile", "generate")
 NON_CANONICAL_DATABASE_REFUSAL = (
     "MIRA_APP_DIR is set to {app_dir}, not the install root {canonical}. A throwaway root has no "
-    "database of its own — these database steps would read and change the host install's database "
-    "(MIRA_APP_DIR scopes files, never the database). Nothing was changed."
+    "database of its own — these commands would reach the host install's database, not this "
+    "tree's (MIRA_APP_DIR scopes files, never the database). Nothing was changed."
 )
 
 # Python twin of deploy/lib/custom_export.sh:MIRA_OFFICIAL_SUBJECT_ERE — the
@@ -131,9 +149,107 @@ def _install_paths(app_dir: Path, command: str, args: list[str]) -> list[str]:
     added: list[str] = []
     if command in ("migrate", "restore") and "--backups-dir" not in given:
         added += ["--backups-dir", str(app_dir.parent / "backups")]
-    if command == "migrate" and "--env-file" not in given:
+    if command in ("migrate", "backup") and "--env-file" not in given:
         added += ["--env-file", str(app_dir.parent / "systemone.env")]
     return added
+
+
+SERVICE_PORT = 1993
+# A port-up bound, not the full healthy-and-version poll — that is
+# deploy/update.sh:wait_healthy's. 120 s matches the container image's
+# HEALTHCHECK start-period (deploy/docker/Dockerfile), the slowest sanctioned
+# first-boot allowance this repo names.
+START_WAIT_SECONDS = 120
+START_POLL_INTERVAL_SECONDS = 2
+_LAUNCHD_PLIST = Path("Library/LaunchAgents/com.mira.app.plist")
+
+
+def _port_answering() -> bool:
+    """Whether the install's server is listening on its port (ground truth for stop/start — the same probe ``deploy/update.sh`` keys on)."""
+    try:
+        with socket.create_connection(("127.0.0.1", SERVICE_PORT), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _supervisor() -> str | None:
+    """``"launchd"``, ``"systemd"``, or None — the arms ``deploy/update.sh``'s
+    ``stop_mira_service``/``start_mira_service`` carry. A supervisorless
+    install (a detached ``run.sh``) has no arm here."""
+    if sys.platform == "darwin":
+        return "launchd" if (Path.home() / _LAUNCHD_PLIST).is_file() else None
+    probe = subprocess.run(["systemctl", "cat", "mira"], capture_output=True)
+    return "systemd" if probe.returncode == 0 else None
+
+
+def _start_hint() -> str:
+    """The operator-runnable start command for this host's supervisor."""
+    kind = _supervisor()
+    if kind == "launchd":
+        return "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mira.app.plist"
+    if kind == "systemd":
+        return "sudo systemctl start mira"
+    return f"{CANONICAL_APP_DIR / 'run.sh'}"
+
+
+def _stop_mira_service() -> str | None:
+    """Stop the install's service; None once stopped, else the reason it was not."""
+    if not _port_answering():
+        return None
+    kind = _supervisor()
+    if kind == "launchd":
+        # bootout, not kill: unloading the agent takes KeepAlive out of the
+        # picture (the update.sh twin's reason). bootout of an unloaded agent
+        # errors; the port re-check below is the ground truth either way.
+        subprocess.run(
+            ["launchctl", "bootout", f"gui/{os.getuid()}/com.mira.app"],
+            capture_output=True,
+        )
+    elif kind == "systemd":
+        result = subprocess.run(["sudo", "-n", "systemctl", "stop", "mira"], capture_output=True, text=True)
+        if result.returncode != 0:
+            return "sudo needs a password — run: sudo systemctl stop mira, then re-run this command"
+    else:
+        return "no supervisor was found (no LaunchAgent, no systemd unit) — a MIRA started by hand cannot be stopped from here"
+    if _port_answering():
+        return f"the stop command ran but port {SERVICE_PORT} still answers"
+    return None
+
+
+def _start_mira_service() -> str | None:
+    """Start the install's service; None once started, else the reason it was not."""
+    kind = _supervisor()
+    if kind == "launchd":
+        result = subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(Path.home() / _LAUNCHD_PLIST)],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip() or "no detail"
+            return f"launchctl failed: {detail}"
+    elif kind == "systemd":
+        result = subprocess.run(["sudo", "-n", "systemctl", "start", "mira"], capture_output=True, text=True)
+        if result.returncode != 0:
+            return "sudo needs a password — run: sudo systemctl start mira"
+    else:
+        return f"no supervisor was found — start it yourself: {_start_hint()}"
+    return None
+
+
+def _start_and_wait(lead: str) -> None:
+    """Start the service, wait (bounded) for its port, and report honestly either way."""
+    problem = _start_mira_service()
+    if problem is None:
+        deadline = time.monotonic() + START_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            if _port_answering():
+                print(f"{lead} MIRA is starting.")
+                return
+            time.sleep(START_POLL_INTERVAL_SECONDS)
+        problem = f"it did not answer on port {SERVICE_PORT} within {START_WAIT_SECONDS} s — check its logs"
+    print(f"{lead} Could not start MIRA ({problem}).")
+    print(f"Start it yourself: {_start_hint()}")
 
 
 def run_runner(command: str, args: list[str]) -> int:
@@ -143,11 +259,17 @@ def run_runner(command: str, args: list[str]) -> int:
     refuse (exit 3, nothing changed) before any child is started — the root
     they were pointed at has no database of its own. The runner's Vault-free
     commands (``lint``/``reconcile``/``generate``) are not refused.
+
+    Under the install root the service is managed around the child: a running
+    service is stopped before ``restore`` and started again after success
+    (left stopped after failure), and a successful ``migrate``/``restore``
+    that ran while the service was down starts it (never for ``--plan``,
+    ``--dry-run``, or the Vault-free subcommands).
     """
     app_dir = _app_dir()
     subcommand = next((arg for arg in args if not arg.startswith("-")), "")
     if (
-        command in ("migrate", "restore")
+        command in ("migrate", "restore", "backup")
         and app_dir != CANONICAL_APP_DIR
         and subcommand not in VAULT_FREE_COMMANDS
     ):
@@ -161,7 +283,41 @@ def run_runner(command: str, args: list[str]) -> int:
     except OSError as error:
         print(str(error), file=sys.stderr)
         return 3
-    return subprocess.run(argv, env=env, cwd=app_dir).returncode
+    # Service management applies only to the real install — the same
+    # doctrine as deploy/update.sh's CANONICAL gate: a throwaway root's
+    # commands never touch the host install's service.
+    service_was_up = app_dir == CANONICAL_APP_DIR and _port_answering()
+    stopped_for_restore = False
+    if command == "restore" and service_was_up:
+        reason = _stop_mira_service()
+        if reason is None:
+            stopped_for_restore = True
+        else:
+            # Today's behavior plus the truth about the window it leaves.
+            print(f"mira restore: could not stop MIRA first ({reason}).")
+            print("The restore still runs; MIRA will report errors until it finishes — restart it afterwards.")
+    rc = subprocess.run(argv, env=env, cwd=app_dir).returncode
+    if stopped_for_restore:
+        if rc == 0:
+            _start_and_wait("Your data is back.")
+        else:
+            # The park doctrine, twin of deploy/update.sh's failed-restore arm:
+            # never restart onto a database the restore did not finish with.
+            print("mira restore: MIRA is left stopped until your data is sorted out (the message above says where it stands).")
+            print(f"Start it yourself when ready: {_start_hint()}")
+    elif rc == 0 and not service_was_up and (
+        command == "restore"
+        or (
+            command == "migrate"
+            and subcommand not in VAULT_FREE_COMMANDS
+            and not any(arg in ("--plan", "--dry-run") for arg in args)
+        )
+    ):
+        # A parked service (the boot gate refused, or a reboot left it down)
+        # stays parked after a successful maintenance run unless something
+        # starts it. Start it; the boot gate re-verifies and stays the arbiter.
+        _start_and_wait(f"The {command} ran while MIRA was not running.")
+    return rc
 
 
 def _database_status(app_dir: Path) -> str:

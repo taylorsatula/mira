@@ -1760,11 +1760,6 @@
       "numeric(10,6)",
       false,
       null
-     ],
-     "qa_probe_note": [
-      "text",
-      false,
-      null
      ]
     },
     "row_security": [
@@ -1967,5 +1962,5 @@
    "global_memories_runtime": "SELECTid,text,embedding,search_vector,importance_score,created_at,updated_at,happens_at,entity_links,inbound_links,outbound_links,is_archived,archived_atFROMglobal_memoriesWHEREcan_read_global_memories;"
   }
  },
- "fingerprint_sha256": "7277b21a8d9b093a5665547028fc698ed0321acc94cd07fc2836db857d9f2f22"
+ "fingerprint_sha256": "f55f1174ec80253381a3d64ae0790f31c42b3fba3aa9e4ac44197c9122eba4c9"
 }

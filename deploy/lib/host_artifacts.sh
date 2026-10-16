@@ -26,10 +26,8 @@ exec /opt/mira/tui-venv/bin/python3 -P -m ui.tui "$@"
 MIRA_CLI
 }
 
-# Writes <content-file> to <target> (default mode 755) when the bytes differ;
-# the parent directory is root-owned on most hosts, so the write goes through
-# sudo unless the caller can write it directly. Returns 0 written or already
-# equal, 1 failed.
+# Writes <content-file> to <target> (default mode 755) when the bytes differ.
+# Returns 0 written or already equal, 1 failed.
 # Usage: install_host_file <content-file> <target> [<mode>]
 install_host_file() {
     local content="$1" target="$2" mode="${3:-755}"

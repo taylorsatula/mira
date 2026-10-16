@@ -82,6 +82,11 @@ MIRA_ROOT="$(dirname "$APP_DIR")"
 BACKUPS_DIR="${MIRA_ROOT}/backups"
 ENV_FILE="${MIRA_ROOT}/systemone.env"
 HEALTH_URL="http://127.0.0.1:1993/v0/api/health"
+# 600 s for status=healthy AND the new VERSION: 5x the container image's 120 s
+# HEALTHCHECK start-period (deploy/docker/Dockerfile), headroom for a
+# bare-metal boot that loads models from disk and runs the POST gate; a
+# boot that cannot report healthy in 10 minutes is a failure, not a slow
+# start, and rolls back.
 HEALTH_POLL_ROUNDS=120
 HEALTH_POLL_INTERVAL_SECONDS=5
 CANONICAL="no"
@@ -111,6 +116,98 @@ done
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 UPDATE_LOG="(not yet opened)"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mira-update.XXXXXX")"
+
+# One update at a time on this install. Everything upstream of the database
+# phase — the venv build into a shared venv.new, the service stop, the venv
+# and code swaps — is destructive and unserialized; two updaters running at
+# once destroyed each other's venv and left the install unbootable while
+# both claimed a clean put-back (campaign finding KVM-4). The database's own
+# advisory lock only guards the migrate phase, far too late.
+UPDATE_LOCK="${MIRA_ROOT:-/opt/mira}/.update-in-progress"
+acquire_update_lock() {
+    local waited=0 holder_pid holder_uid stale_dir
+    while true; do
+        if mkdir "$UPDATE_LOCK" 2>/dev/null; then
+            # World-readable on purpose: the pid and uid are not secrets, and a
+            # cross-account holder must stay VISIBLE to other accounts' updaters
+            # — an unreadable lock dir reads as empty here, which would treat a
+            # live root-run update as take-over-able (third-round verifier F1).
+            chmod 755 "$UPDATE_LOCK" 2>/dev/null || true
+            if echo "$$" > "${UPDATE_LOCK}/pid" 2>/dev/null; then
+                echo "$(id -u)" > "${UPDATE_LOCK}/uid" 2>/dev/null || true
+                return 0
+            fi
+            # A lock whose pid file could not be written can never be released
+            # by its holder or taken over by the next run; remove it and refuse
+            # rather than wedge every future update on it — but only while the
+            # pid file is still empty: if a successor already owns the path,
+            # it is not ours to delete.
+            if [ ! -s "${UPDATE_LOCK}/pid" ]; then
+                rm -rf "$UPDATE_LOCK"
+            fi
+            return 1
+        elif [ ! -e "$UPDATE_LOCK" ] && [ ! -w "${UPDATE_LOCK%/*}" ]; then
+            # mkdir failed with NO lock present: this account cannot write the
+            # lock's parent at all — a second-account update on an
+            # install-owner-owned /opt/mira (the a26c11a probe's finding: it
+            # waited 120 s and was told a nonexistent update was running).
+            return 2
+        fi
+        holder_pid="$(cat "${UPDATE_LOCK}/pid" 2>/dev/null)"
+        holder_uid="$(cat "${UPDATE_LOCK}/uid" 2>/dev/null)"
+        if [ -n "$holder_uid" ] && [ "$holder_uid" != "$(id -u)" ]; then
+            # Another account holds the lock (e.g. a root-run update). kill -0
+            # cannot prove a cross-user holder dead (EPERM reads as gone), so a
+            # takeover here could delete a LIVE holder's lock — never steal
+            # across accounts; the wait below refuses honestly instead.
+            :
+        elif { [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; } || { [ -z "$holder_pid" ] && [ "$waited" -ge 4 ]; }; then
+            # The holder is gone — a killed or crashed update whose own EXIT
+            # trap failed to clean up — or the pid file is still empty after
+            # two wait cycles, which covers a holder that died between its
+            # mkdir and its pid write (no live holder takes seconds to reach
+            # the write; a SIGSTOP'd one can, and being stolen from yields a
+            # second holder — accepted: no alternative release exists for a
+            # holder that died mid-acquire). Take the lock over with an
+            # atomic mv: only one waiter's mv can succeed. Then re-verify the
+            # pid inside the moved dir is still the dead holder — a waiter
+            # that lost the race moved the winner's LIVE lock and must put it
+            # back, never delete it: the moved dir's content belongs to a
+            # live process, and deleting it strands that holder unlocked
+            # (verifier finding).
+            stale_dir="${UPDATE_LOCK}.stale.$$"
+            rm -rf "$stale_dir" 2>/dev/null
+            if mv "$UPDATE_LOCK" "$stale_dir" 2>/dev/null; then
+                if [ "$(cat "${stale_dir}/pid" 2>/dev/null)" = "$holder_pid" ]; then
+                    rm -rf "$stale_dir"
+                elif [ ! -e "$UPDATE_LOCK" ]; then
+                    mv "$stale_dir" "$UPDATE_LOCK" 2>/dev/null || true
+                fi
+                # else: a third holder owns UPDATE_LOCK and the moved dir names
+                # a live pid — leave it aside as residue; never delete a live
+                # holder's lock.
+            fi
+        fi
+        # Every path flows through the bound: a steal whose cleanup keeps
+        # failing must still refuse after 120 s, never spin.
+        [ "$waited" -ge 120 ] && return 1
+        sleep 2
+        waited=$((waited + 2))
+    done
+}
+LOCK_RC=0
+acquire_update_lock || LOCK_RC=$?
+if [ "$LOCK_RC" = 2 ]; then
+    print_error "This account cannot write ${UPDATE_LOCK%/*} (where MIRA records its update lock), so the update never started. Nothing was changed. Run the update as the account that owns the install."
+    echo "update-lock: no permission to create ${UPDATE_LOCK}" >&2
+    exit 1
+elif [ "$LOCK_RC" != 0 ]; then
+    print_error "Another MIRA update is already running on this install, so this one did nothing. Nothing was changed. Wait for it to finish, then run: mira update"
+    echo "update-lock: held at ${UPDATE_LOCK}" >&2
+    echo "update-lock: if no update is running, that directory is leftover — remove it (with sudo if it is not yours), then run: mira update" >&2
+    exit 3
+fi
+LOCK_HELD="yes"
 
 OLD_VENV="${APP_DIR}/venv"
 NEW_VENV="${APP_DIR}/venv.new"
@@ -502,9 +599,7 @@ on_exit() {
     trap - EXIT INT TERM
     if [ "$SUCCEEDED" = "yes" ]; then
         rm -rf "$WORK_DIR" "${MIRA_SUDO_DIR:-}"
-        return 0
-    fi
-    if [ "$SERVICE_STOPPED" = "yes" ]; then
+    elif [ "$SERVICE_STOPPED" = "yes" ]; then
         echo ""
         print_header "Putting MIRA back as it was"
         if [ "$NEW_SERVICE_STARTED" = "yes" ]; then
@@ -515,11 +610,17 @@ on_exit() {
         local restored="yes"
         rollback_install || restored="no"
         if [ "$data_restored" != "yes" ]; then
-            print_error "MIRA is stopped and will stay stopped until your data is put back."
-            print_info "Your program files were put back to ${CUR_VERSION}. Put the database back with the commands above, then start MIRA:"
+            print_error "MIRA is stopped and will stay stopped until your data is sorted out."
+            if [ "$restored" = "yes" ]; then
+                print_info "Your program files were put back to ${CUR_VERSION}."
+            else
+                print_info "Your program files could not all be put back automatically; the saved previous files are at: ${CODE_ASIDE}."
+            fi
+            print_info "Do what the message above says about your data, then start MIRA:"
             print_info "  $(start_command)"
             print_info "Then run: mira update"
             rm -rf "$NEW_VENV" "$NEW_TUI_VENV" "$WORK_DIR" "${MIRA_SUDO_DIR:-}"
+            release_update_lock
             exit 1
         fi
         local started="no"
@@ -539,25 +640,32 @@ on_exit() {
         rc=1
     fi
     rm -rf "$NEW_VENV" "$NEW_TUI_VENV" "$WORK_DIR" "${MIRA_SUDO_DIR:-}"
+    release_update_lock
     exit "$rc"
+}
+release_update_lock() {
+    # Called last on every exit path: the rollback it follows can run for
+    # minutes (dropdb/createdb/pg_restore, venv moves, restart), and a second
+    # updater that acquired the lock inside that window re-entered the exact
+    # race the lock exists to prevent. Released only by the process whose pid
+    # is inside — a stolen-over lock is not ours to remove.
+    if [ "${LOCK_HELD:-no}" = "yes" ] && [ "$(cat "${UPDATE_LOCK}/pid" 2>/dev/null)" = "$$" ]; then
+        rm -rf "$UPDATE_LOCK"
+    fi
 }
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# ---------------------------------------------------------------------------
 # 0. --rebuild-venvs-only: the dedicated venv-rebuild fast path. Dispatched
 # before preflight — it skips the release resolution, the code swap, the
 # consent gate, and the database entirely, so none of the machinery below
 # the dispatch runs for it.
-# ---------------------------------------------------------------------------
 if [ "$REBUILD_VENVS_ONLY" = "yes" ]; then
     rebuild_venvs_only
 fi
 
-# ---------------------------------------------------------------------------
 # 1. Preflight
-# ---------------------------------------------------------------------------
 for f in main.py requirements.txt VERSION deploy/_mira_log_levels.py ui/tui/requirements.txt scripts/migrate.py; do
     if [ ! -f "${TREE}/${f}" ]; then
         print_error "Release tree ${TREE} is missing ${f} — not a MIRA release tree."
@@ -583,7 +691,18 @@ nogit_refusal() {
     echo "preflight: ${APP_DIR} $1" >&2
     exit 1
 }
-git -C "$APP_DIR" rev-parse --git-dir > /dev/null 2>&1 || nogit_refusal "has no install history (no .git)"
+if ! git -C "$APP_DIR" rev-parse --git-dir > /dev/null 2>&1; then
+    # Distinguish git's dubious-ownership refusal from a really missing .git:
+    # retrying with this session allowed to trust the directory succeeds only
+    # in the ownership case (witnessed: Fedora Q15 — a second-user update was
+    # told to reinstall when the .git was fine and merely not trusted).
+    if git -C "$APP_DIR" -c "safe.directory=$APP_DIR" rev-parse --git-dir > /dev/null 2>&1; then
+        print_error "This MIRA install's history is present, but git will not read it for this user (the install belongs to another account). Nothing was changed. If you really want to update from this account, first tell git to trust the install: git config --global --add safe.directory '$APP_DIR' — then run: mira update"
+        echo "preflight: ${APP_DIR} git refused this user (dubious ownership); .git present" >&2
+        exit 1
+    fi
+    nogit_refusal "has no install history (no .git)"
+fi
 BASELINE="$(official_baseline_commit "$APP_DIR")" || nogit_refusal "has no official install or update commit"
 PRE_UPDATE_SHA="$(git -C "$APP_DIR" rev-parse HEAD)"
 
@@ -636,15 +755,11 @@ exec > >(tee -a "$UPDATE_LOG") 2>&1
 print_info "Updating ${CUR_VERSION} → ${NEW_VERSION} in ${APP_DIR} (release commit ${NEW_SHA})"
 write_install_exclude "$APP_DIR"
 
-# ---------------------------------------------------------------------------
 # 2. Live-venv extras: reproduce a local-embedding / browser install
-# ---------------------------------------------------------------------------
 detect_server_extras
 resolve_build_python
 
-# ---------------------------------------------------------------------------
 # 3. Build changed venvs (server still running)
-# ---------------------------------------------------------------------------
 print_header "Python environments"
 decide_venv "server" "$OLD_VENV" "${TREE}/requirements.txt" "$SERVER_EXTRAS"
 SERVER_VENV_ACTION="$DECIDED_ACTION"
@@ -658,9 +773,7 @@ if [ "$TUI_VENV_ACTION" = "rebuild" ]; then
     build_venv "$NEW_TUI_VENV" "${TREE}/ui/tui/requirements.txt" "TUI client" "" no
 fi
 
-# ---------------------------------------------------------------------------
 # 3.5 Consent: what the database needs, read-only, before anything changes
-# ---------------------------------------------------------------------------
 # MIRA_APP_DIR scopes files, never the database: the connection target is
 # the host's Vault AppRole, so a non-canonical root's database steps would
 # read and change the host install's database. Refuse before the first
@@ -672,7 +785,14 @@ if [ "$CANONICAL" != "yes" ]; then
 fi
 PLAN_PY="${OLD_VENV}/bin/python3"
 [ -x "${NEW_VENV}/bin/python3" ] && PLAN_PY="${NEW_VENV}/bin/python3"
-PLAN_ARGS=(migrate --plan --report-marker --elevation "$SEAM_MODE")
+# The plan's elevation sentence must name every password the update will ask
+# for. seam_mode covers only the database seam; on macOS the one other
+# elevation is the root-owned mira wrapper rewrite (CLI_NEEDS_SUDO, computed
+# above), so a Darwin update that will prompt for it must not print "No
+# password is needed" (M-1, live-witnessed on the Mac gauntlet).
+PLAN_ELEVATION="$SEAM_MODE"
+[ "$(uname)" = "Darwin" ] && [ "$CLI_NEEDS_SUDO" = "yes" ] && PLAN_ELEVATION="interactive"
+PLAN_ARGS=(migrate --plan --report-marker --elevation "$PLAN_ELEVATION")
 [ "$ADOPT_DRIFTED" = "yes" ] && PLAN_ARGS+=(--adopt-drifted)
 PLAN_RC=0
 runner "$PLAN_PY" "$TREE" "${PLAN_ARGS[@]}" > "${WORK_DIR}/plan.out" 2> "${WORK_DIR}/plan.err" || PLAN_RC=$?
@@ -724,9 +844,7 @@ if [ "$NEEDS_CONSENT" = "yes" ]; then
     esac
 fi
 
-# ---------------------------------------------------------------------------
 # 4. Elevate once, then stop the service
-# ---------------------------------------------------------------------------
 if [ "$CANONICAL" = "yes" ] && { [ "$(uname)" != "Darwin" ] || [ "$CLI_NEEDS_SUDO" = "yes" ]; }; then
     if [ "$SEAM_MODE" = "interactive" ]; then
         print_info "MIRA needs your admin password once to upgrade."
@@ -757,9 +875,7 @@ else
     SERVICE_STOPPED="yes"
 fi
 
-# ---------------------------------------------------------------------------
 # 4.5 Save the operator's changes (nothing is replaced until this succeeds)
-# ---------------------------------------------------------------------------
 print_header "Checking for your own changes"
 EXPORT_ROOT="$HOME"
 [ -d "$HOME/Desktop" ] && [ -w "$HOME/Desktop" ] && EXPORT_ROOT="$HOME/Desktop"
@@ -785,9 +901,7 @@ if [ "$TUI_VENV_ACTION" = "rebuild" ] && [ -x "${TUI_VENV}/bin/python3" ]; then
 fi
 FAILURE_KIND="rollback"
 
-# ---------------------------------------------------------------------------
 # 5. Swap rebuilt venvs; refresh the TOAST shim in the live server venv
-# ---------------------------------------------------------------------------
 print_header "Installing ${TAG}"
 if [ "$SERVER_VENV_ACTION" = "rebuild" ]; then
     SERVER_VENV_SWAPPED="yes"
@@ -810,9 +924,7 @@ TOAST_REFRESHED="yes"
 cp "${TREE}/deploy/_mira_log_levels.py" "${LIVE_SITE_PACKAGES}/"
 echo "import _mira_log_levels" > "${LIVE_SITE_PACKAGES}/mira-log-levels.pth"
 
-# ---------------------------------------------------------------------------
 # 6. Swap the code; rewrite the `mira` command
-# ---------------------------------------------------------------------------
 if [ -f "${APP_DIR}/.git/index" ]; then
     cp -p "${APP_DIR}/.git/index" "${WORK_DIR}/index"
     INDEX_SAVED="yes"
@@ -842,9 +954,13 @@ if [ "$UNIT_REWRITE" = "yes" ]; then
     sudo systemctl daemon-reload
 fi
 
-# ---------------------------------------------------------------------------
+# Durability barrier: everything above (venvs, code tree, git history, mira
+# command, unit) is still page-cache-only, and the database phase below can
+# run for minutes — a power cut inside that window left zero-byte program
+# files and destroyed every recovery path with them (campaign finding KVM-3).
+run_with_status "Making the new program files durable on disk" sync
+
 # 6.5 Database steps (the runner backs up before its first change)
-# ---------------------------------------------------------------------------
 [ "$CANONICAL" = "yes" ] || {
     print_error "Non-canonical root ${APP_DIR}: no database steps — MIRA_APP_DIR scopes files, never the database, and the host install's database is never touched on a throwaway root's behalf."
     exit 3
@@ -858,9 +974,7 @@ MIGRATE_STARTED="yes"
 runner "$OLD_VENV/bin/python3" "$APP_DIR" "${MIGRATE_ARGS[@]}"
 runner "$OLD_VENV/bin/python3" "$APP_DIR" reconcile --env-file "$ENV_FILE"
 
-# ---------------------------------------------------------------------------
 # 7. Restart, health-poll, and confirm the database is at this release's head
-# ---------------------------------------------------------------------------
 if [ "$CANONICAL" = "yes" ]; then
     print_header "Starting MIRA"
     NEW_SERVICE_STARTED="yes"
@@ -880,16 +994,14 @@ fi
     exit 3
 }
 STATUS_JSON="$(runner "$OLD_VENV/bin/python3" "$APP_DIR" status --json 2>> "$UPDATE_LOG" | tail -1)"
-AT_HEAD="$("$OLD_VENV/bin/python3" -c 'import json, sys; r = json.loads(sys.stdin.read()); print("yes" if r["ledger_head"] == r["tree_head"] and not r["pending"] and not r["refusals"] else "no")' <<< "$STATUS_JSON" 2>/dev/null || echo no)"
+AT_HEAD="$("$OLD_VENV/bin/python3" -c 'import json, sys; r = json.loads(sys.stdin.read()); blocking = [x for x in r["refusals"] if x.get("code") != "PAYLOAD"]; print("yes" if r["ledger_head"] == r["tree_head"] and not r["pending"] and not blocking else "no")' <<< "$STATUS_JSON" 2>/dev/null || echo no)"
 if [ "$AT_HEAD" != "yes" ]; then
     print_error "MIRA started, but its database is not at this release's last step."
     echo "status: ${STATUS_JSON}" >> "$UPDATE_LOG"
     exit 1
 fi
 
-# ---------------------------------------------------------------------------
 # 8. Success
-# ---------------------------------------------------------------------------
 SUCCEEDED="yes"
 # Non-fatal: the update is complete — a cleanup failure must not report it
 # as failed. The aside survives, holding the operator's pre-update files.

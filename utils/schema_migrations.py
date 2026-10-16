@@ -23,8 +23,10 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from contextlib import contextmanager
@@ -40,6 +42,9 @@ logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS_DIR = REPO_ROOT / "deploy" / "migrations"
 LEDGER_TABLE = "schema_migrations"
+# libpq connect_timeout for a local server: 10 s is generous headroom — a
+# server that cannot accept a local connection in 10 s is down, and callers
+# refuse as blocked (exit 3) rather than hang.
 CONNECT_TIMEOUT_SECONDS = 10
 
 StepKind = Literal["versioned", "repeatable"]
@@ -53,6 +58,26 @@ _SKIPPED_NAMES = frozenset({"BASELINE", "HEAD_FINGERPRINT.json", "AGENTS.md", "_
 _SQL_HEADER_RE = re.compile(r"^--\s*(store|notice|REQUIRES_OPERATOR_INPUT|dialect-twins|expand-contract):\s*(.*)$")
 _DIALECT_TWINS = ("DialectName", "DIALECT_NAMES")
 _CONTRACT_RE = re.compile(r"^contract-for V(\d{4})$")
+
+
+# Boot-refusal heads, shared by the wrapper-era ids and their -MANUAL twins
+# (different remedy tail, same sentence): one home for the head so the two
+# variants cannot drift apart. utils/power_on_self_test.py:_boot_refusal picks
+# the id by wrapper presence — operator_message cannot know which install
+# shape is reading it.
+_BOOT_HEADS = {
+    "S-BOOT-UNPREPARED": "MIRA's database has not been prepared for this version yet.",
+    "S-BOOT-BEHIND": "MIRA's database is at step {ledger_head} and this version needs step {tree_head}.",
+    "S-BOOT-EMPTY": (
+        "MIRA's database is empty — it holds none of MIRA's tables (an update interrupted while "
+        "putting your data back, a lost database volume, or a setup that never finished leaves it "
+        "this way)"
+    ),
+}
+_BOOT_MANUAL_MIGRATE_REMEDY = (
+    "PYTHONPATH=. venv/bin/python -P -m scripts.migrate migrate --backups-dir ./backups --env-file ./systemone.env"
+)
+_BOOT_MANUAL_RESTORE_REMEDY = "PYTHONPATH=. venv/bin/python -P -m scripts.migrate restore --backups-dir ./backups"
 
 
 
@@ -100,18 +125,36 @@ OPERATOR_MESSAGES: dict[str, str] = {
         "A step in this release cannot be read ({file}). This is a fault in the release; nothing was "
         "changed. Report it, then run: mira update"
     ),
+    "S-PAYLOAD": (
+        "This release's own database-step files are malformed, so MIRA did not touch your database. "
+        "This is a fault in the release, not your database; nothing was changed. Report it, then run: mira update"
+    ),
+    "S-PAYLOAD-POST": (
+        "MIRA ran this release's steps, but could not run its final structure check because the "
+        "release's own files are malformed. This is a fault in the release; the steps themselves "
+        "completed. Report it"
+    ),
     "S-DRIFT-LEAD": "Here is everything that is different about your database's structure:",
     "S-DRIFT": (
         "Your database's structure is not one this version of MIRA recognizes — every difference is listed "
         "above. Nothing was changed. If you made that change yourself and want to continue anyway, run "
-        "exactly: mira update --adopt-drifted"
+        "exactly: mira update --adopt-drifted — on MIRA versions older than 2026.10.20-2.1 the typed "
+        "flag does not reach the updater, so run the update script you just used with --adopt-drifted on "
+        "the end instead"
     ),
     "S-DRIFT-ACCEPTED": (
-        "Your database has changes of its own (listed above). As you asked, MIRA will keep them, record "
-        "that you chose to continue, and upgrade around them."
+        "As you asked, MIRA will keep any changes of yours that are listed above, record that you chose to "
+        "continue, and upgrade around them. After the upgrade, your own changes remain."
     ),
-    "S-BOOT-UNPREPARED": "MIRA's database has not been prepared for this version yet. Run: mira update",
-    "S-BOOT-BEHIND": "MIRA's database is at step {ledger_head} and this version needs step {tree_head}. Run: mira update",
+    "S-BOOT-UNPREPARED": _BOOT_HEADS["S-BOOT-UNPREPARED"] + " Run: mira update",
+    "S-BOOT-BEHIND": _BOOT_HEADS["S-BOOT-BEHIND"] + " Run: mira migrate from a terminal",
+    "S-BOOT-EMPTY": _BOOT_HEADS["S-BOOT-EMPTY"] + ". Run: mira restore to put back a backup if one exists",
+    # The -MANUAL twins: the remedy for an install without the mira wrapper
+    # (a manual install, a bare checkout) — this tree's own scripts.migrate
+    # spelling instead of a command-not-found.
+    "S-BOOT-UNPREPARED-MANUAL": _BOOT_HEADS["S-BOOT-UNPREPARED"] + " Run: " + _BOOT_MANUAL_MIGRATE_REMEDY,
+    "S-BOOT-BEHIND-MANUAL": _BOOT_HEADS["S-BOOT-BEHIND"] + " Run: " + _BOOT_MANUAL_MIGRATE_REMEDY,
+    "S-BOOT-EMPTY-MANUAL": _BOOT_HEADS["S-BOOT-EMPTY"] + ". Run: " + _BOOT_MANUAL_RESTORE_REMEDY,
     "S-BOOT-AHEAD": (
         "MIRA's database is at step {ledger_head}, which is newer than this version of MIRA knows about "
         "(step {tree_head}). MIRA will not start on a database it would have to move backwards. Install the "
@@ -1056,7 +1099,7 @@ def lint_steps(chain: OrderedChain) -> list[LintFinding]:
 
 RefusalCode = Literal[
     "DOWNGRADE", "CHECKSUM_MISMATCH", "OUT_OF_ORDER",
-    "DUPLICATE_REVISION", "GAP", "LINT", "UNREADABLE", "ADOPTION_DRIFT", "NOT_INSTALLED",
+    "DUPLICATE_REVISION", "GAP", "LINT", "UNREADABLE", "ADOPTION_DRIFT", "NOT_INSTALLED", "PAYLOAD",
 ]
 REFUSAL_MESSAGE_IDS: dict[str, str] = {
     "DOWNGRADE": "S-DOWNGRADE",
@@ -1068,6 +1111,7 @@ REFUSAL_MESSAGE_IDS: dict[str, str] = {
     "UNREADABLE": "S-UNREADABLE",
     "ADOPTION_DRIFT": "S-DRIFT",
     "NOT_INSTALLED": "S-NOT-INSTALLED",
+    "PAYLOAD": "S-PAYLOAD",
 }
 
 
@@ -1082,6 +1126,18 @@ def refusal(code: RefusalCode, detail: str, **values: object) -> Refusal:
     """The Refusal for ``code`` with its operator string; ``detail`` goes to the log only."""
     logger.warning("refusal %s: %s", code, detail)
     return Refusal(code=code, message=operator_message(REFUSAL_MESSAGE_IDS[code], **values))
+
+
+def _payload_refusal(error: Exception, file: str) -> Refusal:
+    """
+    A malformed BASELINE or HEAD_FINGERPRINT.json refuses as a first-class refusal, never a
+    traceback: the defect is in the release's own files, and the readers below must not fall
+    back to treating the file as absent (that path drift-adopts) or let update.sh blame the
+    database with its generic plan-failure text. The file name goes to the log line only —
+    operator strings never name it (the banned-words rule in utils/AGENTS.md).
+    """
+    logger.warning("release payload refused: %s: %s: %s", file, type(error).__name__, error)
+    return refusal("PAYLOAD", f"{file}: {type(error).__name__}: {error}")
 
 
 @dataclass
@@ -1231,7 +1287,14 @@ def status(conninfo: str, migrations_dir: Path = MIGRATIONS_DIR) -> StatusReport
         # Classify first and derive the pending list from it, as plan() does: an installed
         # database with an empty ledger gets its steps stamped from the BASELINE match, so
         # naming every versioned step "waiting to run" contradicts what the runner will do.
-        view = classify_database(conn, _baseline_if_present(migrations_dir, chain))
+        try:
+            baseline = _baseline_if_present(migrations_dir, chain)
+        except (ValueError, KeyError, TypeError) as error:
+            return StatusReport(ledger_present=present, ledger_head=ledger_head(rows), tree_head=chain.head,
+                                pending=[], repeatable_due=[],
+                                refusals=[*refusals, _payload_refusal(error, "BASELINE")], fingerprint_drift=False,
+                                adopted_with_drift_override=any(r["applied_by"].endswith("+adopt-drifted") for r in rows))
+        view = classify_database(conn, baseline)
         validation = validate(chain, rows)
         status_refusals = validation.refusals
         steps = steps_to_run(chain, rows, view)
@@ -1240,8 +1303,12 @@ def status(conninfo: str, migrations_dir: Path = MIGRATIONS_DIR) -> StatusReport
             steps = []
         drift = False
         if present and rows and ledger_head(rows) == chain.head and validation.ok:
-            head_fp = read_head_fingerprint(migrations_dir, _baseline_if_present(migrations_dir, chain))
-            drift = fingerprint_sha256(_fingerprint_from(conn, include_ledger=False)) != fingerprint_sha256(head_fp)
+            try:
+                head_fp = read_head_fingerprint(migrations_dir, baseline)
+            except (ValueError, KeyError, TypeError) as error:
+                status_refusals.append(_payload_refusal(error, "HEAD_FINGERPRINT.json"))
+            else:
+                drift = fingerprint_sha256(_fingerprint_from(conn, include_ledger=False)) != fingerprint_sha256(head_fp)
         return StatusReport(
             ledger_present=present,
             ledger_head=ledger_head(rows),
@@ -1275,8 +1342,14 @@ def plan(conninfo: str, migrations_dir: Path = MIGRATIONS_DIR, adopt_drifted: bo
     if chain is None:
         return PlanReport(adoption_needed=False, pending=[], repeatable_due=[], operator_input=[], notices={},
                           refusals=refusals, needs_consent=False)
+    try:
+        baseline = _baseline_if_present(migrations_dir, chain)
+    except (ValueError, KeyError, TypeError) as error:
+        refusals.append(_payload_refusal(error, "BASELINE"))
+        return PlanReport(adoption_needed=False, pending=[], repeatable_due=[], operator_input=[], notices={},
+                          refusals=refusals, needs_consent=False)
     with connect(conninfo) as conn:
-        view = classify_database(conn, _baseline_if_present(migrations_dir, chain))
+        view = classify_database(conn, baseline)
         rows = read_ledger_rows(conn) if view.state == "ledger_rows" else []
     if view.state == "not_installed":
         refusals.append(refusal("NOT_INSTALLED", "no MIRA tables in the database"))
@@ -1287,10 +1360,15 @@ def plan(conninfo: str, migrations_dir: Path = MIGRATIONS_DIR, adopt_drifted: bo
             drift_accepted = True
         else:
             refusals.append(refusal("ADOPTION_DRIFT", f"structure {view.fingerprint_sha256} matches no BASELINE row"))
-        drift_report = render_drift_report(
-            structural_fingerprint(conninfo, include_ledger=False),
-            read_head_fingerprint(migrations_dir, _baseline_if_present(migrations_dir, chain)),
-        )
+        try:
+            head_fp = read_head_fingerprint(migrations_dir, baseline)
+        except (ValueError, KeyError, TypeError) as error:
+            refusals.append(_payload_refusal(error, "HEAD_FINGERPRINT.json"))
+        else:
+            drift_report = render_drift_report(
+                structural_fingerprint(conninfo, include_ledger=False),
+                head_fp,
+            )
     refusals.extend(validate(chain, rows).refusals)
     steps = steps_to_run(chain, rows, view) if not refusals else []
     versioned = [s for s in steps if s.kind == "versioned"]
@@ -1344,12 +1422,26 @@ def render_plan(report: PlanReport, elevation: Elevation) -> str:
 
 MIGRATION_ADVISORY_KEY = 1296650817  # b"MIRA" read as a big-endian int; every runner process takes this one key
 # A second update waits this long for the first to finish before giving up (exit 3).
+# Must cover a first run's backup + steps to be useful — pg_dump of a large
+# database alone can take minutes — but a first run that outruns it (pg_dump's
+# own bound is an hour, below) makes the waiter refuse honestly (S-LOCKED, a
+# retry); the first run is unaffected.
 MIGRATION_LOCK_TIMEOUT_SECONDS = 900
-# A step blocked on a table lock fails (and is restored) rather than hanging the update.
+# A step blocked on a table lock fails (and is restored) rather than hanging
+# the update. A lock held past 5 min — typically by a live server's open
+# transaction, since a standalone migrate runs against the running install —
+# is treated as pathological: fail, roll back, restore.
 STEP_LOCK_TIMEOUT_SECONDS = 300
 CLIENT_CHECK_INTERVAL_SECONDS = 5
+# An hour of headroom over an install-scale database's bulk copy (one
+# operator's account per install — root AGENTS.md): the bound exists so a
+# hung dump or restore cannot hang the update forever; it does not calibrate
+# an expected duration.
 PG_DUMP_TIMEOUT_SECONDS = 3600
 PG_RESTORE_TIMEOUT_SECONDS = 3600
+# Bounds the quick superuser commands — the sudo probe, pg_restore --list,
+# dropdb, createdb, the bootstrap psql — each seconds-fast against a local
+# server; the bulk copies carry their own hour bounds above.
 SEAM_TIMEOUT_SECONDS = 120
 BACKUP_RETENTION = 3
 DEFAULT_BACKUPS_DIR = Path("/opt/mira/backups")
@@ -1384,24 +1476,42 @@ OPERATOR_MESSAGES.update({
     ),
     "S-DISK": (
         "There is not enough free disk space to back up your data before upgrading (needs {need}, has "
-        "{have}). Nothing was changed. Free up space, then run: mira update"
+        "{have}). Your data is untouched and the upgrade did not start. Free up space, then run: mira update"
     ),
     "S-PGTOOLS": (
         "MIRA needs the PostgreSQL {tool} program, version {major} or newer, to back up your data, and "
-        "could not find it ({found}). Nothing was changed. Install it, then run: mira update"
+        "could not find it ({found}). Your data is untouched and the upgrade did not start. Install it, "
+        "then run: mira update"
     ),
     "S-BACKUP-FAILED": (
-        "MIRA could not make a complete backup of your data, so it did not start the upgrade. Nothing was "
-        "changed. Run: mira update to try again."
+        "MIRA could not make a complete backup of your data, so it did not start the upgrade. Your data "
+        "is untouched. Run: mira update to try again."
+    ),
+    "S-BACKUP-ACL": (
+        "MIRA could not make its backup readable by the database superuser, so it did not start the "
+        "upgrade. Your data is untouched. Install your system's acl package (for example: sudo apt install "
+        "acl) and check that /opt/mira is on a filesystem with POSIX ACL support, then run: mira update"
     ),
     "S-LOCKED": (
         "Another MIRA update is already changing this database. Nothing was changed by this one. Wait for "
         "it to finish, then run: mira update"
     ),
+    "S-BACKUP-PARTIAL": (
+        "MIRA backed up your database to {target} — that part is complete, and you can put it back with: "
+        "mira restore {stamp} --backups-dir {parent}. But MIRA could not finish copying the rest of your "
+        "install (the program files or the per-user tool data), so those parts of the archive are missing. "
+        "Nothing on your install was changed. Run the command again to retry"
+    ),
+    "S-BACKUP-OK": (
+        "MIRA wrote a complete backup of your install to {target}. It holds your database, your per-user "
+        "tool data, your settings, your service configuration, and every credential MIRA stores in Vault — "
+        "treat the directory as a password. Put your install's database back from it with: mira restore "
+        "{stamp} --backups-dir {parent}"
+    ),
     "S-STEP-FAILED": (
-        "MIRA could not finish upgrading your database (it stopped while: {what}). Your backup is safe at "
-        "{backup}. If this was part of mira update, your install is being put back now; otherwise restore "
-        "it with: mira restore {stamp}"
+        "MIRA could not finish upgrading your database (it stopped while: {what}). The backup taken "
+        "before this upgrade is at {backup}. If this was part of mira update, your install is being put "
+        "back now; otherwise restore it with: mira restore {stamp}"
     ),
     "S-ADOPT-IGNORED": (
         "Your database is already set up for in-place upgrades, so the --adopt-drifted option was not "
@@ -1416,8 +1526,59 @@ OPERATOR_MESSAGES.update({
         "There is no backup named {stamp} in {backups_dir}. Nothing was changed. Backups there: {available}. "
         "Run: mira restore <one of those>"
     ),
+    "S-RESTORE-NOBACKUP-NONE": (
+        "There is no backup named {stamp} in {backups_dir}, and there are no other backups "
+        "there. Nothing was changed. If you expected a backup to exist, check {backups_dir}."
+    ),
+    "S-PARK-DAMAGED": (
+        "The backup at {stamp} is damaged — MIRA could not read it back, and running the usual "
+        "restore commands against it would destroy your database. Do not restore this backup. "
+        "Other backups there: {available}. Restore one of those instead: mira restore <name>"
+    ),
+    "S-PARK-DAMAGED-ALONE": (
+        "The backup at {stamp} is damaged — MIRA could not read it back, and running the usual "
+        "restore commands against it would destroy your database. MIRA has no other backup it "
+        "can offer: leave the database as it is and report it — "
+        "the damaged backup and the update log show what happened"
+    ),
+    "S-RESTORE-UNREADABLE": (
+        "MIRA cannot read the backup at {stamp} — its manifest.json is damaged or unreadable, so "
+        "MIRA will not guess at what it contains (a power loss during that backup can do this). "
+        "Nothing was changed. The backup's data files may still be recoverable — do not try to "
+        "restore it yourself, and copy the backup directory somewhere outside {backups_dir} if "
+        "you want to keep it: the next successful backup will clean it up as residue. Other "
+        "backups there: {available}. Restore one of those instead: mira restore <name>"
+    ),
+    "S-RESTORE-UNREADABLE-ALONE": (
+        "MIRA cannot read the backup at {stamp} — its manifest.json is damaged or unreadable, so "
+        "MIRA will not guess at what it contains (a power loss during that backup can do this). "
+        "Nothing was changed. The backup's data files may still be recoverable — do not try to "
+        "restore it yourself, and copy the backup directory somewhere outside {backups_dir} if "
+        "you want to keep it: the next successful backup will clean it up as residue. MIRA has "
+        "no other backup it can read: leave the database as it is and report it — the backup "
+        "directory and the update log show what happened"
+    ),
     "S-RESTORE-OK": "Your data is back exactly as it was before the upgrade (backup {stamp}).",
 })
+
+
+def _fsync_path(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _manifest_parses(manifest: Path) -> bool:
+    # KVM-13: a power cut can leave a 0-byte manifest.json; is_file() alone counted it complete.
+    # One predicate at every consumer (listing, retention, sweeper, restore's refusal):
+    # a manifest that is JSON but not a valid BackupManifest must not be advertised either.
+    try:
+        BackupManifest.model_validate_json(manifest.read_text())
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 class SeamUnavailable(RuntimeError):
@@ -1438,6 +1599,29 @@ class BackupBlocked(RuntimeError):
     def __init__(self, message: str, detail: str):
         super().__init__(detail)
         self.message = message
+
+
+def _grant_backup_read_access(backups_dir: Path, target: Path, dump: Path) -> None:
+    """
+    Give the postgres user exactly what it needs to read the backup back: traverse on
+    the backups dir and the stamp dir, read on the dump. Idempotent, owner-level, no
+    elevation. Shared by take_backup (fail-closed: a backup born unreadable parks every
+    rollback on an empty database — KVM-2) and restore (best-effort: a restore of a
+    pre-ACL-era stamp must fix the access itself, or the park's own remedy is not
+    runnable — Q13-final's recovery-step finding).
+    """
+    setfacl = shutil.which("setfacl")
+    if setfacl is None:
+        raise BackupBlocked(operator_message("S-BACKUP-ACL"), "setfacl not on PATH")
+    for argv in (
+        [setfacl, "-m", "u:postgres:--x", str(backups_dir)],
+        [setfacl, "-m", "u:postgres:--x", str(target)],
+        [setfacl, "-m", "u:postgres:r", str(dump)],
+    ):
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=SEAM_TIMEOUT_SECONDS)
+        if result.returncode != 0:
+            raise BackupBlocked(operator_message("S-BACKUP-ACL"),
+                                f"{' '.join(argv)} exit {result.returncode}: {result.stderr.strip()}")
 
 
 class MigrationLocked(RuntimeError):
@@ -1688,7 +1872,11 @@ def _human_bytes(count: int) -> str:
 
 
 class BackupManifest(BaseModel):
-    """``manifest.json``: written last, so its presence means the backup is complete and verified."""
+    """``manifest.json``: written last and fsynced, so its presence means the backup is complete and durable.
+
+    New fields must be optional/defaulted, never required: _manifest_parses validates
+    the full model, so a future required field would make every older stamp count as
+    residue at the next backup's post-durability sweep."""
 
     stamp: str
     database: str
@@ -1714,6 +1902,8 @@ def take_backup(
     vault: VaultAdapter,
     env_file: Path,
     version: str,
+    sweep: bool = True,
+    grant: bool = True,
 ) -> BackupManifest:
     """
     Back up everything an upgrade can change into ``<backups_dir>/<stamp>/``:
@@ -1721,6 +1911,12 @@ def take_backup(
     --list``), the three MIRA Vault secrets (``vault.json``, mode 0600, never
     printed), the settings file and supervisor file copies, then
     ``manifest.json`` last.
+
+    ``sweep=False, grant=False`` is the user-pull mode (``user_backup``): the
+    destination is a directory the operator chose, so the residue sweeper must
+    never touch it and no ACL grant is written into it — the dump is verified
+    with ``pg_restore --list`` as the current user, and a later ``mira restore``
+    re-grants best-effort itself.
 
     Raises:
         BackupBlocked: Disk short, client tools missing/old, or any step failed —
@@ -1730,10 +1926,16 @@ def take_backup(
     params = _conn_params(conninfo)
     # Reclaim the residue of runs interrupted mid-backup (SIGKILL, power loss, Ctrl-C)
     # before creating this run's stamp directory — see sweep_incomplete_backups.
-    sweep_incomplete_backups(backups_dir, stamp)
+    if sweep:
+        sweep_incomplete_backups(backups_dir, stamp, unreadable_is_residue=False)
     try:
-        backups_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(backups_dir, 0o700)
+        if not backups_dir.is_dir():
+            # Mode only at creation: a chmod on every run re-collapses the
+            # parent's ACL mask (mask::---), revoking the postgres traverse
+            # grant every prior stamp needs — and a run that then fails
+            # before its own grant phase left them that way (Q13-final's
+            # mask-collapse witness).
+            backups_dir.mkdir(parents=True, mode=0o700)
         target.mkdir(mode=0o700)
     except OSError as error:
         raise BackupBlocked(operator_message("S-BACKUP-FAILED"), f"cannot create {target}: {error}") from error
@@ -1769,21 +1971,45 @@ def take_backup(
             raise BackupBlocked(operator_message("S-BACKUP-FAILED"), f"pg_restore --list exit {listing.returncode}: {listing.stderr.strip()}")
         table_data = sum(1 for line in listing.stdout.splitlines() if " TABLE DATA " in line)
 
+        # The restorer reads the dump as the database superuser (`restore`'s
+        # run_as_superuser), which cannot traverse the 0700 backups tree this
+        # function creates — grant exactly that user read access here, verified
+        # from the restorer's side, or every rollback ends parked with an empty
+        # database (campaign finding KVM-2).
+        if grant and superuser_prefix():
+            _grant_backup_read_access(backups_dir, target, dump)
+            try:
+                superuser_listing = run_as_superuser([pg_restore, "--list", str(dump)], SEAM_TIMEOUT_SECONDS)
+            except SeamUnavailable as error:
+                # The elevation itself failed — not an acl problem; S-NOSEAM's
+                # terminal/password remedy is the one that can fix this arm.
+                raise BackupBlocked(operator_message("S-NOSEAM"), f"superuser seam unavailable: {error}") from error
+            if superuser_listing.returncode != 0:
+                raise BackupBlocked(operator_message("S-BACKUP-FAILED"),
+                                    f"superuser pg_restore --list exit {superuser_listing.returncode}: {superuser_listing.stderr.strip()}")
+
+        # KVM-13 (live power-cut witness): these hand-written files were page-cache-only —
+        # manifest.json and vault.json came back 0 bytes while pg_dump's fsynced dump
+        # survived. The stamp is durable before its manifest exists.
         secrets = {path: vault.read(path) for path in BACKUP_VAULT_PATHS}
         vault_file = target / "vault.json"
         fd = os.open(vault_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as handle:
             json.dump(secrets, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
 
         env_present = env_file.is_file()
         if env_present:
             shutil.copy2(env_file, target / "systemone.env")
             os.chmod(target / "systemone.env", 0o600)
+            _fsync_path(target / "systemone.env")
         supervisor = next((p for p in SUPERVISOR_FILES if p.is_file()), SUPERVISOR_FILES[0])
         supervisor_present = supervisor.is_file()
         if supervisor_present:
             shutil.copy2(supervisor, target / supervisor.name)
             os.chmod(target / supervisor.name, 0o600)
+            _fsync_path(target / supervisor.name)
 
         manifest = BackupManifest(
             stamp=stamp,
@@ -1803,40 +2029,56 @@ def take_backup(
         )
         tmp = target / "manifest.json.tmp"
         tmp.write_text(manifest.model_dump_json(indent=2))
+        _fsync_path(tmp)
         os.replace(tmp, target / "manifest.json")
-        logger.info("backup %s complete: %s bytes, %s TABLE DATA entries", target, size, table_data)
-        return manifest
+        _fsync_path(target)
     except BackupBlocked:
         shutil.rmtree(target, ignore_errors=True)
         raise
     except Exception as error:
         shutil.rmtree(target, ignore_errors=True)
         raise BackupBlocked(operator_message("S-BACKUP-FAILED"), f"{type(error).__name__}: {error}") from error
+    # Outside the try above: its handlers rmtree this run's target, so the
+    # post-durability sweep must not be able to invert into deleting the
+    # completed stamp (round-9 F-1).
+    if sweep:
+        sweep_incomplete_backups(backups_dir, stamp, unreadable_is_residue=True)
+    logger.info("backup %s complete: %s bytes, %s TABLE DATA entries", target, size, table_data)
+    return manifest
 
 
-def sweep_incomplete_backups(backups_dir: Path, stamp: str) -> list[Path]:
+def sweep_incomplete_backups(backups_dir: Path, stamp: str, *, unreadable_is_residue: bool = False) -> list[Path]:
     """
-    Delete manifest-less backup directories older than ``stamp``: the residue of a run
+    Delete incomplete backup directories older than ``stamp``: the residue of a run
     interrupted mid-backup (SIGKILL, power loss, Ctrl-C), which nothing else cleans —
     retention and update.sh count only manifest-complete directories, so without this
     each interrupt leaks one directory, sometimes still holding ``vault.json``.
 
-    Keys on ``manifest.json`` absence alone and never touches a manifest-complete
-    directory (retention's completeness signal). Directories sorting at or after this
-    run's ``stamp`` are skipped, so a concurrent backup that started later is never
-    swept; one that started earlier on this database cannot be mid-backup now, because
-    the caller holds the migration advisory lock that run would need.
+    Two phases, both keyed on the manifest being unreadable-or-absent and never
+    touching a manifest-complete directory (retention's completeness signal):
+    pre-backup (``unreadable_is_residue=False``) reclaims only manifest-absent
+    directories — no backup ever completed there, and the space may be needed for
+    this run's dump; post-backup (``True``) also reclaims manifest-unreadable
+    directories — damaged stamps whose dump and vault may be hand-recoverable, so
+    they are deleted only after the replacement stamp is complete, never before
+    (a failed backup must not leave the install with no backup at all).
+    Directories sorting at or after this run's ``stamp`` are skipped, so a concurrent
+    backup that started later is never swept; one that started earlier on this
+    database cannot be mid-backup now, because the caller holds the migration
+    advisory lock that run would need.
     """
     if not backups_dir.is_dir():
         return []
     removed = []
     for path in sorted(backups_dir.iterdir()):
-        if not path.is_dir() or path.name >= stamp or (path / "manifest.json").is_file():
+        if not path.is_dir() or path.name >= stamp or _manifest_parses(path / "manifest.json"):
+            continue
+        if not unreadable_is_residue and (path / "manifest.json").is_file():
             continue
         try:
             shutil.rmtree(path)
             removed.append(path)
-            logger.info("swept incomplete backup directory %s (no manifest.json)", path)
+            logger.info("swept incomplete backup directory %s (manifest unreadable or absent)", path)
         except OSError as error:
             logger.warning("cannot sweep incomplete backup directory %s: %s", path, error)
     return removed
@@ -1844,11 +2086,117 @@ def sweep_incomplete_backups(backups_dir: Path, stamp: str) -> list[Path]:
 
 def apply_retention(backups_dir: Path, keep: int = BACKUP_RETENTION) -> list[Path]:
     """Delete complete backups beyond the newest ``keep`` (by stamp); returns the deleted paths."""
-    complete = sorted((p for p in backups_dir.iterdir() if (p / "manifest.json").is_file()), key=lambda p: p.name)
+    complete = sorted((p for p in backups_dir.iterdir() if _manifest_parses(p / "manifest.json")), key=lambda p: p.name)
     doomed = complete[:-keep] if len(complete) > keep else []
     for path in doomed:
         shutil.rmtree(path)
     return doomed
+
+
+def _archive_keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    # The sarcophagus shape: everything the install ships except venvs (rebuildable),
+    # bytecode caches, and the per-user data tree (its own archive member).
+    parts = Path(info.name).parts
+    if "venv" in parts or "__pycache__" in parts or "data" in parts or info.name.endswith(".pyc"):
+        return None
+    return info
+
+
+def _write_code_archive(target: Path) -> None:
+    """The program files as ``app-code.tar.gz``: the install tree (with its code
+    history) and the sibling logs directory, no venvs, no per-user data, no
+    bytecode caches."""
+    tar_path = target / "app-code.tar.gz"
+    with tarfile.open(tar_path, "x:gz") as tar:
+        tar.add(REPO_ROOT, arcname="app", filter=_archive_keep)
+        logs = REPO_ROOT.parent / "logs"
+        if logs.is_dir():
+            tar.add(logs, arcname="logs")
+    _fsync_path(tar_path)
+
+
+def _write_user_data_archive(target: Path) -> None:
+    """The per-user tool data as ``data-users.tar.gz``: a copy of the install's
+    data directory in which every SQLite database is a consistent snapshot taken
+    from the live file through the read-only backup API — the live files are
+    never opened for writing and the install is not touched."""
+    src_root = REPO_ROOT / "data"
+    if not src_root.is_dir():
+        return
+    tar_path = target / "data-users.tar.gz"
+    with tempfile.TemporaryDirectory(prefix="mira-userdata-") as tmp:
+        copy_root = Path(tmp) / "data"
+        shutil.copytree(src_root, copy_root)
+        for copied in copy_root.rglob("*.db"):
+            live = src_root / copied.relative_to(copy_root)
+            source = sqlite3.connect(f"file:{live}?mode=ro", uri=True)
+            snapshot = sqlite3.connect(copied)
+            source.backup(snapshot)
+            snapshot.close()
+            source.close()
+            for sidecar in (f"{copied}-wal", f"{copied}-shm"):
+                Path(sidecar).unlink(missing_ok=True)
+        with tarfile.open(tar_path, "x:gz") as tar:
+            tar.add(copy_root, arcname="data")
+    _fsync_path(tar_path)
+
+
+def user_backup(
+    conninfo: str,
+    output_dir: Path,
+    *,
+    emit: Emit,
+    vault: VaultAdapter | None = None,
+    env_file: Path = DEFAULT_ENV_FILE,
+    version: str = "",
+) -> int:
+    """
+    Write a full backup of the install into a directory the operator chose,
+    without touching the install: the standard stamp members — restorable with
+    ``mira restore <stamp> --backups-dir <dir>`` — plus the two archive members
+    the update's own stamps never carry (program files, per-user tool data).
+    pg_dump is transactional, the SQLite snapshots are point-in-time, and the
+    destination is never swept or retention-counted (only ``/opt/mira/backups``
+    carries that machinery).
+
+    Returns the CLI exit code (0 written, 1 could not).
+    """
+    vault = vault if vault is not None else VaultAdapter()
+    output_dir = output_dir.expanduser().resolve()
+    try:
+        if not output_dir.is_dir():
+            # 0700 from creation — the archive carries every Vault credential.
+            # An existing directory is never chmod'd; it is the operator's.
+            output_dir.mkdir(parents=True, mode=0o700)
+    except OSError as error:
+        logger.error("cannot create %s: %s", output_dir, error)
+        emit(operator_message("S-BACKUP-FAILED"))
+        return 1
+    stamp = default_stamp(output_dir)
+    target = output_dir / stamp
+    try:
+        take_backup(conninfo, output_dir, stamp, vault=vault, env_file=env_file,
+                    version=version, sweep=False, grant=False)
+    except BackupBlocked as error:
+        logger.error("user backup blocked: %s", error)
+        emit(error.message)
+        return 1
+    try:
+        _write_code_archive(target)
+        _write_user_data_archive(target)
+        _fsync_path(target)
+    except (OSError, sqlite3.Error, tarfile.TarError, ValueError) as error:
+        # The database stamp is complete and restorable; only the archive
+        # members failed. Remove the partial member files rather than leave a
+        # torn archive beside a valid stamp — the detail goes to the log.
+        for name in ("app-code.tar.gz", "data-users.tar.gz"):
+            (target / name).unlink(missing_ok=True)
+        logger.error("user backup %s: archive member failed: %s: %s", target, type(error).__name__, error)
+        emit(operator_message("S-BACKUP-PARTIAL", target=target, stamp=stamp, parent=output_dir))
+        return 1
+    logger.info("user backup %s complete (program files and per-user data included)", target)
+    emit(operator_message("S-BACKUP-OK", target=target, stamp=stamp, parent=output_dir))
+    return 0
 
 
 def bootstrap_ownership(conninfo: str) -> None:
@@ -1942,7 +2290,11 @@ def migrate(
 
 def _migrate_locked(conn, conninfo, chain, *, emit, migrations_dir, backups_dir, stamp, adopt_drifted,
                     applied_by, env_file, vault, operator_input) -> int:
-    baseline = _baseline_if_present(migrations_dir, chain)
+    try:
+        baseline = _baseline_if_present(migrations_dir, chain)
+    except (ValueError, KeyError, TypeError) as error:
+        emit(_payload_refusal(error, "BASELINE").message)
+        return 2
     view = classify_database(conn, baseline)
     if view.state == "not_installed":
         emit(refusal("NOT_INSTALLED", "no MIRA tables in the database").message)
@@ -1952,8 +2304,12 @@ def _migrate_locked(conn, conninfo, chain, *, emit, migrations_dir, backups_dir,
         adopt_drifted = False
     drifted = view.adoption_needed and view.matched is None
     if drifted and not adopt_drifted:
-        emit(render_drift_report(_fingerprint_from(conn, include_ledger=False),
-                                 read_head_fingerprint(migrations_dir, baseline)))
+        try:
+            head_fp = read_head_fingerprint(migrations_dir, baseline)
+        except (ValueError, KeyError, TypeError) as error:
+            emit(_payload_refusal(error, "HEAD_FINGERPRINT.json").message)
+            return 2
+        emit(render_drift_report(_fingerprint_from(conn, include_ledger=False), head_fp))
         emit(refusal("ADOPTION_DRIFT", f"structure {view.fingerprint_sha256} matches no BASELINE row").message)
         return 2
     rows = read_ledger_rows(conn) if view.state == "ledger_rows" else []
@@ -2032,17 +2388,26 @@ def _migrate_locked(conn, conninfo, chain, *, emit, migrations_dir, backups_dir,
             emit(f"Removed an older backup: {path}")
     final_rows = read_ledger_rows(conn)
     post_drift_reported = False
+    payload_note = False
     if ledger_head(final_rows) == chain.head and (migrations_dir / "HEAD_FINGERPRINT.json").is_file():
         observed = _fingerprint_from(conn, include_ledger=False)
-        expected = read_head_fingerprint(migrations_dir, baseline)
-        if fingerprint_sha256(observed) != fingerprint_sha256(expected):
-            logger.warning("post-run structure %s differs from head %s",
-                           fingerprint_sha256(observed), fingerprint_sha256(expected))
-            post_drift_reported = True
-            emit(operator_message("S-POSTDRIFT"))
-            emit(render_drift_report(observed, expected))
+        try:
+            expected = read_head_fingerprint(migrations_dir, baseline)
+        except (ValueError, KeyError, TypeError) as error:
+            # The steps themselves completed; only the belt-and-braces final check cannot run.
+            # Exiting nonzero here would roll back a finished upgrade, and rerun forever.
+            logger.warning("release payload refused: HEAD_FINGERPRINT.json: %s: %s", type(error).__name__, error)
+            payload_note = True
+            emit(operator_message("S-PAYLOAD-POST"))
+        else:
+            if fingerprint_sha256(observed) != fingerprint_sha256(expected):
+                logger.warning("post-run structure %s differs from head %s",
+                               fingerprint_sha256(observed), fingerprint_sha256(expected))
+                post_drift_reported = True
+                emit(operator_message("S-POSTDRIFT"))
+                emit(render_drift_report(observed, expected))
     # S-NOTHING here would contradict the drift warning printed just above it.
-    if not to_run and not stamped and not post_drift_reported:
+    if not to_run and not stamped and not post_drift_reported and not payload_note:
         emit(operator_message("S-NOTHING"))
     return 0
 
@@ -2050,17 +2415,34 @@ def _migrate_locked(conn, conninfo, chain, *, emit, migrations_dir, backups_dir,
 def list_backups(backups_dir: Path) -> list[str]:
     if not backups_dir.is_dir():
         return []
-    return sorted(p.name for p in backups_dir.iterdir() if (p / "manifest.json").is_file())
+    return sorted(p.name for p in backups_dir.iterdir() if _manifest_parses(p / "manifest.json"))
 
 
-def _restore_park(emit: Emit, manifest: BackupManifest, target: Path) -> None:
-    prefix = " ".join(superuser_prefix())
-    prefix = f"{prefix} " if prefix else ""
+class DumpUnreadable(RuntimeError):
+    """The backup's dump itself cannot be read back — the park story must not claim it is safe."""
+
+
+def _restore_park(emit: Emit, manifest: BackupManifest, target: Path, *, dump_unreadable: bool = False) -> None:
+    # Hand commands must run in a FRESH terminal, where this process's
+    # SUDO_ASKPASS is unset and a cached sudo ticket cannot be assumed: the
+    # askpass/-n forms superuser_prefix() would print abort there, so print
+    # the plain interactive spelling a human can answer.
+    prefix = "sudo -u postgres " if superuser_prefix() else ""
     port = f"-p {manifest.port} " if manifest.port != "5432" else ""
+    if dump_unreadable:
+        # The restore refused at the pg_restore --list precheck: the dump is
+        # the reason. Running the dropdb sequence against it would destroy
+        # the half-migrated database and leave it empty (campaign finding
+        # KVM-9) — point at the older stamps instead, never at this one.
+        others = [name for name in list_backups(target.parent) if name != target.name]
+        if others:
+            emit(operator_message("S-PARK-DAMAGED", stamp=target.name, available=", ".join(others)))
+        else:
+            emit(operator_message("S-PARK-DAMAGED-ALONE", stamp=target.name))
+        return
     emit("The upgrade failed and MIRA could not put your data back automatically.")
-    emit("Your database is partway through the change, so your install is not as it was.")
     emit(f"Your backup is safe at: {target}")
-    emit("To put it back by hand, run:")
+    emit("These commands put your database back exactly like MIRA would have, whatever state it is in now — run them by hand:")
     emit(f"  {prefix}dropdb --force {port}{manifest.database}")
     emit(f"  {prefix}createdb -O mira_admin {port}{manifest.database}")
     emit(f"  {prefix}pg_restore {port}-d {manifest.database} {target / manifest.dump_file}")
@@ -2083,10 +2465,27 @@ def restore(
     target = backups_dir / stamp
     manifest_path = target / "manifest.json"
     if not manifest_path.is_file():
-        emit(operator_message("S-RESTORE-NOBACKUP", stamp=stamp, backups_dir=backups_dir,
-                              available=", ".join(list_backups(backups_dir)) or "none"))
+        available = list_backups(backups_dir)
+        if available:
+            emit(operator_message("S-RESTORE-NOBACKUP", stamp=stamp, backups_dir=backups_dir,
+                                  available=", ".join(available)))
+        else:
+            emit(operator_message("S-RESTORE-NOBACKUP-NONE", stamp=stamp, backups_dir=backups_dir))
         return 1
-    manifest = BackupManifest.model_validate_json(manifest_path.read_text())
+    try:
+        manifest = BackupManifest.model_validate_json(manifest_path.read_text())
+    except (OSError, ValueError) as error:
+        # KVM-13: an unreadable manifest refuses here, before anything changes — never a raw
+        # pydantic traceback. The dump may still be intact, so this is not the park's
+        # dump-damaged story: no destroy warning, no hand commands, do-not-guess guidance.
+        logger.error("backup %s has an unreadable manifest: %s: %s", target, type(error).__name__, error)
+        others = [name for name in list_backups(backups_dir) if name != stamp]
+        if others:
+            emit(operator_message("S-RESTORE-UNREADABLE", stamp=stamp, backups_dir=backups_dir,
+                                  available=", ".join(others)))
+        else:
+            emit(operator_message("S-RESTORE-UNREADABLE-ALONE", stamp=stamp, backups_dir=backups_dir))
+        return 1
     dump = target / manifest.dump_file
     try:
         with connect(psycopg.conninfo.make_conninfo(conninfo, dbname="postgres")) as conn:
@@ -2095,7 +2494,15 @@ def restore(
         listing = subprocess.run([pg_restore, "--list", str(dump)], capture_output=True, text=True,
                                  timeout=SEAM_TIMEOUT_SECONDS)
         if listing.returncode != 0:
-            raise RuntimeError(f"pg_restore --list {dump} exit {listing.returncode}: {listing.stderr.strip()}")
+            raise DumpUnreadable(f"pg_restore --list {dump} exit {listing.returncode}: {listing.stderr.strip()}")
+        if superuser_prefix():
+            # Best-effort: a pre-ACL-era stamp carries no grants of its own, and the
+            # park's remedy is `mira restore` — the restore must fix the access itself
+            # or fail honestly at the seam below (never mid-dropdb).
+            try:
+                _grant_backup_read_access(target.parent, target, dump)
+            except BackupBlocked as error:
+                logger.warning("could not re-grant backup read access (%s); continuing", error)
         port = ["-p", manifest.port]
         for argv, timeout in (
             ([shutil.which("dropdb") or "dropdb", *port, "--force", manifest.database], SEAM_TIMEOUT_SECONDS),
@@ -2123,9 +2530,9 @@ def restore(
             restored = fingerprint_sha256(_fingerprint_from(conn, include_ledger=True))
         if restored != manifest.fingerprint_sha256:
             raise RuntimeError(f"restored structure {restored[:12]} differs from the backup's {manifest.fingerprint_sha256[:12]}")
-    except (BackupBlocked, SeamUnavailable, RuntimeError, OSError, subprocess.TimeoutExpired, DatabaseUnreachable) as error:
+    except (BackupBlocked, SeamUnavailable, RuntimeError, OSError, ValueError, subprocess.TimeoutExpired, DatabaseUnreachable) as error:
         logger.error("restore of %s failed: %s: %s", target, type(error).__name__, error)
-        _restore_park(emit, manifest, target)
+        _restore_park(emit, manifest, target, dump_unreadable=isinstance(error, DumpUnreadable))
         return 1
     emit(operator_message("S-RESTORE-OK", stamp=stamp))
     return 0

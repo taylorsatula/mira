@@ -87,6 +87,11 @@ def _parser() -> argparse.ArgumentParser:
     restore.add_argument("stamp", nargs="?")
     restore.add_argument("--backups-dir", type=Path, default=Path("/opt/mira/backups"))
 
+    backup = sub.add_parser("backup", help="write a full backup of the install to a directory you choose")
+    backup.add_argument("--output", type=Path, default=Path.home() / "mira-backups",
+                         help="destination directory, created 0700 if missing (default: %(default)s)")
+    backup.add_argument("--env-file", type=Path, default=Path("/opt/mira/systemone.env"))
+
     status = sub.add_parser("status", help="report where the database stands")
     status.add_argument("--json", action="store_true")
     status.add_argument("--migrations-dir", type=Path, default=MIGRATIONS_DIR)
@@ -187,6 +192,14 @@ def _cmd_migrate(args, conninfo: str) -> int:
     )
 
 
+def _cmd_backup(args, conninfo: str) -> int:
+    from utils.release_identity import get_current_version
+    from utils.schema_migrations import user_backup
+
+    return user_backup(conninfo, args.output, emit=print, env_file=args.env_file,
+                       version=get_current_version())
+
+
 def _cmd_reconcile(args) -> int:
     from utils.env_reconcile import declared_environment_variables, reconcile_env_file
     from utils.schema_migrations import REPO_ROOT, EnvFileAdapter
@@ -273,6 +286,8 @@ def main(argv: list[str] | None = None, resolve_conninfo: Callable[[], str] = va
             from utils.schema_migrations import restore
 
             return restore(conninfo, emit=print, backups_dir=args.backups_dir, stamp=args.stamp)
+        if args.command == "backup":
+            return _cmd_backup(args, conninfo)
         if args.plan or args.dry_run:
             return _cmd_plan(args, conninfo)
         return _cmd_migrate(args, conninfo)

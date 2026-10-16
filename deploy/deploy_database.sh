@@ -13,9 +13,7 @@ echo "=== MIRA Database Deployment                                    ==="
 echo "==================================================================="
 echo ""
 
-# =====================================================================
 # STEP 1: Find PostgreSQL superuser
-# =====================================================================
 
 echo "Step 1: Detecting PostgreSQL superuser..."
 
@@ -39,9 +37,7 @@ else
     echo "✓ Using detected superuser: $SUPERUSER"
 fi
 
-# =====================================================================
 # STEP 2: Check if mira_service already exists
-# =====================================================================
 
 echo ""
 echo "Step 2: Checking for existing mira_service database..."
@@ -54,9 +50,7 @@ else
     echo "✓ No existing mira_service database found"
 fi
 
-# =====================================================================
 # STEP 3: Provision roles and database, then deploy clean schema
-# =====================================================================
 
 echo ""
 echo "Step 3: Provisioning roles and database..."
@@ -135,9 +129,7 @@ else
     exit 1
 fi
 
-# =====================================================================
 # STEP 5: Verify deployment
-# =====================================================================
 
 echo ""
 echo "Step 5: Verifying deployment..."

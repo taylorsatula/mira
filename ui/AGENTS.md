@@ -15,7 +15,7 @@ Elsewhere: page controllers, the serving contract and boot file check, single-us
 
 - `__init__.py` — package docstring only; no imports, no re-exports. `python3 -m ui.tui` resolves the `ui` package first, inside the TUI venv — the import-free rule above is load-bearing.
 - `browser/` — the served client: four page controllers, assets, serving/boot file check, single-user page auth, cache-bust twin — `ui/browser/AGENTS.md`.
-- `tui/` — the terminal client: strict frame mirror, turn state machine, single-writer screen, endpoint store, headless login, `mira update` — `ui/tui/AGENTS.md`.
+- `tui/` — the terminal client: strict frame mirror, turn state machine, single-writer screen, endpoint store, headless login, `mira update`/`backup` — `ui/tui/AGENTS.md`.
 
 ## Wiring
 

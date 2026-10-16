@@ -183,7 +183,11 @@ else
     INSTALL_LABEL_SUFFIX=""
 fi
 if [ -z "$INSTALL_SHA" ]; then
-    print_error "Could not determine which commit this install comes from (no local HEAD, no RELEASE_COMMIT, and GitHub did not resolve ${RELEASE_TAG})."
+    if [ "${LOCAL_SOURCE:-false}" = "true" ]; then
+        print_error "Could not determine which commit this install comes from: --local identifies the tree by its git history, and the git history of '$LOCAL_SOURCE_DIR' could not be read (is git on PATH, and is this a MIRA checkout?). Or drop --local to install the official ${RELEASE_TAG} release."
+    else
+        print_error "Could not determine which commit this install comes from (no RELEASE_COMMIT, and GitHub did not resolve ${RELEASE_TAG})."
+    fi
     exit 1
 fi
 INSTALL_COMMIT_MSG="$(official_commit_message install "$RELEASE_TAG" "$INSTALL_SHA")${INSTALL_LABEL_SUFFIX}"

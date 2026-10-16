@@ -12,9 +12,12 @@ CLI:
 - ``status``            subcommand: the install's last official install or
   update and every change since, plus where its database stands
   (``ui/tui/migrate.py``).
-- ``migrate [...]`` / ``restore <STAMP>``  the database step runner
-  (``scripts/migrate.py``) on the install's server venv, arguments and exit
-  code passed through unchanged.
+- ``migrate [...]`` / ``restore <STAMP>`` / ``backup [--output DIR]``  the
+  database step runner (``scripts/migrate.py``) on the install's server venv,
+  arguments and exit code passed through unchanged; ``backup`` writes a full
+  backup of the install (database, Vault credentials, settings, service
+  config, program files, per-user tool data) into a directory you choose —
+  nothing on the install is touched.
 - These subcommands run before the chat client and need no endpoint store.
 - ``--config PATH``   override the endpoint-store path (default
   ``~/.config/mira-tui/config.json``); needed for live verification runs.
@@ -89,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return run_update(nightly="--nightly" in flags, rebuild_venvs="--rebuild-venvs" in flags,
                           adopt_drifted="--adopt-drifted" in flags)
-    if args_list and args_list[0] in ("migrate", "restore"):
+    if args_list and args_list[0] in ("migrate", "restore", "backup"):
         from .migrate import run_runner
 
         return run_runner(args_list[0], args_list[1:])

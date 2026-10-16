@@ -632,23 +632,19 @@ def _check_vault() -> dict[str, Any]:
 def _boot_refusal(message_id: str, **values: object) -> str:
     """
     The boot refusal for ``message_id``, naming a remedy this install can run.
-    ``operator_message`` ends the refusal with ``mira update`` — runnable
+    ``operator_message`` ends the wrapper-era messages with ``mira update`` — runnable
     wherever the /usr/local/bin/mira wrapper exists (deploy/finalize.sh is its
     only writer) and a command-not-found everywhere else, e.g. the manual
     install of docs/MANUAL_INSTALL.md, whose remedy is this tree's own
-    ``scripts.migrate`` command. The wrapper is looked up as the message is
-    composed, so each install shape is told a command it can actually run.
+    ``scripts.migrate`` command (-MANUAL twin id, same head). The wrapper is
+    looked up as the message is composed, so each install shape is told a
+    command it can actually run.
     """
-    if os.path.exists("/usr/local/bin/mira"):
-        from utils.schema_migrations import operator_message
+    from utils.schema_migrations import operator_message
 
+    if os.path.exists("/usr/local/bin/mira"):
         return operator_message(message_id, **values)
-    head = {
-        "S-BOOT-UNPREPARED": "MIRA's database has not been prepared for this version yet.",
-        "S-BOOT-BEHIND": "MIRA's database is at step {ledger_head} and this version needs step {tree_head}.",
-    }[message_id]
-    remedy = "Run: PYTHONPATH=. venv/bin/python -P -m scripts.migrate migrate --backups-dir ./backups --env-file ./systemone.env"
-    return f"{head.format(**values)} {remedy}"
+    return operator_message(f"{message_id}-MANUAL", **values)
 
 
 def _check_schema_revision() -> dict[str, Any]:
@@ -665,9 +661,29 @@ def _check_schema_revision() -> dict[str, Any]:
         chain = order_steps(discover_steps())
     except StepOrderError as error:
         raise RuntimeError(operator_message("S-BOOT-MISSING", missing=error.revision)) from error
+    # Presence probes run on one raw connection, not the pooled client: the pool
+    # registers pgvector on every connection, which raises on a database without
+    # the extension — exactly the empty shape these probes exist to name. Through
+    # the pool that shape died in 30 s of pool exhaustion and a raw traceback
+    # instead of the refusal (Q18's probe finding).
+    import psycopg
+    from clients.vault_client import get_database_url
+    with psycopg.connect(get_database_url("mira_service"), connect_timeout=5) as probe:
+        if not probe.execute("SELECT to_regclass('public.schema_migrations') IS NOT NULL").fetchone()[0]:
+            # No ledger. Two shapes reach here and only one of them is fixed by
+            # an update: a pre-mechanism install still has MIRA's tables (mira
+            # update adopts them); an empty database — an update interrupted
+            # while putting data back, or a lost volume — is fixed by a restore,
+            # and `mira update` would no-op on it because the interrupted update
+            # already stamped the version (live-witnessed: Q11 recovery A, Q16's
+            # interrupted-rollback observation).
+            has_mira_tables = probe.execute(
+                "SELECT count(*) > 0 FROM information_schema.tables WHERE table_schema = 'public'"
+            ).fetchone()[0]
+            if has_mira_tables:
+                raise RuntimeError(_boot_refusal("S-BOOT-UNPREPARED"))
+            raise RuntimeError(_boot_refusal("S-BOOT-EMPTY"))
     db = PostgresClient("mira_service")
-    if not db.execute_scalar("SELECT to_regclass('public.schema_migrations') IS NOT NULL"):
-        raise RuntimeError(_boot_refusal("S-BOOT-UNPREPARED"))
     rows = db.execute_query("SELECT revision FROM schema_migrations WHERE kind = 'versioned'")
     applied = {row["revision"] for row in rows}
     ledger_head = max((int(revision) for revision in applied), default=0)
