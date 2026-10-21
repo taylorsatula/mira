@@ -33,7 +33,7 @@ DEST="$SNAP_DIR/$NAME"
 
 echo "== preflight: health + turn gate =="
 IP=$(vmip)
-H=$(vmssh "$IP" 'curl -s --max-time 8 http://127.0.0.1:1993/v0/api/health || true')
+H=$(vmssh "$IP" 'curl -s --max-time 8 http://127.0.0.1:1993/v1/api/health || true')
 echo "$H" | grep -q '"status":"healthy"' || { echo "FATAL: mira not healthy: $H" >&2; exit 1; }
 turn_lock_gate || exit 1
 
@@ -49,6 +49,7 @@ echo "== pull =="
 mkdir -p "$DEST"
 ssh_dir_copy() {  # recursive pull through the appropriate transport
   local ip="$1"
+  # ACCEPTED-RESIDUAL: this branch guards nothing — both arms fall through to the scp below; scp's -J already covers the jump.
   if [ -n "$JUMP" ] && [ "$IS_LIBVIRT" = 0 -o -n "$REMOTE_HOST" ]; then
     :  # scp handles -J via ProxyJump below
   fi

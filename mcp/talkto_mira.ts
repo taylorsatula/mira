@@ -1,11 +1,11 @@
 /**
  * talkto_mira — pi extension exposing the talkto_mira tool: a model-callable
- * complete chat turn with a deployed MIRA instance over POST /v0/api/chat.
+ * complete chat turn with a deployed MIRA instance over POST /v1/api/chat.
  *
  * This is agent-to-MIRA, not a human frontend: the model calls it to consult
  * or check in with the user's persistent AI companion, and every call leaves a
  * footprint in MIRA's permanent history. The server-side counterpart for
- * non-pi MCP clients is the /v0/mcp endpoint (cns/api/mcp.py, opt-in via
+ * non-pi MCP clients is the /v1/mcp endpoint (cns/api/mcp.py, opt-in via
  * MIRA_MCP_ENABLED); pi uses this native tool instead and needs no flag.
  *
  * Credentials come from the MIRA TUI endpoint store
@@ -13,6 +13,12 @@
  * minted by `python3 -m ui.tui --login`). That store's format is owned by
  * ui/tui/endpoints.py in the mira-OSS repo; any format change updates this file
  * in the same commit (twin contract).
+ *
+ * Abandoning the wait is not cancelling the turn: the abort signal and
+ * READ_TIMEOUT_MS sever only pi's wait, while the server keeps the message it
+ * already staged, commits it, and holds the per-user lock until its handler
+ * returns — so an immediate retry bounces with the busy row. The tool carries
+ * no retry logic, and its error text promises none.
  */
 
 import { readFileSync } from "node:fs";
@@ -137,7 +143,7 @@ export default function (pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
       const { baseUrl, apiKey } = resolveEndpoint();
-      const url = `${baseUrl.replace(/\/$/, "")}/v0/api/chat`;
+      const url = `${baseUrl.replace(/\/$/, "")}/v1/api/chat`;
       const abort = AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]);
 
       let response: Response;
@@ -180,6 +186,9 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (response.ok && envelope?.success) {
+        // CROSS-FILE-COUPLING: cns/api/chat.py's size-limit path answers HTTP 200
+        // with data.rejected set and data.response holding the rejection text, so
+        // an oversized message arrives here as an ordinary reply.
         const reply = envelope.data?.response;
         if (typeof reply !== "string") {
           // Twin of cns/api/mcp.py's malformed-success row.

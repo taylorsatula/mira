@@ -11,6 +11,16 @@
 # (sqlite snapshots), Vault (wholesale — real API keys ride in it), instance
 # credentials, systemd units (User= remapped to the actual VM user), venv drift
 # guard, mira restart, health poll, fact verification.
+#
+# The sarcophagus is resolved and manifest-verified unconditionally, so a
+# directory path and a bare name take the same gate; the call is idempotent for
+# the absolute path oneshot.sh phase 6 hands in. resolve_sarc checks only the
+# manifest and SNAPSHOT-FACTS, which is why the payload-presence loop still runs
+# here.
+#
+# The verify walk consumes only `pg_*`, `sqlite_*`, and `mira_version` from
+# SNAPSHOT-FACTS.txt. Every other fact key orients an operator and verifies
+# nothing, so a mistyped key passes this loop without failing anything.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/lib.sh"
@@ -79,7 +89,7 @@ done < "$SARC/SNAPSHOT-FACTS.txt"
 echo "== cleanup staging =="
 vmssh "$IP" "rm -rf $STAGE /tmp/inject-restore-vm.sh"
 
-H=$(vmssh "$IP" 'curl -s --max-time 10 http://127.0.0.1:1993/v0/api/health || true')
+H=$(vmssh "$IP" 'curl -s --max-time 10 http://127.0.0.1:1993/v1/api/health || true')
 echo "$H" | grep -q '"status":"healthy"' && echo "  PASS health: $H" || { echo "  FAIL health: $H"; FAIL=1; }
 if [ "$FAIL" = 0 ]; then
   echo "== DONE: MIRA restored from $SARC — healthy, facts verified =="

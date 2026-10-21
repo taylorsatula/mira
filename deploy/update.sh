@@ -81,12 +81,14 @@ TUI_VENV="${MIRA_TUI_VENV:-/opt/mira/tui-venv}"
 MIRA_ROOT="$(dirname "$APP_DIR")"
 BACKUPS_DIR="${MIRA_ROOT}/backups"
 ENV_FILE="${MIRA_ROOT}/systemone.env"
-HEALTH_URL="http://127.0.0.1:1993/v0/api/health"
+HEALTH_URL="http://127.0.0.1:1993/v1/api/health"
 # 600 s for status=healthy AND the new VERSION: 5x the container image's 120 s
 # HEALTHCHECK start-period (deploy/docker/Dockerfile), headroom for a
 # bare-metal boot that loads models from disk and runs the POST gate; a
 # boot that cannot report healthy in 10 minutes is a failure, not a slow
-# start, and rolls back.
+# start, and rolls back. After the first 30 s the poll prints a
+# "still waiting (waiting N more seconds)" countdown every 60 s, so a
+# parked boot reads as progress toward the deadline, not a silent hang.
 HEALTH_POLL_ROUNDS=120
 HEALTH_POLL_INTERVAL_SECONDS=5
 CANONICAL="no"
@@ -307,6 +309,10 @@ wait_healthy() {
             && printf '%s' "$body" | grep -q "\"version\":\"${version}\""; then
             echo -e "${CHECKMARK} ${DIM}(after ~$((i * HEALTH_POLL_INTERVAL_SECONDS))s)${RESET}"
             return 0
+        fi
+        # 30 s silent, then a countdown notice every 60 s until the deadline.
+        if [ $((i % 12)) -eq 6 ]; then
+            echo -ne "${DIM}still waiting (waiting $(((HEALTH_POLL_ROUNDS - i) * HEALTH_POLL_INTERVAL_SECONDS)) more seconds)${RESET} "
         fi
         sleep "$HEALTH_POLL_INTERVAL_SECONDS"
     done
@@ -880,8 +886,12 @@ print_header "Checking for your own changes"
 EXPORT_ROOT="$HOME"
 [ -d "$HOME/Desktop" ] && [ -w "$HOME/Desktop" ] && EXPORT_ROOT="$HOME/Desktop"
 FAILURE_KIND="preserve"
-# The lib's free-space refusal prints this caller's remedy.
+# The lib's free-space refusal prints this caller's remedy. The incoming
+# release tree (this script's first argument) is in hand here, so the export
+# classifies every operator file against it (absorbed / clean-apply /
+# both-changed / upstream-deleted).
 CUSTOM_EXPORT_REMEDY="run: mira update"
+CUSTOM_EXPORT_NEW_TREE="$TREE"
 export_custom_build "$APP_DIR" "$BASELINE" "$TAG" "$STAMP" "$EXPORT_ROOT"
 DRIFT_CATALOG="${APP_DIR}/logs/update-${STAMP}-venv-drift.txt"
 if [ -n "$CUSTOM_EXPORT_DIR" ]; then

@@ -1,16 +1,47 @@
 """
-SidebarAgent -- Base class for autonomous sidebar agents.
+SidebarAgent -- the autonomous-agent base class: gates, loop, exit, trace.
 
-Encapsulates LLM-in-a-loop mechanics so implementations only define
-domain logic: prompt, initial message, and tool list.
+Implementations supply a prompt, an initial message, and a tool list; this
+class owns the rest: tool-schema assembly, the LLM iteration loop, tool
+execution, completion detection, trace capture, and the completion publish.
+`run()` is the only entry for a spawned agent and `run_blocking()` for a
+synchronous one; neither is for overriding.
 
-Loop terminates when the LLM calls sidebar_tool.complete_task().
-The base class intercepts that call, enriches it with work item metadata,
-executes the tool (which writes the activity record to SQLite), publishes
-an UpdateTrinketEvent to refresh the agent's completion trinket
-(AsyncActivityTrinket by default; subclasses override
-_get_completion_trinket() / _build_completion_context() to target a
-different trinket), and exits.
+Two gates run before the first LLM call and they hold opposite failure
+policies. `_run_injection_gate` fails closed: `_sanitize_work_item` screens
+`context['raw_content']` and writes `sanitized_content` back, a rejection
+exits `'rejected'`, and a screen outage propagates out of `run()` as
+`'failed'` — content never reaches the loop unscreened. `_run_sentry` fails
+open on both a parse failure and an LLM error, because it exists to save
+cost, not to protect anything.
+
+Wall-clock budgets resolve from `config.sidebar_dispatcher` at construction:
+the shared `agent_timeout_seconds`, a per-agent `agent_timeout_overrides`
+entry keyed by class name minus the `Agent` suffix and lowercased, and
+`agent_iteration_timeout_seconds`. A `timeout_seconds` class attribute is
+overwritten here without a word, and an override key that does not match
+that derivation silently falls back to the shared default.
+
+Every termination calls `_exit(status, summary, activity_status)`, which
+writes the `sidebar_activity` record and then publishes. `status` and
+`activity_status` are separate values: the first goes to the trace and to
+`on_completion()`, the second to the dedup row the dispatcher reads.
+
+`run_blocking()` runs the same loop on the caller's thread under
+`blocking_timeout_seconds`, publishes no trinket event at all, and returns
+`{'status', 'summary'}` — a failed run is that record, not an exception, so
+a caller that only catches exceptions reads failures as successes.
+
+`_get_tool_schemas` swallows an unresolvable tool name at debug level: a typo
+in `available_tools` never raises, it just removes the tool from the model's
+context.
+
+`_load_agent_memory` pushes the agent's durable rows into the prompt on every
+run, before the trigger-rule block: the active `agent_memory` rows for this
+`agent_id`, content only, capped at 8000 characters, justification never
+included. A load failure logs at debug and returns `None`, so a broken pool
+costs the agent its memory rather than its run — which is also why memory
+written with session-only jargon persists into runs that cannot decode it.
 """
 import json
 import logging
@@ -481,6 +512,14 @@ class SidebarAgent(ABC):
         if self.inherit_base_prompt:
             parts.append(load_agent_prompt("base_system.txt"))
         parts.append(agent_prompt)
+
+        # Push the agent's durable memory into context every run; the model
+        # never has to fetch it. Content only; justification stays stored
+        # and is surfaced solely for audit/hygiene.
+        memory_block = self._load_agent_memory()
+        if memory_block:
+            parts.append(memory_block)
+
         # A matched user trigger rule's prompt (attached by
         # rule_filter.apply_trigger_rules as context['rule_prompt']) is
         # appended here — the single consumption point, so every agent
@@ -514,6 +553,39 @@ class SidebarAgent(ABC):
         if len(raw) > 8000:
             raw = raw[:8000] + "\n[truncated]"
         work_item.context["sanitized_content"] = screen_untrusted(raw, work_item.interface_name)
+
+    def _load_agent_memory(self) -> str | None:
+        """Load active memory rows for this agent into a prompt block."""
+        try:
+            from utils.user_context import get_current_user_id
+            from utils.userdata_manager import get_user_data_manager
+
+            db = get_user_data_manager(get_current_user_id())
+            rows = db.select(
+                'agent_memory',
+                where="agent_id = :agent_id AND status = 'active'",
+                params={'agent_id': self.agent_id},
+                order_by='created_at DESC',
+            )
+            entries: list[str] = []
+            total = 0
+            for row in rows:
+                content = row.get('encrypted__content')
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                if total + len(content) > 8000:
+                    break
+                entries.append(content.strip())
+                total += len(content)
+            if not entries:
+                return None
+            body = '\n\n'.join(f"- {entry}" for entry in entries)
+            return "# Agent Memory\n\n" + body
+        except Exception:
+            logger.debug(
+                "%s: Agent memory load failed", self.agent_id, exc_info=True
+            )
+            return None
 
     def _get_all_tool_names(self) -> list[str]:
         """sidebar_tool is always included; subclass tools are appended."""

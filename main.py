@@ -1,7 +1,33 @@
 #!/usr/bin/env python3
 """
-MIRA - Main Application Entry Point
-FastAPI server that wires together the CNS architecture and handles startup/shutdown.
+MIRA's FastAPI entry point and the one place the process is wired.
+
+`lifespan` constructs every process-global singleton in a fixed order and
+raises `RuntimeError` naming the failed component, so a broken dependency
+stops the boot instead of surfacing later as a degraded turn: thread-pool
+sizing, Vault secret preload, announcement, embeddings provider, continuum
+repository, model_configs routes, LLMProvider, dialect-registry warm-up, the
+lt_memory factory, and the CNS orchestrator. The Valkey flush then drops
+every key outside `clients.valkey_client.BOOT_FLUSH_PRESERVE_PREFIXES`;
+sessions, CSRF tokens, rate limits, pending memories, and compaction reports
+survive a restart only because they are in that tuple. Scheduled-job
+registration and `scheduler_service.start()` follow the orchestrator because
+the jobs are registered with its event bus. Shutdown drains in reverse order:
+scheduler, WebSocket connections, event bus, Valkey, the singletons, and the
+MCP session-manager task group last.
+
+`create_app` adds middleware in reverse-visibility order (CORS, when enabled,
+is registered last and therefore outermost), installs the handlers that map
+`APIError` codes onto HTTP status and flatten the auth ladder's error
+envelope, mounts the routers, and then mounts the browser client. Every name
+in `UI_BROWSER_FILES` is checked against `UI_BROWSER_DIR` at construction so a
+missing page fails the boot rather than the first request for it. The
+federation router and the MCP sub-app mount only under their config flags.
+
+`main` parses `--firehose`, serves under Hypercorn with HTTP/2 preferred, runs
+the pre-server POST gate before the port binds, and after a graceful shutdown
+exits `utils.self_restart.RESTART_EXIT_CODE` when a restart was requested, so
+the supervisor respawns the process instead of it lingering.
 """
 
 import argparse
@@ -72,7 +98,7 @@ async def lifespan(app: FastAPI):
     logger.info("====================")
 
     # Two-mode identity bootstrap: `single` auto-provisions its local account
-    # lazily through GET /v0/auth/local/session on first visit; `multi`
+    # lazily through GET /v1/auth/local/session on first visit; `multi`
     # bootstraps through public signup and magic links. Neither mode seeds
     # anything at boot.
     logger.info(f"Auth mode: {auth_mode()}")
@@ -247,7 +273,7 @@ async def lifespan(app: FastAPI):
 
     # Lattice federation is first-class but opt-in via config.lattice.enabled.
     # When enabled it must work or the service aborts startup loudly; when
-    # disabled nothing is imported and the /v0/api/federation router stays unmounted.
+    # disabled nothing is imported and the /v1/api/federation router stays unmounted.
     if config.lattice.enabled:
         logger.info("Initializing Lattice federation username resolver...")
         try:
@@ -276,7 +302,7 @@ async def lifespan(app: FastAPI):
         logger.info("Lattice federation disabled (enable via config.lattice.enabled=true)")
 
 
-    # MCP /v0/mcp (mounted in create_app only when config.system.mcp_enabled):
+    # MCP /v1/mcp (mounted in create_app only when config.system.mcp_enabled):
     # mounted sub-apps receive no lifespan events, so the MCP session manager's
     # task group is entered here — once per process — and closed at the very
     # end of shutdown below.
@@ -284,7 +310,7 @@ async def lifespan(app: FastAPI):
     mcp_manager = getattr(app.state, "mcp_session_manager", None)
     if mcp_manager is not None:
         await mcp_stack.enter_async_context(mcp_manager.run())
-        logger.info("MCP /v0/mcp session manager running (check_in tool available)")
+        logger.info("MCP /v1/mcp session manager running (check_in tool available)")
 
     logger.info("MIRA startup complete")
     
@@ -482,23 +508,23 @@ def create_app() -> FastAPI:
             allow_headers=["*"],
         )
     
-    app.include_router(health.router, prefix="/v0/api", tags=["health"])
-    app.include_router(update.router, prefix="/v0/api", tags=["update"])  # Public update check
+    app.include_router(health.router, prefix="/v1/api", tags=["health"])
+    app.include_router(update.router, prefix="/v1/api", tags=["update"])  # Public update check
     # The auth surface mounts unconditionally in both modes; every caller
     # authenticates through the shared credential ladder (session cookie →
     # issued API token).
-    app.include_router(auth_api.router, prefix="/v0/auth", tags=["auth"])
-    app.include_router(chat_api.router, prefix="/v0/api", tags=["chat"])
-    app.include_router(data.router, prefix="/v0/api", tags=["data"])
-    app.include_router(actions.router, prefix="/v0/api", tags=["actions"])
-    app.include_router(tool_config.router, prefix="/v0/api", tags=["tool_config"])
-    app.include_router(trigger_rules.router, prefix="/v0/api", tags=["trigger_rules"])
-    app.include_router(files_api.router, prefix="/v0/api", tags=["files"])
-    app.include_router(location.router, prefix="/v0/api", tags=["location"])
-    app.include_router(heartbeat_api.router, prefix="/v0/api", tags=["heartbeat"])
-    app.include_router(websocket_chat.router, prefix="/v0", tags=["websocket"])  # /v0/ws/chat
+    app.include_router(auth_api.router, prefix="/v1/auth", tags=["auth"])
+    app.include_router(chat_api.router, prefix="/v1/api", tags=["chat"])
+    app.include_router(data.router, prefix="/v1/api", tags=["data"])
+    app.include_router(actions.router, prefix="/v1/api", tags=["actions"])
+    app.include_router(tool_config.router, prefix="/v1/api", tags=["tool_config"])
+    app.include_router(trigger_rules.router, prefix="/v1/api", tags=["trigger_rules"])
+    app.include_router(files_api.router, prefix="/v1/api", tags=["files"])
+    app.include_router(location.router, prefix="/v1/api", tags=["location"])
+    app.include_router(heartbeat_api.router, prefix="/v1/api", tags=["heartbeat"])
+    app.include_router(websocket_chat.router, prefix="/v1", tags=["websocket"])  # /v1/ws/chat
     if config.lattice.enabled:
-        app.include_router(federation_api.router, prefix="/v0/api", tags=["federation"])
+        app.include_router(federation_api.router, prefix="/v1/api", tags=["federation"])
 
     # MCP check-in endpoint (opt-in, config.system.mcp_enabled — default off).
     # Lazy import: disabled mode constructs nothing MCP-related at boot — no
@@ -518,7 +544,7 @@ def create_app() -> FastAPI:
     # Browser client (ui/browser/) — page routes, root meta files, and the
     # /assets static mount. It is a single-user-mode surface: pages gate
     # behind get_current_user_for_pages, so under `single` an unauthenticated
-    # visit round-trips through /v0/auth/local/session and its cookie, and
+    # visit round-trips through /v1/auth/local/session and its cookie, and
     # under `multi` a page request gets the standard 401 envelope (mira-OSS
     # has no /login/ page). Root meta files and /assets carry no user data
     # and stay public so a gated page can still load its own JS/CSS.

@@ -1,5 +1,28 @@
-"""
-FastAPI endpoints for lean magic-link authentication.
+"""The `/v1/auth` router, and the HTTP credential dependencies every other router depends on.
+
+`get_current_user` is the credential ladder: an `Authorization: Bearer` value is
+tried first, then the `session` cookie, and the API-token rung runs only when the
+token arrived in the header. Activity and TTL extension happen only on the cookie
+rung, so a header-presented token never becomes a rolling session. A
+cookie-authenticated unsafe method additionally needs `x-csrf-token`, except on
+the exempt path suffix that mints it. `get_current_session_user` narrows the
+result to a browser session, which is what keeps an API-token holder off the
+surfaces that mint tokens and manage passkeys.
+
+Every synchronous Valkey/Postgres call in an async dependency or handler crosses
+through `run_in_threadpool`. The shared event loop also schedules WebSocket frame
+sends, so one infrastructure stall awaited on the loop freezes the whole
+single-worker server, streaming included. `get_current_user` must stay `async`:
+as a plain `def` its body runs in a worker thread and the
+`set_current_user_id`/`set_current_user_data` writes are discarded, silently
+dropping user context on every request. `get_current_user_for_pages` is that
+`def` case — its writes do not propagate either, which is harmless only while
+the gated page routes it guards return a `FileResponse` and read no user-scoped
+row; a gated page doing RLS work reads zero rows with no error.
+
+Cookie writes and deletes both take their attributes from
+`AuthService.get_cookie_settings`. A delete carrying attributes the set did not
+leaves the revoked cookie alive in the browser.
 """
 
 import logging
@@ -192,7 +215,7 @@ async def get_current_user(
     a CSRF token for writes); server-to-server clients present an issued API
     token in the Authorization header. There is no static process-global key:
     under `single` mode the local account obtains its session through
-    `GET /v0/auth/local/session` exactly as multi-mode accounts do.
+    `GET /v1/auth/local/session` exactly as multi-mode accounts do.
 
     Returns SessionData for session-based auth, APITokenContext for API tokens.
     Raises HTTPException with standard error format on failure.
@@ -1103,13 +1126,13 @@ def _page_auth_failure() -> HTTPException:
 
     mira-OSS ships no `/login/` page (the CRM web redesign is omitted).
     Under `single` the auth surface itself bootstraps the session:
-    `/v0/auth/local/session` provisions the local account, mints a cookie,
+    `/v1/auth/local/session` provisions the local account, mints a cookie,
     and bounces back to `/chat`. Under `multi` there is nothing to redirect
     to yet, so the page request fails with the standard 401 envelope and the
     operator's own sign-in surface is the entry point.
     """
     if auth_mode() == "single":
-        return HTTPException(status_code=302, headers={"Location": "/v0/auth/local/session"})
+        return HTTPException(status_code=302, headers={"Location": "/v1/auth/local/session"})
     return _auth_http_exception(AuthError("UNAUTHORIZED", "Authentication required"), 401)
 
 

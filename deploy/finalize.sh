@@ -248,9 +248,13 @@ EOF
             echo -ne "${DIM}${ARROW}${RESET} Waiting for MIRA to become healthy... "
             MIRA_HEALTHY=0
             for i in $(seq 1 120); do
-                if curl -sf http://127.0.0.1:1993/v0/api/health 2>/dev/null | grep -q '"status":"healthy"'; then
+                if curl -sf http://127.0.0.1:1993/v1/api/health 2>/dev/null | grep -q '"status":"healthy"'; then
                     MIRA_HEALTHY=1
                     break
+                fi
+                # 30 s silent, then a countdown notice every 60 s until the deadline.
+                if [ $((i % 12)) -eq 6 ]; then
+                    echo -ne "${DIM}still waiting (waiting $(((120 - i) * 5)) more seconds)${RESET} "
                 fi
                 sleep 5
             done
