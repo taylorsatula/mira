@@ -26,12 +26,17 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import {
+  postJsonTurn,
+  TurnReadTimeout,
+  TurnTransportError,
+  type TurnResponse,
+} from "./http_turn";
 
-// Server-side twin of _CHAT_READ_TIMEOUT_S in cns/api/mcp.py: no fixed client
-// timeout can cover every legal turn (the server's per-user lock TTL derives
-// from (MAX_LOCAL_TOOL_CALLS_PER_TURN + 1) * provider timeouts * 2), so 600 s
-// spans every realistic turn and pathological ones get a truthful timeout error.
-const READ_TIMEOUT_MS = 600_000;
+// Server-side twin of _CHAT_READ_TIMEOUT_S in cns/api/mcp.py. 3600 s is one
+// maximal-length tool call: a turn that fits cns/api/chat.py's tool-loop budget
+// never trips it, and a longer one gets the truthful timeout row below.
+const READ_TIMEOUT_MS = 3_600_000;
 
 const DESCRIPTION =
   "Send a message to MIRA, a persistent AI companion that maintains long-term " +
@@ -144,48 +149,57 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
       const { baseUrl, apiKey } = resolveEndpoint();
       const url = `${baseUrl.replace(/\/$/, "")}/v1/api/chat`;
-      const abort = AbortSignal.any([signal, AbortSignal.timeout(READ_TIMEOUT_MS)]);
 
-      let response: Response;
+      let turn: TurnResponse;
       try {
-        response = await fetch(url, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
+        turn = await postJsonTurn(
+          url,
+          apiKey,
+          {
             message: params.message,
             image: params.image ?? null,
             image_type: params.image_type ?? null,
             document: params.document ?? null,
             document_type: params.document_type ?? null,
-          }),
-          signal: abort,
-        });
+          },
+          READ_TIMEOUT_MS,
+          signal
+        );
       } catch (error) {
         if (signal.aborted) {
-          throw new Error("talkto_mira: the turn was aborted; MIRA may still be processing it server-side.");
+          throw new Error(
+            "talkto_mira: the turn was aborted; MIRA may still be processing it server-side."
+          );
         }
-        if (error instanceof DOMException && error.name === "TimeoutError") {
+        if (error instanceof TurnReadTimeout) {
           throw new Error(
             `talkto_mira: MIRA did not finish the turn within ${READ_TIMEOUT_MS / 1000} seconds; ` +
             "the call was abandoned but the turn may still be running server-side and the message " +
-            "was persisted. Retrying immediately will bounce with a busy error until the in-flight " +
-            "turn completes."
+            "was persisted. Do not resend it; read the history first. Retrying immediately bounces " +
+            "with a busy error until the in-flight turn completes."
           );
         }
-        throw new Error(`talkto_mira: MIRA is unreachable at ${url} (${String(error)}).`);
+        if (error instanceof TurnTransportError) {
+          // The socket failing does not mean the server is down: a long turn can drop
+          // the connection while its handler keeps running and commits.
+          throw new Error(
+            `talkto_mira: the connection to ${url} failed (${error.detail}). ` +
+            "A turn may still be running server-side and the message was persisted, so do not " +
+            "resend it: read MIRA's history first. Retrying immediately bounces with a busy error " +
+            "until it completes."
+          );
+        }
+        throw error;
       }
 
       let envelope: ChatEnvelope | null = null;
       try {
-        envelope = (await response.json()) as ChatEnvelope;
+        envelope = JSON.parse(turn.body) as ChatEnvelope;
       } catch {
         envelope = null;
       }
 
-      if (response.ok && envelope?.success) {
+      if (turn.status >= 200 && turn.status < 300 && envelope?.success) {
         // CROSS-FILE-COUPLING: cns/api/chat.py's size-limit path answers HTTP 200
         // with data.rejected set and data.response holding the rejection text, so
         // an oversized message arrives here as an ordinary reply.
@@ -194,7 +208,7 @@ export default function (pi: ExtensionAPI) {
           // Twin of cns/api/mcp.py's malformed-success row.
           throw new Error(
             `talkto_mira: MIRA returned a malformed success envelope (no data.response): ` +
-            JSON.stringify(envelope).slice(0, 500)
+            turn.body.slice(0, 500)
           );
         }
         const details: MiraTurnDetails = {
@@ -209,22 +223,22 @@ export default function (pi: ExtensionAPI) {
       }
 
       const errorMessage = envelope?.error?.message ?? "";
-      const detail = errorMessage || `HTTP ${response.status}`;
+      const detail = errorMessage || turn.body.slice(0, 500) || `HTTP ${turn.status}`;
 
       // Twin of cns/api/mcp.py's busy anchor: chat.py's ValidationError message.
-      if (response.status === 400 && errorMessage.includes("already in progress")) {
+      if (turn.status === 400 && errorMessage.includes("already in progress")) {
         throw new Error(
           "talkto_mira: another turn is already in progress for this MIRA user " +
           "(one turn at a time); wait and retry shortly."
         );
       }
-      if (response.status === 401 || response.status === 403) {
+      if (turn.status === 401 || turn.status === 403) {
         throw new Error(
-          `talkto_mira: MIRA rejected the token (HTTP ${response.status}); re-run ` +
+          `talkto_mira: MIRA rejected the token (HTTP ${turn.status}); re-run ` +
           `\`python3 -m ui.tui --login\`. ${detail}`
         );
       }
-      throw new Error(`talkto_mira: MIRA chat endpoint returned HTTP ${response.status}: ${detail}`);
+      throw new Error(`talkto_mira: MIRA chat endpoint returned HTTP ${turn.status}: ${detail}`);
     },
   });
 }

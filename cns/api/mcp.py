@@ -41,14 +41,12 @@ from config.config_manager import config as app_config
 logger = logging.getLogger("mira.mcp")
 
 # httpx (connect, read): connect is local TCP; read must cover a legal turn.
-# The server's own per-user lock TTL derives from
-# (MAX_LOCAL_TOOL_CALLS_PER_TURN + 1) * max(api.timeout, provider_response_timeout) * 2
-# (cns/api/chat.py) — a structural bound no fixed client timeout can cover.
-# 600 s spans every realistic turn (a handful of model calls); genuinely
-# pathological turns surface the truthful timeout error below instead of a
-# silent hang.
+# A turn legal by cns/api/chat.py's tool-loop budget must never be reported to the
+# caller as a client timeout, so this bound is one maximal-length tool call. The
+# per-user lock TTL in that file is the stricter structural bound and is larger;
+# a turn that outlives 3600 s is pathological and gets the truthful timeout row.
 _CHAT_CONNECT_TIMEOUT_S = 10.0
-_CHAT_READ_TIMEOUT_S = 600.0
+_CHAT_READ_TIMEOUT_S = 3600.0
 
 # Set by _AuthGate for the duration of one request; default None — the tool refuses to run outside an authenticated request.
 _forwarded_authorization: ContextVar[Optional[str]] = ContextVar(
