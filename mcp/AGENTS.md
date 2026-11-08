@@ -4,6 +4,7 @@
 
 - `talkto_mira.ts` — the pi extension that registers the `talkto_mira` tool. Open it before changing what the tool sends or reports back, or before touching the twin contract its header states.
 - `http_turn.ts` — the turn's HTTP transport (node `http`/`https`), separate so it imports only builtins and runs under `node` outside pi's extension runtime. Open it before changing how a request is sent or how a transport failure is classified.
+- `package.json` — the pi package manifest that makes this directory installable with `pi install <tree>/mcp`, declaring `./talkto_mira.ts` under `pi.extensions`. Open it before moving or renaming the entry, or pi installs a package holding no tool. `scripts/install_pi_extension.py` is the supported installer.
 
 ## Wiring
 
@@ -19,7 +20,7 @@
 - The description's attachment literals are calibrated against server validators: the image set and size cap in `cns/api/chat.py:SUPPORTED_IMAGE_FORMATS`/`MAX_IMAGE_SIZE_MB`, the document set and cap in `utils/document_processing.py:SUPPORTED_DOCUMENT_FORMATS`/`MAX_DOCUMENT_SIZE_MB`, and the one-image-or-one-document rule in `ChatRequest.validate_attachment_exclusion`. A limit change re-derives the description in both twins, or the tool teaches attachments the server rejects with a 400 after the caller has already assembled the payload.
 - The busy row is the one transcription of a server *constant*: `cns/api/mcp.py` imports `_BUSY_REJECTION_MESSAGE`, TypeScript cannot, so `execute` matches the literal substring `"already in progress"`. An edit to that constant keeps the substring — `rg 'already in progress'` before merging — or the busy row dies silently and the model gets the generic HTTP 400 row where wait-and-retry guidance belongs.
 - MIRA's reply reaches the calling model untouched: it is MIRA's own composed turn output, not external content MIRA ingested, so the root's untrusted-content boundary governs what MIRA takes in and not what it emits. Screening or wrapping the reply double-treats MIRA's voice as hostile data.
-- Nothing in this repo imports it (`rg 'talkto_mira'` hits only `mcp/talkto_mira.ts` and maps). pi reads `~/.pi/agent/extensions/` at startup, so editing the repo copy changes a running pi only once the file is placed or linked there and pi restarts — test against the deployed pi, not the repo.
+- Nothing in this repo imports it (`rg 'talkto_mira'` hits only `mcp/` and maps). pi reads `~/.pi/agent/extensions/` and every package in `pi list` at startup, so a running pi picks up a changed file only after a restart — test against the deployed pi, not the repo. Install through `scripts/install_pi_extension.py`, never by symlinking into the extensions directory: the script removes exactly that symlink, because an extension reached both ways registers `talkto_mira` twice.
 
 Elsewhere: this map owns the client half of a check-in — how the tool finds its instance, what it sends, and what it reports back; it does not own the turn it calls. Where the description's "may be extracted into long-term memory" promise resolves — at segment collapse, after commit, never inside the call — belongs to `lt_memory/processing/`; pi's own extension API is out of tree, and this file's use of it is the documentation; how any of this was built is `git log`. Every other destination this directory reaches is an edge — see `## Wiring` above.
 

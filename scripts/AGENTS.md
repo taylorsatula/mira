@@ -7,6 +7,7 @@
 - `import_user_bundle.py` — the receiving-install side of that migration, written as a specification rather than an implementation. Open it before performing a per-user import into a fresh install by hand.
 - `migrate.py` — argument parsing and rendering for the database step runner, the surface an operator, the installer, and the updater drive as a subprocess. Open it before changing a subcommand, a flag, an exit code, or a sentence an operator reads.
 - `post_server_post.py` — a shim over the post-server self-test CLI, holding no logic of its own. Open it before running the post-server checks by hand.
+- `install_pi_extension.py` — registers the repo's `talkto_mira` pi package with pi through `pi install`, and deletes the symlink into a MIRA tree that the hand-made arrangements left behind. Open it before changing how the extension reaches pi, or when a tool appears twice after an install.
 
 ## Wiring
 

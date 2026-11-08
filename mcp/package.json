@@ -1,0 +1,14 @@
+{
+  "name": "@mira/pi-talkto-mira",
+  "version": "1.0.0",
+  "description": "The talkto_mira tool for pi: one complete check-in turn against a deployed MIRA instance, over POST /v1/api/chat.",
+  "keywords": ["pi-package"],
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": ["./talkto_mira.ts"]
+  }
+}
