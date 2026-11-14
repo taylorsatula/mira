@@ -115,6 +115,16 @@ class ModelError:
 
 
 @dataclass
+class ProviderNotice:
+    turn_id: str
+    segment_id: str
+    message: str
+    attempt: int
+    retry_in_seconds: int
+    using_fallback: bool
+
+
+@dataclass
 class ContextReset:
     turn_id: str
     segment_id: str
@@ -645,6 +655,10 @@ class MiraClient:
                 content=frame.content,
             )
         if kind == "tool":
+            # tool_summary is a Web-only late decoration; the TUI accepts the
+            # frame (the mirror validates it) but emits no event for it.
+            if frame.event == "tool_summary":
+                return None
             return ToolUpdate(
                 turn_id=str(frame.turn_id),
                 segment_id=str(frame.segment_id),
@@ -660,6 +674,15 @@ class MiraClient:
                 turn_id=str(frame.turn_id),
                 segment_id=str(frame.segment_id),
                 message=frame.message,
+            )
+        if kind == "provider_notice":
+            return ProviderNotice(
+                turn_id=str(frame.turn_id),
+                segment_id=str(frame.segment_id),
+                message=frame.message,
+                attempt=frame.attempt,
+                retry_in_seconds=frame.retry_in_seconds,
+                using_fallback=frame.using_fallback,
             )
         if kind == "context_reset":
             return ContextReset(turn_id=str(frame.turn_id), segment_id=str(frame.segment_id))

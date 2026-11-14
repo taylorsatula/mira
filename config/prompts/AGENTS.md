@@ -62,6 +62,9 @@
 - `peanutgallery_user.txt` — the history and execution trace it judges.
 - `domaindoc_summary_system.txt` — the table-of-contents sentence contract; open it before changing what a section's index line says.
 - `domaindoc_summary_user.txt` — the section header and content it summarizes.
+- `background_job_notice_system.txt` — the one-call contract for the message MIRA writes when a background job finishes: no tools, no history, report the record and stop. Open it before changing what a finished job says to the user.
+- `tool_call_summary_system.txt` — the tool-card sentence contract for the browser's live tool cards. Open it before changing what a tool call's card says.
+- `tool_call_summary_user.txt` — the tool name and arguments it summarizes.
 
 **Untrusted content**
 
@@ -96,6 +99,7 @@ Tier-1 questions — one file per name in `SCREEN_QUESTIONS`, and the name is al
 - Screen chain: the reveal header → the six tier-1 questions → band edges → the escalation pair → `wrap_untrusted` with `untrusted_content_directive.txt`. Wording and band edges are calibrated to each other against one battery, so a reworded question moves both bands and the template cannot show which way: either benign content starts being refused, or an attack starts passing. Counterparts: `utils/AGENTS.md`, `tests/protected/AGENTS.md`.
 - Extraction edge: `memory_extraction_*` crosses into `lt_memory/processing/AGENTS.md`, which owns parsing, id remap, and temporal handling; this map owns only what the template says. Counterpart: `lt_memory/processing/AGENTS.md`.
 - Pending-entity edge: `pending_memory_entities_*` is loaded and its reply parsed in `cns/services/segment_collapse_handler.py`, which owns the pending_id echo keyed by identity. An output-shape change to that template and the parser move in the same commit. Counterpart: `cns/services/AGENTS.md`.
+- Subcortical edge: `subcortical_system.txt` carries no output format. The report is a tool call whose schema `SubcorticalAnalysis` generates in `cns/services/subcortical.py`, and the worked example the model imitates is code-built there too, so changing what the fast route must return edits that class and never this template. Counterpart: `cns/services/AGENTS.md`.
 - Sidebar rubrics: `load_agent_prompt` → `load_prompt("agents/<name>")`. A rubric loads at the agent's first prompt fetch, not at import, so a `py_compile`-clean agent can still carry a missing rubric. Counterpart: `agents/AGENTS.md`.
 - Gated edge — `config/prompts/agents/base_system.txt`: reached only when `BaseAgent.inherit_base_prompt` is left at its default `True`, and every concrete agent sets it `False`, so the file currently reaches no live prompt. A new agent leaving the default re-activates it; the loop contract it states is enforced by `agents/base.py` either way. Counterpart: `agents/AGENTS.md`.
 

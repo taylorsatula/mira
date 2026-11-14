@@ -11,15 +11,17 @@
 
 # The context window and live-compaction trigger are facts about the chosen chat
 # endpoint, not literals: resolve the window from the endpoint's models list and
-# set compaction to 80% of it (deploy/lib/context_window_config.sh). An endpoint
-# that does not report the model's window — an air-gapped llama-server, an
-# Anthropic-dialect endpoint, any gateway whose list omits the field — falls back
-# to the app-side defaults with a warning: the install completes, and MIRA's
-# context-overflow remediation handles a window smaller than the value assumed.
+# set compaction to 80% of the input budget that window leaves once the model's
+# own output reserve is subtracted (deploy/lib/context_window_config.sh). An
+# endpoint that does not report the model's window — an air-gapped llama-server,
+# an Anthropic-dialect endpoint, any gateway whose list omits the field — falls
+# back to the app-side defaults with a warning: the install completes, and
+# MIRA's context-overflow remediation handles a window smaller than the value
+# assumed.
 echo -ne "${DIM}${ARROW}${RESET} Resolving context window... "
 if resolve_context_window /opt/mira/app/venv/bin/python3 \
         "${CONFIG_CHAT_ENDPOINT:-}" "${CONFIG_CHAT_MODEL:-}" "${CONFIG_CHAT_API_KEY:-}"; then
-    echo -e "${CHECKMARK} ${DIM}${CONTEXT_WINDOW_TOKENS} tokens, ${COMPACTION_TRIGGER_TOKENS} compaction trigger${RESET}"
+    echo -e "${CHECKMARK} ${DIM}${CONTEXT_WINDOW_TOKENS} tokens (${CONTEXT_OUTPUT_RESERVE_TOKENS} reserved for output), ${COMPACTION_TRIGGER_TOKENS} compaction trigger${RESET}"
 else
     echo -e "${WARNING}"
     print_warning "No context window reported (reason above); using ${CONTEXT_WINDOW_FALLBACK_TOKENS} tokens with an 80% compaction trigger."
@@ -51,8 +53,9 @@ SYSTEMONE_ENV_FILE="/opt/mira/systemone.env"
     if [ -n "${CONFIG_USER_NAME:-}" ]; then
         echo "MIRA_LOCAL_SESSION_FIRST_NAME=${CONFIG_USER_NAME}"
     fi
-    # The resolved context window and its 80% live-compaction trigger, same
-    # mechanism: the app maps MIRA_CONTEXT_WINDOW_TOKENS/MIRA_COMPACTION_TRIGGER_TOKENS
+    # The resolved context window and the compaction trigger derived from its
+    # input budget, same mechanism: the app maps
+    # MIRA_CONTEXT_WINDOW_TOKENS/MIRA_COMPACTION_TRIGGER_TOKENS
     # onto ApiConfig.context_window_tokens/compaction_trigger_tokens
     # (config/config_manager.py). Always written, fallback included, so the
     # install's window is explicit rather than inherited from field defaults.
@@ -72,6 +75,17 @@ SYSTEMONE_ENV_FILE="/opt/mira/systemone.env"
 chmod 600 "$SYSTEMONE_ENV_FILE"
 chown "$MIRA_USER:$MIRA_GROUP" "$SYSTEMONE_ENV_FILE" 2>/dev/null || chown "$MIRA_USER" "$SYSTEMONE_ENV_FILE"
 echo -e "${CHECKMARK}"
+
+# Seed the config.py reconciliation baseline: the pristine release config.py the
+# operator's future edits are measured against. mira update carries operator
+# values forward against this baseline (deploy/lib/config_reconcile.py); without
+# it the first update falls back to a two-way carry.
+if [ -f /opt/mira/app/config/config.py ]; then
+    mkdir -p /opt/mira/app/data
+    cp /opt/mira/app/config/config.py /opt/mira/app/data/config_release_baseline.py
+    chown "$MIRA_USER:$MIRA_GROUP" /opt/mira/app/data/config_release_baseline.py 2>/dev/null \
+        || chown "$MIRA_USER" /opt/mira/app/data/config_release_baseline.py 2>/dev/null || true
+fi
 
 # Systemd service installation (Linux only, if user opted in)
 if [ "${CONFIG_INSTALL_SYSTEMD}" = "yes" ] && [ "$OS" = "linux" ]; then

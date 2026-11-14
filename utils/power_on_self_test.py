@@ -312,7 +312,9 @@ def run_pre_server_post(
         CheckSpec("injection_screen", True, _check_injection_screen),
         CheckSpec("llm_configuration", True, _check_llm_configuration),
         CheckSpec("llm_provider_reachability", True, _check_llm_provider_reachability),
+        CheckSpec("tool_call_summary", False, _check_tool_call_summary),
         CheckSpec("tools", True, _check_tools),
+        CheckSpec("subcortical_analysis", True, _check_subcortical_analysis),
         CheckSpec("dependency_initialization", True, _check_dependency_initialization),
         CheckSpec("scheduler_registration", True, _check_scheduler_registration),
         CheckSpec("playwright_service", False, _check_playwright_service),
@@ -1165,6 +1167,71 @@ def _check_tools() -> dict[str, Any]:
     }
 
 
+def _check_subcortical_analysis() -> dict[str, Any]:
+    """Boot-holdable slice of the subcortical prompt/schema contract.
+
+    The full byte-identity of the built prompt is a per-change probe (the
+    rendered prompt embeds per-user timezone and wall clock, which boot has no
+    user contextvar to produce); this gate holds the invariants boot can reach:
+    the system prompt still orders the analysis call, the per-call schema
+    still makes a fabricated retention ID unrepresentable, and the worked
+    examples still carry the invented vocabulary that keeps them from
+    contaminating real answers. A disabled install runs no subcortical LLM pass,
+    so the check returns early and the prompt files are not a boot dependency
+    there.
+    """
+    from config.config_manager import config
+
+    if not config.system.subcortical_enabled:
+        return {"enabled": False}
+
+    from jsonschema import Draft202012Validator
+
+    from cns.services.subcortical import SubcorticalLayer
+
+    layer = SubcorticalLayer(None)
+    if "record_subcortical_analysis" not in layer.system_prompt:
+        raise RuntimeError(
+            "subcortical_system.txt no longer orders the record_subcortical_analysis "
+            "call — the fast route would answer in prose and every turn would degrade"
+        )
+
+    supplied = [{"id": "7e7e7e7e-0000-4000-8000-000000000001",
+                 "text": "probe", "importance_score": 0.5}]
+    tool = layer._analysis_tool(supplied)
+    violations = list(Draft202012Validator(dict(tool.input_schema)).iter_errors({
+        "query_expansion": "desk height", "entities": [],
+        "pinned_memory_ids": ["mem_deadbeef"],
+    }))
+    if not violations:
+        raise RuntimeError(
+            "subcortical per-call schema accepts a fabricated retention ID — "
+            "the pinned_memory_ids enum gate is gone"
+        )
+    empty_tool = layer._analysis_tool(None)
+    if empty_tool.input_schema["properties"]["pinned_memory_ids"].get("maxItems") != 0:
+        raise RuntimeError(
+            "subcortical per-call schema allows retention IDs with no passages supplied"
+        )
+
+    demonstration_text = " ".join(
+        str(message.get("content", "")) for message in layer._demonstration
+    )
+    for token in ("velmari", "ostrek", "pelliston"):
+        if token not in demonstration_text.lower():
+            raise RuntimeError(
+                f"subcortical worked examples lost their invented vocabulary ({token!r} "
+                "absent) — real-vocabulary examples contaminate retrieval answers"
+            )
+
+    return {
+        "directive_present": True,
+        "fabricated_id_refused": violations[0].message,
+        "empty_supply_max_items_zero": True,
+        "demonstration_vocabulary": "invented",
+    }
+
+
 def _check_dependency_initialization() -> dict[str, Any]:
     from clients.embeddings_provider import get_embeddings_provider
     from clients.llm_provider import get_llm_provider
@@ -1207,6 +1274,7 @@ def _check_scheduler_registration() -> dict[str, Any]:
     from cns.services.orchestrator import get_orchestrator
     from utils.scheduled_tasks import (
         initialize_all_scheduled_tasks,
+        register_background_job_notice_job,
         register_segment_timeout_job,
         register_sidebar_dispatcher_job,
     )
@@ -1222,6 +1290,7 @@ def _check_scheduler_registration() -> dict[str, Any]:
         orchestrator.tool_repo,
         orchestrator.event_bus,
     )
+    register_background_job_notice_job(scheduler)
 
     registered = set(scheduler._registered_jobs.keys())
 
@@ -1229,6 +1298,7 @@ def _check_scheduler_registration() -> dict[str, Any]:
     # jobs register unconditionally (utils/scheduled_tasks.py) and must be
     # present everywhere.
     required = {
+        "background_job_notice",
         "lt_memory_extract_unprocessed_segments",
         "lt_memory_temporal_score_recalculation",
         "lt_memory_bulk_score_recalculation",
@@ -1298,6 +1368,7 @@ def _check_http_diagnostics(base_url: str) -> dict[str, Any]:
     registered = set(scheduler.get("registered_jobs") or [])
 
     required = {
+        "background_job_notice",
         "lt_memory_extract_unprocessed_segments",
         "segment_timeout_detection",
         "auth_cleanup",
@@ -1388,6 +1459,35 @@ def _check_llm_provider_reachability() -> dict[str, Any]:
         "targets_probed": len(successes),
         "providers": successes,
     }
+
+
+def _check_tool_call_summary() -> dict[str, Any]:
+    """Witness the fast route can produce a tool-call summary.
+
+    Non-required: a display decoration must never fail boot. The service
+    already degrades every failure to "no summary" and forces a single line,
+    so this check only witnesses the route answers; a failure parks.
+    """
+    from cns.services.tool_call_summary_service import is_summarizable, summarize_tool_call
+    from utils.user_context import load_model_configs
+
+    # Self-sufficient: this check runs before dependency_initialization loads
+    # the shared cache, and load_model_configs() is idempotent.
+    load_model_configs()
+
+    arguments = {
+        "operation": "run",
+        "command": (
+            "cd ~/Programming/Scratch/mira && grep -rn 'def tool_line' ui/tui/transcript.py "
+            "| head -5 && python3 -m py_compile ui/tui/protocol.py && echo done"
+        ),
+    }
+    if not is_summarizable(arguments):
+        raise RuntimeError(
+            "tool-call summary eligibility is broken: a long call no longer qualifies"
+        )
+    summary = summarize_tool_call("bash_tool", arguments)
+    return {"summary": summary}
 
 
 def _llm_probe_targets(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
