@@ -144,6 +144,12 @@ def setup_colored_root_logging(log_level=logging.INFO,
         log_level: Logging level (default: INFO)
         fmt: Log message format string (includes %(user_id)s by default)
     """
+    # launchd/systemd redirect stdout to a file, where TextIOWrapper block-buffers it; line-buffer so non-logging writes (hypercorn, tracebacks) land promptly.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if reconfigure is not None:
+            reconfigure(line_buffering=True)
+
     root_logger = logging.getLogger()
 
     handlers_to_remove = [h for h in root_logger.handlers if isinstance(h, logging.StreamHandler)]
