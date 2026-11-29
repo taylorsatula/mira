@@ -31,6 +31,7 @@
 - `url_safety.py` — public-URL validation, and the IP a caller must pin its connection to. Open it before requesting a URL a model or a user supplied.
 - `http_client.py` — retrying httpx clients and the IP-pinned transport. Open it before adding an outbound call or changing retry behaviour.
 - `playwright_service.py` — the singleton headless Chromium and the per-request interception that constrains it. Open it before changing how a JavaScript page is rendered or which requests it may make.
+- `voice_service.py` — the lazy, thread-locked faster-whisper and Kokoro pipelines behind the experimental /voicemode page; both packages are optional and imported on first use. Open it before changing the models, the voices, or the missing-dependency error.
 - `nominatim_client.py` — OpenStreetMap geocoding over Nominatim and Overpass; unwired, with no in-tree consumer. Open it only when giving it one.
 - `mcp_client.py` — the MCP client surface; no in-tree consumer today. Open it before building the first one.
 - `artifact_store.py` — user-scoped artifact files on disk. Open it before changing where a generated file is written or read back.

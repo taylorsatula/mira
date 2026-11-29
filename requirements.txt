@@ -79,3 +79,10 @@ pytest-asyncio==1.4.0
 #   git clone https://github.com/taylorsatula/lattice && pip install -e ./lattice
 #   uvicorn lattice.discovery_daemon:app --port 1113
 #lattice         # main.py (username resolver), cns/api/federation.py, tools/implementations/pager_tool.py
+#
+# Voice mode (experimental /voicemode page) - faster-whisper STT and Kokoro TTS.
+# Kokoro pulls torch, so neither is pinned here. Install on demand:
+#   pip install faster-whisper kokoro
+# Speech synthesis also needs espeak-ng, which the espeakng-loader wheel bundles.
+#faster-whisper  # cns/api/voice.py via utils/voice_service.py (lazy import)
+#kokoro          # cns/api/voice.py via utils/voice_service.py (lazy import); pulls torch
