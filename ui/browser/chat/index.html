@@ -9,11 +9,11 @@
 	   theme.js (loaded below) takes over for matchMedia subscription + setter. */
 	(function(){try{var m=localStorage.getItem('mira-theme');var t=(m==='light'||m==='dark')?m:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');document.documentElement.setAttribute('data-theme',t);}catch(e){}})();
 	</script>
-	<script src="/assets/javascript/theme.js?v=ui-20261104"></script>
-	<link rel="stylesheet" href="/assets/style.css?v=ui-20261104">
-	<link rel="icon" href="/favicon.ico?v=ui-20261104">
-	<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=ui-20261104">
-	<link rel="manifest" href="/manifest.json?v=ui-20261104">
+	<script src="/assets/javascript/theme.js?v=ui-20261105"></script>
+	<link rel="stylesheet" href="/assets/style.css?v=ui-20261105">
+	<link rel="icon" href="/favicon.ico?v=ui-20261105">
+	<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=ui-20261105">
+	<link rel="manifest" href="/manifest.json?v=ui-20261105">
 	<meta name="apple-mobile-web-app-title" content="MIRA">
 	<meta name="apple-mobile-web-app-status-bar-style" content="default">
 	<meta name="apple-mobile-web-app-capable" content="yes">
@@ -36,30 +36,30 @@
 
 	<a href="#response_box" class="skip-link">Skip to conversation</a>
 
-	<button id="sidebar-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar"><img src="/assets/images/icons/menubar_chevron.png?v=ui-20261104" alt="" class="sidebar-chevron-icon"></button>
+	<button id="sidebar-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar"><img src="/assets/images/icons/menubar_chevron.png?v=ui-20261105" alt="" class="sidebar-chevron-icon"></button>
 	<div id="sidebar-backdrop" aria-hidden="true"></div>
 	<nav id="app-sidebar" aria-label="Main navigation">
 		<div class="sidebar-header">
-			<div class="sidebar-brand"><img src="/assets/images/logo.png?v=ui-20261104" alt="MIRA"></div>
+			<div class="sidebar-brand"><img src="/assets/images/logo.png?v=ui-20261105" alt="MIRA"></div>
 			<button id="sidebar-collapse-toggle" aria-label="Collapse sidebar">
-				<img src="/assets/images/icons/menubar_chevron.png?v=ui-20261104" alt="" class="sidebar-chevron-icon">
+				<img src="/assets/images/icons/menubar_chevron.png?v=ui-20261105" alt="" class="sidebar-chevron-icon">
 			</button>
 		</div>
 		<ul class="sidebar-nav" role="list">
 			<li><a href="/chat" class="sidebar-nav-item active" aria-current="page">
-				<img src="/assets/images/icons/chat.png?v=ui-20261104" alt="">
+				<img src="/assets/images/icons/chat.png?v=ui-20261105" alt="">
 				<span class="nav-label">Chat</span>
 			</a></li>
 			<li><a href="/domaindocs" class="sidebar-nav-item">
-				<img src="/assets/images/icons/book.png?v=ui-20261104" alt="">
+				<img src="/assets/images/icons/book.png?v=ui-20261105" alt="">
 				<span class="nav-label">Docs</span>
 			</a></li>
 			<li><a href="/memories" class="sidebar-nav-item">
-				<img src="/assets/images/icons/memory.png?v=ui-20261104" alt="">
+				<img src="/assets/images/icons/memory.png?v=ui-20261105" alt="">
 				<span class="nav-label">Memories</span>
 			</a></li>
 			<li><a href="/settings" class="sidebar-nav-item">
-				<img src="/assets/images/icons/settings.png?v=ui-20261104" alt="">
+				<img src="/assets/images/icons/settings.png?v=ui-20261105" alt="">
 				<span class="nav-label">Settings</span>
 			</a></li>
 		</ul>
@@ -72,7 +72,7 @@
 		</div>
 	</nav>
 	<button id="sidebar-expand-toggle" aria-label="Expand sidebar">
-		<img src="/assets/images/icons/menubar_chevron.png?v=ui-20261104" alt="" class="sidebar-chevron-icon">
+		<img src="/assets/images/icons/menubar_chevron.png?v=ui-20261105" alt="" class="sidebar-chevron-icon">
 	</button>
 
 	<div class="app">
@@ -130,7 +130,7 @@
 					<textarea id="chat_field" placeholder="Ask MIRA…" autocomplete="off" rows="1" autofocus></textarea>
 					<input type="file" id="file-input" accept="image/*,application/pdf,.pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.docx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.xlsx,text/plain,.txt,text/csv,.csv" class="hidden">
 					<button type="submit" class="send-button" id="send-button" aria-label="Send message">
-						<img src="/assets/images/icons/send.png?v=ui-20261104" alt="">
+						<img src="/assets/images/icons/send.png?v=ui-20261105" alt="">
 					</button>
 				</div>
 
@@ -140,7 +140,7 @@
 			<div id="toolbar">
 				<div class="leftside">
 					<div class="attachment-container">
-						<button class="indicator magenta active" data-indicator="attachment_btn" aria-label="Attachments"><img src="/assets/images/icons/attachment.png?v=ui-20261104" alt=""></button>
+						<button class="indicator magenta active" data-indicator="attachment_btn" aria-label="Attachments"><img src="/assets/images/icons/attachment.png?v=ui-20261105" alt=""></button>
 						<div class="popover attachment-popover" id="attachment-popover">
 							<button type="button" class="popover-close" aria-label="Close">×</button>
 							<div class="popover-header">Attachments</div>
@@ -155,7 +155,7 @@
 						</div>
 					</div>
 					<div class="thinking-container">
-						<button class="indicator cyan standby" id="thinking-indicator" aria-label="Thinking"><img src="/assets/images/icons/think.png?v=ui-20261104" alt=""><span class="indicator-label"></span></button>
+						<button class="indicator cyan standby" id="thinking-indicator" aria-label="Thinking"><img src="/assets/images/icons/think.png?v=ui-20261105" alt=""><span class="indicator-label"></span></button>
 					</div>
 					<div class="repulsion-container">
 						<!-- Inline display, not [hidden]: repulsion-feedback.js re-shows it with style.display = ''. -->
@@ -165,12 +165,12 @@
 
 				<div class="rightside">
 					<div class="toolcall-container">
-						<button class="indicator lime" data-indicator="toolcall_btn" aria-label="Tool activity"><img src="/assets/images/icons/toolicons/default.png?v=ui-20261104" alt=""></button>
+						<button class="indicator lime" data-indicator="toolcall_btn" aria-label="Tool activity"><img src="/assets/images/icons/toolicons/default.png?v=ui-20261105" alt=""></button>
 					</div>
 					<div class="queue-container">
 						<button type="button" class="retry-indicator hidden" id="queue-indicator" aria-label="View queued messages">
 							<span class="retry-count">Retry Send: 0</span>
-							<img src="/assets/images/icons/cloud-error.png?v=ui-20261104" width="16" height="16" alt="">
+							<img src="/assets/images/icons/cloud-error.png?v=ui-20261105" width="16" height="16" alt="">
 						</button>
 						<div class="popover retry-popover" id="queue-popover" role="tooltip">
 							<button type="button" class="popover-close" aria-label="Close">×</button>
@@ -179,7 +179,7 @@
 						</div>
 					</div>
 					<div class="domain-container">
-						<button class="indicator yellow standby" data-indicator="domain_btn" title="Domain Knowledge" aria-label="Domain knowledge"><img src="/assets/images/icons/book.png?v=ui-20261104" alt=""><span class="indicator-label"></span></button>
+						<button class="indicator yellow standby" data-indicator="domain_btn" title="Domain Knowledge" aria-label="Domain knowledge"><img src="/assets/images/icons/book.png?v=ui-20261105" alt=""><span class="indicator-label"></span></button>
 						<div class="popover domain-popover" id="domain-popover">
 							<button type="button" class="popover-close" aria-label="Close">×</button>
 							<div class="popover-header">Domain Knowledge</div>
@@ -223,19 +223,19 @@
 		</div>
 	</div>
 
-	<script src="/assets/javascript/marked.min.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/purify.min.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/api-client.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/core.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/ui.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/sidebar.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/messaging.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/history.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/events.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/domain-knowledge.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/collapse-animation.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/inactivity-warning.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/location.js?v=ui-20261104"></script>
-	<script src="/assets/javascript/repulsion-feedback.js?v=ui-20261104"></script>
+	<script src="/assets/javascript/marked.min.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/purify.min.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/api-client.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/core.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/ui.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/sidebar.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/messaging.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/history.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/events.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/domain-knowledge.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/collapse-animation.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/inactivity-warning.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/location.js?v=ui-20261105"></script>
+	<script src="/assets/javascript/repulsion-feedback.js?v=ui-20261105"></script>
 </body>
 </html>

@@ -65,6 +65,7 @@ from cns.api import chat as chat_api
 from cns.api import files as files_api
 from cns.api import heartbeat_api
 from cns.api import location
+from cns.api import voice as voice_api
 from cns.api.base import APIError, create_error_response, generate_request_id
 from utils.scheduler_service import scheduler_service
 from utils.scheduled_tasks import initialize_all_scheduled_tasks
@@ -82,6 +83,7 @@ UI_BROWSER_DIR = Path(__file__).resolve().parent / "ui" / "browser"
 # so a missing file fails the boot, not the first page request.
 UI_BROWSER_FILES = (
     "chat/index.html",
+    "voicemode/index.html",
     "memories/index.html",
     "domaindocs/index.html",
     "settings/index.html",
@@ -535,6 +537,7 @@ def create_app() -> FastAPI:
     app.include_router(files_api.router, prefix="/v1/api", tags=["files"])
     app.include_router(location.router, prefix="/v1/api", tags=["location"])
     app.include_router(heartbeat_api.router, prefix="/v1/api", tags=["heartbeat"])
+    app.include_router(voice_api.router, prefix="/v1/api", tags=["voice"])
     app.include_router(websocket_chat.router, prefix="/v1", tags=["websocket"])  # /v1/ws/chat
     if config.lattice.enabled:
         app.include_router(federation_api.router, prefix="/v1/api", tags=["federation"])
@@ -591,6 +594,11 @@ def create_app() -> FastAPI:
     @app.get("/settings/", include_in_schema=False, dependencies=page_dependencies)
     async def serve_settings():
         return FileResponse(UI_BROWSER_DIR / "settings" / "index.html")
+
+    @app.get("/voicemode", include_in_schema=False, dependencies=page_dependencies)
+    @app.get("/voicemode/", include_in_schema=False, dependencies=page_dependencies)
+    async def serve_voicemode():
+        return FileResponse(UI_BROWSER_DIR / "voicemode" / "index.html")
 
     @app.get("/apple-touch-icon.png", include_in_schema=False)
     async def serve_apple_touch_icon():

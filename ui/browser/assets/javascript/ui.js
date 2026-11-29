@@ -24,7 +24,7 @@
  */
 
 // Cache-bust tag shared with the page's static asset URLs.
-const ASSET_VERSION = 'ui-20261104';
+const ASSET_VERSION = 'ui-20261105';
 
 // ========================================
 // TOOL INDICATOR

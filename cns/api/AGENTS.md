@@ -17,6 +17,7 @@
 - `tool_config.py` — tool-configuration CRUD with schema and live validation. Open it before changing how a config write or a validation result is reported.
 - `trigger_rules.py` — CRUD for sidebar trigger filter rules. Open it before changing a rule's shape or the fields a rule may match.
 - `update.py` — the version compared against this instance and the cached server-side verdict. Open it before changing what a client is told about updates.
+- `voice.py` — the experimental voice endpoints: faster-whisper STT and Kokoro TTS for the /voicemode page, base64 audio in the JSON envelope, turn itself delegated to `/v1/api/chat`. Open it before changing the audio contract or the optional-dependency failure path.
 
 ## Wiring
 
