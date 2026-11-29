@@ -35,7 +35,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
-MAX_SYNTHESIZE_CHARS = 5000
+# Bounds request duration, not correctness: Kokoro's pipeline chunks English
+# internally at ~510 phonemes, so any text under this cap yields complete audio.
+# Matches MAX_TEXT_MESSAGE_LENGTH in chat.py — a model whose input is capped
+# there cannot emit a longer reply.
+MAX_SYNTHESIZE_CHARS = 20000
 # faster-whisper decodes through PyAV, which probes content rather than trusting
 # the suffix; the suffix only names the temp file, so anything else is rejected.
 AUDIO_SUFFIXES = {"webm", "ogg", "mp4", "m4a", "wav", "mp3", "mpeg", "flac"}
