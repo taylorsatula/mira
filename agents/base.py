@@ -943,8 +943,29 @@ class SidebarAgent(ABC):
         assert self._work_item is not None
         tool_results: list[ToolResult] = []
         completed = False
+        # Dialects wave unknown tool names through, so this is the runtime
+        # enforcement of the agent's grant list (NEVER_GRANTABLE_TOOLS is
+        # checked only at definition-write time).
+        authorized_tools = set(self._get_all_tool_names())
 
         for tc in tool_calls:
+            if tc.tool_name not in authorized_tools:
+                logger.warning(
+                    "%s: refused unauthorized tool call %s",
+                    self.agent_id, tc.tool_name,
+                )
+                tool_results.append(ToolResult(
+                    tool_call_id=tc.id,
+                    content=json.dumps({
+                        "error": (
+                            f"Tool '{tc.tool_name}' is not available to this "
+                            "agent and was not executed."
+                        ),
+                    }),
+                    is_error=True,
+                ))
+                continue
+
             is_sidebar = tc.tool_name == 'sidebar_tool'
             is_complete = (
                 is_sidebar
