@@ -14,6 +14,9 @@ State is decided once at boot and held for the life of the process:
 - inactive — configured but the token is missing, the store is unreachable,
   or the check failed; the local copy keeps its last contents and nothing new
   is shared until the next restart.
+- deactivated after boot — the store rejected this instance's credential at
+  write time (`deactivate_global_store`); same consequences as inactive, and
+  likewise only a restart recovers.
 """
 
 import logging
@@ -163,6 +166,24 @@ def write_global_memory(memory: ExtractedMemory, contributor_user_id: UUID, db) 
         )
     )
     return stored.id
+
+
+def deactivate_global_store(reason: str) -> None:
+    """Stop sharing for the rest of this process; the local copy keeps serving.
+
+    For a rejection that retrying cannot heal — a revoked or wrong bearer
+    token. Clearing the flag stops extraction offering the global scope, so a
+    segment the sweep re-runs stores its memories as personal instead of
+    failing on the same credential again. Recovery is a restart once the
+    credential is fixed.
+    """
+    close_global_store()
+    logger.error(
+        "Global memory store deactivated for this process (%s): nothing new is "
+        "shared and extraction stops offering the global scope until restart; "
+        "surfacing keeps reading the local copy pulled at boot",
+        reason,
+    )
 
 
 def close_global_store() -> None:

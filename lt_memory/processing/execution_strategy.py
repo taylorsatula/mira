@@ -21,9 +21,10 @@ never reach ``store_and_tend_extraction``: the store write is the only step
 whose failure must abort the segment before any personal row lands, because
 the sweep re-runs the whole segment and the store answers a repeated POST
 with ``duplicate``. A failure after personal rows are inserted would
-re-insert them. A deterministic rejection (4xx other than 408/429) demotes
-the memory to personal instead of aborting the segment — retrying cannot
-help, and the user keeps the memory. Global rows get no entity links,
+re-insert them. Only a payload the store will never accept demotes the memory
+to personal; a rejected credential deactivates the store for the process, and
+every other failure raises so the sweep re-runs the segment — see
+``classify_store_failure``. Global rows get no entity links,
 candidate hints, or curator callback — no retrieval path from a global row
 follows them.
 """
@@ -31,7 +32,7 @@ follows them.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Literal, Optional
 from uuid import UUID, uuid4
 
 from clients.global_memory_store_client import GlobalMemoryStoreError
@@ -44,6 +45,41 @@ from lt_memory.processing.memory_processor import MemoryProcessor
 from lt_memory.vector_ops import VectorOps
 
 logger = logging.getLogger(__name__)
+
+# CROSS-FILE-COUPLING: 422 is the only status
+# global_memory_store/src/global_memory_store/api.py returns for a payload it
+# will not store — FastAPI's MemoryIn validation (empty text, text over
+# MAX_TEXT_CHARS, a happens_at with no offset, an unparseable
+# contributor_user_id). Its other 4xx are the refused token (401) and an
+# unknown route (404). A status added there for a bad payload must be added
+# here, or a rejection that retrying cannot heal is retried forever.
+_PAYLOAD_REJECTION_STATUSES = frozenset({422})
+
+# A credential the store refuses. Retrying cannot heal it inside this process,
+# and every retry leaves its segment unmarked for the next sweep.
+_CREDENTIAL_REJECTION_STATUSES = frozenset({401, 403})
+
+StoreFailureAction = Literal["demote_to_personal", "deactivate_and_retry", "retry"]
+
+
+def classify_store_failure(status_code: Optional[int]) -> StoreFailureAction:
+    """Decide what a failed global-memory write means for its segment.
+
+    A payload-shaped rejection is the segment's own data: retrying re-sends the
+    same text, so the memory is kept as a personal one instead. A refused
+    credential is process-wide and permanent, so the store is deactivated —
+    which also stops extraction offering the global scope, so the sweep's
+    re-run stores the segment as personal rather than failing again. Every
+    other status, including a transport failure (``status_code`` None), 404,
+    408, 429 and any 5xx, is an outage: the segment stays unmarked for the
+    sweep, and ``_is_content_caused_extraction_failure`` keeps it off the
+    abandonment budget.
+    """
+    if status_code in _PAYLOAD_REJECTION_STATUSES:
+        return "demote_to_personal"
+    if status_code in _CREDENTIAL_REJECTION_STATUSES:
+        return "deactivate_and_retry"
+    return "retry"
 
 
 def persist_llm_entities(
@@ -251,25 +287,28 @@ class DirectExecutionStrategy:
         global_memories = [m for m in result.memories if m.scope == MEMORY_SCOPE_GLOBAL]
         personal_memories = [m for m in result.memories if m.scope != MEMORY_SCOPE_GLOBAL]
 
-        from lt_memory.global_store import write_global_memory
+        from lt_memory.global_store import deactivate_global_store, write_global_memory
 
         stored_ids: list[UUID] = []
         for memory in global_memories:
             try:
                 stored_ids.append(write_global_memory(memory, UUID(user_id), self.db))
             except GlobalMemoryStoreError as e:
-                # A deterministic rejection (4xx other than 408/429) will not heal
-                # by retrying: demote the memory to personal so the segment can
-                # complete and the user keeps the memory. Outages (5xx, transport)
-                # raise, leaving the segment unmarked for the sweep.
-                if e.status_code is not None and 400 <= e.status_code < 500 and e.status_code not in (408, 429):
+                action = classify_store_failure(e.status_code)
+                if action == "demote_to_personal":
                     logger.warning(
-                        "Global memory store rejected a memory with HTTP %s; storing it as personal: %s",
+                        "Global memory store will never accept this memory's payload "
+                        "(HTTP %s); keeping it as a personal memory instead of sharing "
+                        "it: %s",
                         e.status_code, e,
                     )
                     personal_memories.append(memory)
-                else:
-                    raise
+                    continue
+                if action == "deactivate_and_retry":
+                    deactivate_global_store(
+                        f"the store answered HTTP {e.status_code} to an authenticated write"
+                    )
+                raise
 
         if not personal_memories:
             return stored_ids
