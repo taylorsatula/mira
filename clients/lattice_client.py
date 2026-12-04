@@ -96,11 +96,20 @@ class LatticeClient:
             from clients.vault_client import get_service_config
             try:
                 secret = get_service_config("lattice_service_secret")
-            except Exception as e:
+            except (KeyError, FileNotFoundError) as e:
+                # Missing field (KeyError) or missing mira/services path
+                # (FileNotFoundError) is a setup gap — the guidance below is
+                # the right response; a Vault outage or auth failure is not.
                 raise ValueError(
                     "Vault mira/services field lattice_service_secret is not set. Set it to the "
                     "same value as this service's secret in latticed's [services] table "
                     "(vault kv patch secret/mira/services lattice_service_secret=<secret>)."
+                ) from e
+            except Exception as e:
+                raise RuntimeError(
+                    f"Vault is unreachable or refused authentication while reading "
+                    f"mira/services field lattice_service_secret (transport/auth outage, "
+                    f"not a missing secret): {e}"
                 ) from e
             if not isinstance(secret, str) or not secret:
                 raise ValueError("Vault mira/services field lattice_service_secret must be a non-empty string")
