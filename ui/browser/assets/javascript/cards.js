@@ -12,8 +12,10 @@
  * THE THREAD IS THE SOURCE OF TRUTH:
  * messaging.js:renderToolCall asks `ViewCards.slotMarkup(part)` for every tool
  * call it renders, live or from history. For a successful viewcard_tool result
- * that registers the card's data and returns an empty `.card-slot` naming the
- * card_id, placed inside the tool-call element. `sync` walks the slots in
+ * that registers the card's data and returns an empty `<card-slot>` naming the
+ * card_id, placed inside the tool-call element. The slot is a custom element
+ * because messaging.js's markdown sanitizer does not allow one: reply text
+ * cannot forge a slot that would steal a card's place or outlive its call. `sync` walks the slots in
  * document order and makes the cards match: one card per card_id, in thread
  * order, built the first time its slot appears, removed when its slot leaves.
  * Every path that rewrites the thread therefore moves the cards with it: a
@@ -36,7 +38,9 @@
  * fresh element. The newest card opens expanded and every other card is built
  * collapsed; when a newer card arrives, or the reader expands one, the newest
  * other expanded card that is not pinned collapses (one open card at a time
- * unless pinned).
+ * unless pinned). A newly built newest card is scrolled into view in the lane.
+ * The entrance animation runs once per element: a card moved between the lane
+ * and a slot, or re-homed by a rewrite, does not fade in again.
  *
  * ACTIONS AND SUPERSESSION:
  * An action button sends its prompt as the user's next message through
@@ -133,7 +137,7 @@ function viewcardSlotMarkup(part) {
 	const card = viewcardFromResult(part.output);
 	if (!card) return '';
 	ViewCardState.dataById.set(card.card_id, card);
-	return `<div class="card-slot" data-card-id="${card.card_id}"></div>`;
+	return `<card-slot data-card-id="${card.card_id}"></card-slot>`;
 }
 
 // ========================================
@@ -144,7 +148,7 @@ function syncViewcards() {
 	// The first slot naming a card_id places it; a repeat (one exchange shown
 	// twice) is left empty.
 	const slots = new Map();
-	for (const slot of elements.responseBox.querySelectorAll('.card-slot[data-card-id]')) {
+	for (const slot of elements.responseBox.querySelectorAll('card-slot[data-card-id]')) {
 		const id = slot.dataset.cardId;
 		if (!slots.has(id) && ViewCardState.dataById.has(id)) slots.set(id, slot);
 	}
@@ -173,6 +177,21 @@ function syncViewcards() {
 
 	applyViewcardSupersession(order);
 	placeViewcards(order, slots);
+	if (newestCreated && !VIEWCARD_NARROW_QUERY.matches) {
+		revealInLane(ViewCardState.nodesById.get(newest));
+	}
+}
+
+// Scroll the lane the least distance that shows `node`: its top when it is
+// taller than the lane or sits above the view, its bottom when it sits below.
+function revealInLane(node) {
+	const lane = viewcardLane.getBoundingClientRect();
+	const card = node.getBoundingClientRect();
+	if (card.top < lane.top || card.height > lane.height) {
+		viewcardLane.scrollTop += card.top - lane.top;
+	} else if (card.bottom > lane.bottom) {
+		viewcardLane.scrollTop += card.bottom - lane.bottom;
+	}
 }
 
 function placeViewcards(order, slots) {
@@ -239,7 +258,10 @@ function setViewcardsBusy(busy) {
 
 function buildViewcard(card) {
 	const article = document.createElement('article');
-	article.className = 'viewcard';
+	article.className = 'viewcard viewcard-entering';
+	article.addEventListener('animationend', (event) => {
+		if (event.target === article) article.classList.remove('viewcard-entering');
+	});
 	article.dataset.cardId = card.card_id;
 	article.dataset.cardType = card.card_type;
 	if (card.card_type === 'notification' && typeof card.data.level === 'string') {

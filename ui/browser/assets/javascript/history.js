@@ -41,6 +41,8 @@
 
 const HISTORY_PAGE_LIMIT = 30;
 const HISTORY_LOADER_SELECTOR = '.inline-history-loading:not(.inline-history-message)';
+// What a page renders: the first match in the container is the oldest content.
+const HISTORY_ANCHOR_SELECTOR = '.inline-history-pair, .inline-history-segment-summary';
 
 const InlineHistoryState = {
 	loaded: false,           // the newest page has been fetched
@@ -72,9 +74,16 @@ async function loadInlineHistory() {
 	const isFirstPage = !InlineHistoryState.loaded;
 	showInlineHistoryLoading();
 
-	// Scroll anchoring: content is inserted above what the user is reading
+	// Scroll anchoring: content is inserted above what the user is reading.
+	// The anchor is the oldest thing already rendered, which sits just under the
+	// loader the reader scrolled up to; holding its offset in the box keeps their
+	// place even when the insert also reflows the thread. A page that brings the
+	// first card shows the artifact pane, which narrows the thread to its column,
+	// and a height difference would then count reflow below the reader as well.
 	const scrollHeightBefore = elements.responseBox.scrollHeight;
 	const scrollTopBefore = elements.responseBox.scrollTop;
+	const anchor = elements.inlineHistoryContainer.querySelector(HISTORY_ANCHOR_SELECTOR);
+	const anchorOffsetBefore = anchor ? boxOffsetOf(anchor) : 0;
 
 	try {
 		await sessionRestored;
@@ -122,12 +131,16 @@ async function loadInlineHistory() {
 		InlineHistoryState.isLoading = false;
 		hideInlineHistoryLoading();
 
-		const heightDifference = elements.responseBox.scrollHeight - scrollHeightBefore;
 		// The first page opens at the newest message; every later page is older
 		// and is inserted above, so anchoring holds the reader's place instead.
-		elements.responseBox.scrollTop = (isFirstPage && InlineHistoryState.renderedAny)
-			? elements.responseBox.scrollHeight
-			: scrollTopBefore + heightDifference;
+		if (isFirstPage && InlineHistoryState.renderedAny) {
+			elements.responseBox.scrollTop = elements.responseBox.scrollHeight;
+		} else if (anchor && anchor.isConnected) {
+			elements.responseBox.scrollTop += boxOffsetOf(anchor) - anchorOffsetBefore;
+		} else {
+			const heightDifference = elements.responseBox.scrollHeight - scrollHeightBefore;
+			elements.responseBox.scrollTop = scrollTopBefore + heightDifference;
+		}
 
 		// Re-observing re-reports a still-visible sentinel, so short pages keep loading
 		const observer = InlineHistoryState.scrollObserver;
@@ -136,6 +149,11 @@ async function loadInlineHistory() {
 			observer.observe(elements.inlineHistorySentinel);
 		}
 	}
+}
+
+// An element's top edge measured from the scroll box's top edge.
+function boxOffsetOf(element) {
+	return element.getBoundingClientRect().top - elements.responseBox.getBoundingClientRect().top;
 }
 
 function renderHistoryRows(rows) {

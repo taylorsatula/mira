@@ -14,7 +14,7 @@ model calls viewcard_tool(card_type, title, data, actions, ...)
            ├─ live:    the `tool` frame's tool_completed `result`
            └─ reload:  the history row whose metadata.tool_name is viewcard_tool
               └─ messaging.js:renderToolCall → ViewCards.slotMarkup(part)
-                 parses the result, registers the card, emits an empty .card-slot
+                 parses the result, registers the card, emits an empty <card-slot>
                  └─ cards.js:syncViewcards builds the card and places it
 ```
 

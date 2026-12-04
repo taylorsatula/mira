@@ -831,9 +831,10 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
 }
 
 /* Cards (cards.js). One card per successful viewcard_tool result: in the lane
-   above on a wide screen, in the .card-slot inside its tool call on a narrow
-   one. The chrome below reads only tokens, so it follows dusk. */
-.viewcard {
+   above on a wide screen, in the <card-slot> inside its tool call on a narrow
+   one. The chrome below reads only tokens, so it follows dusk. cards.js drops
+   .viewcard-entering after the first run, so a card it moves does not replay. */
+.viewcard-entering {
   animation: card-in var(--motion-enter) ease-out;
 }
 
@@ -1167,21 +1168,24 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
 
 /* A narrow screen's cards sit in the tool call that produced them, and the
    reply holding one takes the thread's full width so the card is not
-   squeezed by the bubble's measure. */
-.inline-history-assistant:has(.card-slot > .viewcard) {
+   squeezed by the bubble's measure. The bubble's embossed text-shadow
+   inherits, through the shadow boundary too, so the slot stops it. */
+.inline-history-assistant:has(card-slot > .viewcard) {
   width: 100%;
   max-width: 100%;
 }
 
-.card-slot {
+card-slot {
+  display: block;
   padding: 0 var(--space-2) var(--space-2);
+  text-shadow: none;
 }
 
-.card-slot:empty {
+card-slot:empty {
   display: none;
 }
 
-.card-slot .viewcard {
+card-slot .viewcard {
   margin-bottom: 0;
 }
 
