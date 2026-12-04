@@ -43,4 +43,4 @@ Every run lands in the results ledger. The results feed shows the five newest pe
 
 ## Failure semantics
 
-A run that fails, times out, or hits its iteration cap records a failed ledger row and counts toward auto-pause. A brief whose gate never reports leaves the brief armed with a failure count and never dispatches. A brief that fires but whose agent is paused, missing, or already running records the skip reason on the brief — read it with `heartbeat_tool list` before assuming the agent ran.
+A run that fails, times out, or hits its iteration cap records a failed ledger row and counts toward auto-pause — except a run killed by a provider or transport outage, which is recorded without a strike. A brief whose gate never reports leaves the brief armed with a failure count and never dispatches. A brief that fires but whose agent is paused, missing, or already running records the skip reason on the brief — read it with `heartbeat_tool list` before assuming the agent ran.

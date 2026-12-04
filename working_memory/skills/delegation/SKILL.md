@@ -54,6 +54,6 @@ Some work recurs. When the same standing job comes up again and again — watch 
 - The agent keeps its own memory across runs (`agent:<name>`), so a watcher can compare against what it saw last time.
 - Run it on demand with `agent_tool run_now`, or on a cadence with a heartbeat brief whose `agent_id` names the agent — the gate evaluates the condition and the system dispatches the agent when it fires. The gate never runs the work itself.
 - Results land in the results feed (five most recent per agent, older ones archived, never deleted) and stay queryable with `agent_tool recall`.
-- `pause` silences an agent without forgetting it; `retire` ends it for good. Three consecutive failed runs auto-pause it — resume it deliberately, don't let it flap.
+- `pause` silences an agent without forgetting it; `retire` ends it for good. Three consecutive failed runs auto-pause it (a provider outage records the run without a strike) — resume it deliberately, don't let it flap.
 
 Create one when the user asks for recurring work or when you notice yourself re-briefing the same job. Do not create one for a single task — that is what the one-shot mechanisms above are for. The full dispatch protocol — binding a brief to an agent, min-interval behavior, failure semantics, recall — is the `dispatching-agents` skill.
