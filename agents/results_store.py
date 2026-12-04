@@ -4,7 +4,8 @@
 The SubagentResultsTrinket renders from it; collapse no longer destroys
 the only copy of a result. Rows age out of the default view after
 `ARCHIVE_AFTER_DAYS` days (or once seen and older than the window) but are
-never deleted; `recall` surfaces them forever.
+never deleted; `recall` surfaces them forever — a recalled row is pinned,
+so the sweep never re-archives it.
 
 Encrypted columns go through the manager's encrypting accessors
 (`db.insert` / `db._decrypt_dict`), never raw SQL — a raw write puts
@@ -33,7 +34,8 @@ _DDL = """
     encrypted__payload TEXT,
     created_at TEXT NOT NULL,
     seen_at TEXT,
-    archived_at TEXT
+    archived_at TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0
 """
 _INDEX_AGENT = "CREATE INDEX IF NOT EXISTS idx_agent_results_agent ON agent_results(agent, created_at)"
 _INDEX_ACTIVE = "CREATE INDEX IF NOT EXISTS idx_agent_results_active ON agent_results(seen_at, archived_at, created_at)"
@@ -41,6 +43,12 @@ _INDEX_ACTIVE = "CREATE INDEX IF NOT EXISTS idx_agent_results_active ON agent_re
 
 def ensure_results_table(db) -> None:
     db.create_table("agent_results", _DDL)
+    # CREATE TABLE IF NOT EXISTS never alters an existing file; files created
+    # before the pinned column existed get it here (migration step 6 covers
+    # files that predate the branch).
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(agent_results)")}
+    if "pinned" not in columns:
+        db.execute("ALTER TABLE agent_results ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
     db.execute(_INDEX_AGENT)
     db.execute(_INDEX_ACTIVE)
 
@@ -90,7 +98,7 @@ def maybe_archive_sweep(db, *, force: bool = False) -> int:
     cutoff = format_utc_iso(utc_now() - timedelta(days=ARCHIVE_AFTER_DAYS))
     rows = db.execute(
         "SELECT run_id FROM agent_results "
-        "WHERE archived_at IS NULL "
+        "WHERE archived_at IS NULL AND pinned = 0 "
         "  AND (created_at < :cutoff OR (seen_at IS NOT NULL AND seen_at < :cutoff))",
         {"cutoff": cutoff},
     )
@@ -212,8 +220,10 @@ def archive_by_task_id(db, task_id: str) -> int:
 
 
 def unarchive(db, run_id: str) -> bool:
-    """Clear archived_at so the row returns to the default view.
+    """Clear archived_at and pin the row so the sweep never re-archives it.
 
+    A recalled row is older than the retention window by definition, so
+    without the pin the next sweep would archive it straight back.
     Returns True when the row exists (whether or not it was archived).
     """
     ensure_results_table(db)
@@ -221,7 +231,7 @@ def unarchive(db, run_id: str) -> bool:
     if row is None:
         return False
     db.execute(
-        "UPDATE agent_results SET archived_at = NULL WHERE run_id = :r",
+        "UPDATE agent_results SET archived_at = NULL, pinned = 1 WHERE run_id = :r",
         {"r": run_id},
     )
     return True

@@ -234,7 +234,8 @@ def _agents_and_briefs_columns(ctx: UserdataStepContext) -> None:
             encrypted__payload TEXT,
             created_at TEXT NOT NULL,
             seen_at TEXT,
-            archived_at TEXT
+            archived_at TEXT,
+            pinned INTEGER NOT NULL DEFAULT 0
         )
         """
     )
