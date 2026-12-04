@@ -140,9 +140,11 @@ EOF
         # Ensure role-id and secret-id files exist
         if [ ! -f /opt/vault/role-id.txt ]; then
             vault read -field=role_id auth/approle/role/mira/role-id > /opt/vault/role-id.txt
+            chmod 600 /opt/vault/role-id.txt
         fi
         if [ ! -f /opt/vault/secret-id.txt ]; then
             vault write -field=secret_id -f auth/approle/role/mira/secret-id > /opt/vault/secret-id.txt
+            chmod 600 /opt/vault/secret-id.txt
         fi
 
         return 0
@@ -188,7 +190,9 @@ EOF
 
     # Extract credentials
     vault read -field=role_id auth/approle/role/mira/role-id > /opt/vault/role-id.txt
+    chmod 600 /opt/vault/role-id.txt
     vault write -field=secret_id -f auth/approle/role/mira/secret-id > /opt/vault/secret-id.txt
+    chmod 600 /opt/vault/secret-id.txt
 }
 
 # Vault helper: Store secret only if it doesn't exist
