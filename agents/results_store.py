@@ -219,6 +219,21 @@ def archive_by_task_id(db, task_id: str) -> int:
     return len(ids)
 
 
+def unarchived_agent_for_task(db, task_id: str) -> str | None:
+    """Agent key of the newest unarchived row for a work-item id.
+
+    None when the ledger holds no live row for the task. The dismiss path
+    uses it to find the agent_type a terminal result was published under.
+    """
+    ensure_results_table(db)
+    row = db.fetchone(
+        "SELECT agent FROM agent_results WHERE task_id = :t AND archived_at IS NULL "
+        "ORDER BY created_at DESC LIMIT 1",
+        {"t": task_id},
+    )
+    return row["agent"] if row else None
+
+
 def unarchive(db, run_id: str) -> bool:
     """Clear archived_at and pin the row so the sweep never re-archives it.
 
