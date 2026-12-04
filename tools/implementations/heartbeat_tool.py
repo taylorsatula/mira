@@ -832,6 +832,10 @@ def apply_run_failure(brief_ids: List[str], failure_note: str) -> List[Dict[str,
     Called by the HeartbeatAgent's on_completion with every carried brief
     that received no valid report. Backoff is interval * 2^failures; at
     max_failures the brief goes failed_permanently with an exit note.
+    Every arm also overwrites last_outcome with 'failed': this runs before
+    dispatch_fired_briefs, and a previous run's 'fired' verdict left in
+    place next to the new last_wake_at would read as fired-this-run and
+    re-dispatch the brief's agent.
     """
     from config.config_manager import config
     from utils.user_context import get_current_user_id
@@ -856,7 +860,8 @@ def apply_run_failure(brief_ids: List[str], failure_note: str) -> List[Dict[str,
             db.execute(
                 "UPDATE briefs SET state = 'failed_permanently', "
                 "encrypted__last_result = :note, consecutive_failures = :cf, "
-                "last_wake_at = :now, updated_at = :now WHERE id = :id",
+                "last_wake_at = :now, updated_at = :now, last_outcome = 'failed' "
+                "WHERE id = :id",
                 {
                     "note": _encrypt_field(f"{failure_note} (gave up after {failures} consecutive failed runs)"),
                     "cf": failures,
@@ -872,7 +877,7 @@ def apply_run_failure(brief_ids: List[str], failure_note: str) -> List[Dict[str,
             db.execute(
                 "UPDATE briefs SET encrypted__last_result = :note, "
                 "consecutive_failures = :cf, next_wake_at = :nw, last_wake_at = :now, "
-                "updated_at = :now WHERE id = :id",
+                "updated_at = :now, last_outcome = 'failed' WHERE id = :id",
                 {
                     "note": _encrypt_field(failure_note),
                     "cf": failures,
@@ -888,7 +893,7 @@ def apply_run_failure(brief_ids: List[str], failure_note: str) -> List[Dict[str,
             db.execute(
                 "UPDATE briefs SET encrypted__last_result = :note, "
                 "consecutive_failures = :cf, next_wake_at = :nw, last_wake_at = :now, "
-                "updated_at = :now WHERE id = :id",
+                "updated_at = :now, last_outcome = 'failed' WHERE id = :id",
                 {
                     "note": _encrypt_field(failure_note),
                     "cf": failures,
