@@ -45,8 +45,9 @@ $$;
 -- which the non-idempotent old path inflated whenever extraction re-ran on a
 -- memory; from here it is the junction COUNT over non-archived memories. Resync
 -- once so entities with no archive/merge traffic do not carry the inflation
--- forward. The predicate mirrors lt_memory/db_access.py:_recount_entity_link_counts,
--- minus its updated_at bump — the step lint forbids reading the clock.
+-- forward. The predicate mirrors lt_memory/db_access.py:_recount_entity_link_counts;
+-- the runtime twin's explicit updated_at bump is supplied here by the
+-- entities_updated_at trigger, so the step itself never reads the clock.
 UPDATE entities
 SET link_count = (
     SELECT COUNT(*)
