@@ -12,7 +12,7 @@ The contract between the two halves lives in `PeanutGalleryModel` (what an
 observation is made of, how a verdict is read) and `PeanutGalleryTrinket` (how a
 record is stored and rendered). This service only orchestrates: snapshot the
 continuum at trigger time, read the standing record at pass start, run the
-model, publish one `observe` update stamped with the segment's flush epoch so a
+model, publish one `observe` update stamped with the user's flush epoch so a
 pass that outlived a collapse is dropped instead of resurrecting the flushed
 record. Every pass re-decides the steering — an absent steering in the result
 clears the previous one.
@@ -39,7 +39,7 @@ class PeanutGalleryService:
     Orchestrates the Peanut Gallery standing-record observer.
 
     Every N segment turns, asynchronously:
-    1. Captures the turn-completed continuum snapshot and the segment's flush epoch
+    1. Captures the turn-completed continuum snapshot and the user's flush epoch
     2. Runs PeanutGalleryModel evaluation against the standing record as of pass start
     3. Applies the result into the standing record and (rarely) steering
 
