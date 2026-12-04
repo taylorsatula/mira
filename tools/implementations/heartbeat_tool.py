@@ -106,21 +106,28 @@ def _ensure_briefs_columns(db) -> None:
         db.execute("ALTER TABLE briefs ADD COLUMN last_outcome TEXT")
 
 
+_FERNET_TOKEN_PREFIX = "gAAAAA"
+
+
 def _decrypt_field(value):
     """Decrypt an encrypted__ column value read via raw SQL.
 
     Rows written before the write path encrypted consistently hold
     plaintext in these columns; those read back as-is. Fernet tokens
-    always start with 'gAAAAA', so the fallback is unambiguous in practice.
+    always start with 'gAAAAA': a token-shaped value whose decryption
+    fails (wrong key, lost user contextvar) raises rather than returning
+    ciphertext as if it were legacy plaintext.
     """
     if value is None:
         return None
-    try:
-        from utils.userdata_manager import get_user_data_manager
-        from utils.user_context import get_current_user_id
+    from utils.userdata_manager import get_user_data_manager
+    from utils.user_context import get_current_user_id
 
+    try:
         return get_user_data_manager(get_current_user_id())._decrypt_value(value)
     except Exception:
+        if isinstance(value, str) and value.startswith(_FERNET_TOKEN_PREFIX):
+            raise
         return value
 
 
