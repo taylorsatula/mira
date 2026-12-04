@@ -991,6 +991,17 @@ function appendToolCall(part) {
 	return el;
 }
 
+// Replace a tool card in the thread with a fresh render of its part. The new
+// node is taken from the holder before it moves: once replaceWith has moved
+// it, the holder is empty, and reading it again stores null as the handle.
+function rerenderToolCall(part) {
+	const holder = document.createElement('div');
+	holder.innerHTML = renderToolCall(part);
+	const fresh = holder.firstElementChild;
+	part.el.replaceWith(fresh);
+	part.el = fresh;
+}
+
 function appendDisplayText(text) {
 	if (!text) return;
 	streamingState.buffer += text;
@@ -1140,12 +1151,7 @@ function handleTurnFrame(frame) {
 					|| streamingState.toolCalls.get(frame.tool_id);
 				if (part) {
 					part.input = frame.summary;
-					if (part.el && part.el.isConnected) {
-						const holder = document.createElement('div');
-						holder.innerHTML = renderToolCall(part);
-						part.el.replaceWith(holder.firstElementChild);
-						part.el = holder.firstElementChild;
-					}
+					if (part.el && part.el.isConnected) rerenderToolCall(part);
 				}
 				break;
 			}
@@ -1165,10 +1171,7 @@ function handleTurnFrame(frame) {
 				// stale "ok" while the tool was still running.
 				if (part.el && part.el.isConnected) {
 					const stick = isNearBottom();
-					const holder = document.createElement('div');
-					holder.innerHTML = renderToolCall(part);
-					part.el.replaceWith(holder.firstElementChild);
-					part.el = holder.firstElementChild;
+					rerenderToolCall(part);
 					// A viewcard result places its card now rather than on the
 					// observer's microtask, so the follow below measures it.
 					window.ViewCards.sync();
