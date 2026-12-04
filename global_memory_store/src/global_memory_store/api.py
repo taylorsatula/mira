@@ -50,6 +50,9 @@ def create_app(config: Config, store: Store, api_key: str | None, token: str) ->
             raise HTTPException(status_code=401, detail="unauthorized")
 
     def probe_vector() -> list[float]:
+        # FALSIFICATION-HOOK: cached for the process lifetime, so an instance's
+        # boot agreement check stops witnessing the provider's current weights —
+        # a swap under the same model name keeps passing until this store restarts.
         if app.state.probe_vector is None:
             app.state.probe_vector = embed_documents([PROBE_TEXT], config.embedding, api_key)[0].tolist()
         return app.state.probe_vector
