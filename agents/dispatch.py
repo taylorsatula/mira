@@ -129,6 +129,9 @@ def dispatch_fired_briefs(
     A brief counts as fired-this-run when its row shows last_outcome
     'fired' and last_wake_at differs from the dispatch stamp the trigger
     wrote (a report overwrites the stamp; an unreported brief keeps it).
+    A fired report leaves the brief 'armed' (scheduled re-arm) or 'done'
+    (one-off); any other state means the brief moved on while the gate run
+    was in flight (e.g. cancelled) and is skipped with a note.
     """
     from utils.userdata_manager import get_user_data_manager
     from utils.user_context import get_current_user_id
@@ -142,7 +145,7 @@ def dispatch_fired_briefs(
         brief_id = brief.get("id")
         stamp = brief.get("dispatch_stamp")
         row = db.fetchone(
-            "SELECT last_outcome, last_wake_at FROM briefs WHERE id = :id",
+            "SELECT last_outcome, last_wake_at, state FROM briefs WHERE id = :id",
             {"id": brief_id},
         )
         if row is None:
@@ -151,6 +154,18 @@ def dispatch_fired_briefs(
             continue
         if stamp and row.get("last_wake_at") == stamp:
             # Reported in an earlier run; not this one.
+            continue
+        state = row.get("state")
+        if state not in ("armed", "done"):
+            note = f"dispatch skipped: brief is {state}"
+            logger.info("brief %s: %s", brief_id, note)
+            try:
+                from tools.implementations.heartbeat_tool import append_brief_note
+
+                append_brief_note(db, brief_id, note)
+            except Exception:
+                logger.exception("brief %s: failed to append skip note", brief_id)
+            outcomes.append({"dispatched": False, "reason": f"brief_{state}"})
             continue
         outcomes.append(
             dispatch_brief_agent(
