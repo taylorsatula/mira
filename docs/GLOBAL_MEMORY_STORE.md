@@ -122,7 +122,8 @@ Instances pick up the deletion at their next restart. To find an id, list memori
 - There is no per-user opt-out. Any user whose segments are extracted contributes.
 - `contributor_user_id` is asserted by the instance under a shared token. It supports cleanup by an operator and proves nothing.
 - Two people with the same name are not told apart.
-- A user's MIRA cannot edit, link, merge, or archive a global memory.
+- A user's MIRA cannot edit, link, merge, or archive a global memory. Its `memory_tool` operations resolve an id against that user's own memories only, so a mutation aimed at a global id answers "not found" rather than explaining that the row is shared and read-only.
+- During the rollout window the same fact can surface twice in one prompt. A candidate the extraction model marks global is exempted from dedup against the speaker's own memories, so a fact that instance already stored personally can also be written to the store; both rows then match at retrieval, one as personal and one as global, until the personal row is archived or merged.
 - The boot pull holds the whole set in memory, and the store's duplicate check is a sequential scan. Revisit either when a measured boot time or write latency says so.
 - The store's encoder is a second implementation of the instance's document-side encoder. Agreement is checked at each instance boot and nowhere else. A change to the instance's embedding model or normalization has to be made in the store as well.
 - A global memory's text is wrapped as untrusted external content wherever it enters another user's model context: the surfaced-memories prompt section, the subcortical retention block, and `memory_tool` search results. Screening on write — judging submitted text for manipulation attempts before it is stored — is deferred and not implemented, so a global memory is stored exactly as the extraction model wrote it and the wrap at the reading user's boundary is the only defense against it.
