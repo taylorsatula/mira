@@ -26,7 +26,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Iterator, List, Set, TypedDict, TYPE_CHECKING
+from typing import Annotated, Iterator, List, NotRequired, Set, TypedDict, TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from cns.core.message import Message
 from utils.tag_parser import format_memory_id, TagParser
 from utils.timezone_utils import utc_now
+from utils.untrusted_content import wrap_untrusted
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ class SurfacedMemory(TypedDict):
     id: str  # Full UUID string
     text: str
     importance_score: float  # 0.0-1.0
+    source: NotRequired[str]  # 'personal' or 'global'; absent on the demonstration rows
 
 
 class SubcorticalAnalysis(BaseModel):
@@ -619,10 +621,19 @@ class SubcorticalLayer:
             if len(words) > max_passage_words:
                 text = " ".join(words[:max_passage_words]) + "..."
 
+            # A global row was written by another user on another instance: at
+            # this user's boundary its text is external content, so it crosses
+            # the wrap (which escapes markup itself) instead of the bare escape.
+            rendered = (
+                wrap_untrusted(text, 'global_memory_shared')
+                if memory.get('source') == 'global'
+                else html.escape(text, quote=False)
+            )
+
             if text and formatted_id:
-                lines.append(f"{formatted_id} [{dots}] - {html.escape(text, quote=False)}")
+                lines.append(f"{formatted_id} [{dots}] - {rendered}")
             elif text:
-                lines.append(f"[{dots}] - {html.escape(text, quote=False)}")
+                lines.append(f"[{dots}] - {rendered}")
 
         return "\n".join(lines)
 

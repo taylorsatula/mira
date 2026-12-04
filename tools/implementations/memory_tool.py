@@ -46,6 +46,7 @@ from lt_memory.models import Memory, MemoryLink, TraversalResult, VALID_RELATION
 from utils.database_session_manager import get_shared_session_manager
 from utils.timezone_utils import utc_now, format_utc_iso
 from utils.tag_parser import format_memory_id, parse_memory_id
+from utils.untrusted_content import wrap_untrusted
 from utils.user_context import get_current_segment_id
 
 
@@ -524,11 +525,20 @@ class MemoryTool(Tool):
 
     def _format_memory_for_output(self, memory) -> Dict[str, Any]:
         """Format a Memory model for API output."""
+        source = getattr(memory, 'source', 'personal')
+        # A global row was written by another user on another instance: at this
+        # user's boundary its text is external content, so it crosses the wrap
+        # (which escapes markup itself) rather than reaching the tool result raw.
+        text = (
+            wrap_untrusted(memory.text, 'global_memory_shared')
+            if source == 'global'
+            else memory.text
+        )
         result = {
             "memory_id": format_memory_id(str(memory.id)),
             "full_uuid": str(memory.id),
-            "source": getattr(memory, 'source', 'personal'),
-            "text": memory.text,
+            "source": source,
+            "text": text,
             "importance_score": round(memory.importance_score, 3),
             "similarity_score": round(memory.similarity_score, 3) if memory.similarity_score else None,
             "created_at": format_utc_iso(memory.created_at),
