@@ -452,8 +452,30 @@ class SubagentTool(Tool):
 
     # dismiss
 
+    def _type_dismissable(self, agent_type: str | None) -> bool:
+        """Whether dismiss may target this agent_type's entries/results.
+
+        Built-in types read their SUBAGENT_SPECS row. Templated agents
+        ('agent:<name>') have no SUBAGENT_SPECS row — their spawn spec is
+        factory-built from the definition row, which is the policy source.
+        A ledger row whose definition is gone is still dismissable: an
+        orphan must stay archivable.
+        """
+        spec = SUBAGENT_SPECS.get(agent_type)
+        if spec is not None:
+            return spec.dismissable
+        if agent_type and agent_type.startswith("agent:"):
+            from agents.definitions import get_definition
+            from agents.implementations.templated_agent import definition_spec
+
+            definition = get_definition(self.db, agent_type.split(":", 1)[1])
+            if definition is None:
+                return True
+            return definition_spec(definition).dismissable
+        return False
+
     def _op_dismiss(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        from agents.specs import SUBAGENT_SPECS
+        from agents.results_store import unarchived_agent_for_task
         from agents.spawn import publish_result
 
         task_id = params.get("task_id")
@@ -462,10 +484,10 @@ class SubagentTool(Tool):
 
         entry = self._active_result(task_id)
         entry_dismissed = False
+        ledger_archived = False
         if entry is not None:
             agent_type = entry.get("data", {}).get("agent_type")
-            spec = SUBAGENT_SPECS.get(agent_type)
-            if spec is None or not spec.dismissable:
+            if not self._type_dismissable(agent_type):
                 return {
                     "success": False,
                     "task_id": task_id,
@@ -476,6 +498,23 @@ class SubagentTool(Tool):
                 }
             publish_result(self.event_bus, agent_type, task_id, "dismissed", {})
             entry_dismissed = True
+        else:
+            # Terminal results are popped from active_results; the ledger is
+            # the only surface that still knows the task. The trinket's
+            # 'dismissed' handler archives the newest ledger row by task_id.
+            agent_type = unarchived_agent_for_task(self.db, task_id)
+            if agent_type is not None:
+                if not self._type_dismissable(agent_type):
+                    return {
+                        "success": False,
+                        "task_id": task_id,
+                        "message": (
+                            f"Dismiss refused: {agent_type} results are not "
+                            "dismissable."
+                        ),
+                    }
+                publish_result(self.event_bus, agent_type, task_id, "dismissed", {})
+                ledger_archived = True
 
         rows_updated = self.db.update(
             'sidebar_activity',
@@ -485,19 +524,29 @@ class SubagentTool(Tool):
         )
         self._refresh_trinket()
 
-        if rows_updated == 0 and not entry_dismissed:
-            # The trinket removes only a present entry, so dismissing an
-            # absent/stale task_id must not report success.
+        if rows_updated == 0 and not entry_dismissed and not ledger_archived:
+            # Nothing — entry, ledger, or activity row — knew this task_id,
+            # so dismissing an absent/stale id must not report success.
             return {
                 "success": False,
                 "task_id": task_id,
                 "error": "not found",
             }
+        if ledger_archived:
+            # Truthful about scope: a persistent agent's task_id spans every
+            # run, and one dismiss archives one (the newest) result.
+            message = (
+                f"Archived the newest result from {agent_type} for task "
+                f"{task_id[:8]}; older results from this agent, if any, "
+                "remain in the feed."
+            )
+        else:
+            message = f"Result {task_id[:8]} dismissed."
         return {
             "success": True,
             "task_id": task_id,
             "action": "dismissed",
-            "message": f"Result {task_id[:8]} dismissed.",
+            "message": message,
         }
 
     # inspect

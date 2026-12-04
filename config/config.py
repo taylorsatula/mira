@@ -151,7 +151,8 @@ class SystemConfig(BaseModel):
     """System-level settings and feature flags."""
 
     subcortical_enabled: bool = Field(default=True, description="Enable the subcortical LLM memory-surfacing pass. When disabled, memory surfacing runs in lite mode: text-only BM25 retrieval plus graph traversal on the current message, with no embeddings, no vector search, and no LLM call.")
-    peanutgallery_enabled: bool = Field(default=True, description="Enable peanut gallery metacognitive observer")
+    peanutgallery_enabled: bool = Field(default=True, description="Enable peanut gallery standing session record and rare steering")
+    follow_up_enabled: bool = Field(default=True, description="Enable the follow-up nudge: one short, unprompted assistant message after a user goes quiet for two minutes following a completed turn. On by default; overridable via MIRA_FOLLOW_UP_ENABLED (strict 0/1)")
     persona_enabled: bool = Field(default=True, description="Enable Persona evaluation, refinement, and prompt injection")
     injection_screen_enabled: bool = Field(
         default=True,
@@ -160,6 +161,10 @@ class SystemConfig(BaseModel):
     mcp_enabled: bool = Field(
         default=False,
         description="Enable the MCP endpoint at /v1/mcp exposing one tool (check_in: a complete chat turn via the same path as POST /v1/api/chat). Disabled constructs nothing — the route is not mounted and the mcp SDK is never imported. Overridable via MIRA_MCP_ENABLED (strict 0/1)",
+    )
+    self_modification_enabled: bool = Field(
+        default=True,
+        description="Allow the bash tool to modify MIRA's own code tree without the guardrail-self-edit refusal: the guardrail's own source, the tools/ directories holding it, and this config directory become editable like the rest of the tracked tree. The refusal exists so a compromised or confused model cannot rewrite its own constraints; enabling this hands that power to the model. The operator's switch, not the model's. Takes effect on restart.",
     )
 
     log_level: str = Field(default="WARNING", description="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)")
@@ -269,7 +274,7 @@ class AuthConfig(BaseModel):
 class WorkerPoolsConfig(BaseModel):
     """Background executor thread-pool sizes."""
 
-    peanutgallery_workers: int = Field(default=1, ge=1, description="Peanut-gallery commentary executor workers")
+    peanutgallery_workers: int = Field(default=1, ge=1, description="Peanut-gallery observer executor workers; keep at 1 — parallel passes can read the record before an earlier pass appends its beats, so beats repeat or land out of order and an older pass can overwrite newer steering")
     orchestrator_encode_workers: int = Field(default=2, ge=1, description="Orchestrator dual-embedding encode executor workers")
     repulsion_rewriter_workers: int = Field(default=4, ge=1, description="Repulsion-rewrite executor workers")
 
@@ -331,10 +336,10 @@ class LatticeConfig(BaseModel):
 
     enabled: bool = Field(
         default=False,
-        description="Enable Lattice federation (cross-server pager messaging). Requires the optional lattice package; startup fails fast when enabled and unavailable"
+        description="Enable Lattice federation (cross-server pager messaging over lattice's v2 local API). Requires the optional lattice package (lattice/clients/python); startup fails fast when enabled and unavailable"
     )
-    service_url: str = Field(default="http://localhost:1113", description="URL of the Lattice discovery service")
-    timeout: int = Field(default=30, description="HTTP request timeout in seconds")
+    app_socket: str = Field(default="/run/lattice/app.sock", description="Path of latticed's application Unix socket")
+    service: str = Field(default="mira", description="Service name in latticed's [services] table; the service secret is read from Vault mira/services field lattice_service_secret")
 
 
 class SystemOneConfig(BaseModel):

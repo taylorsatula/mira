@@ -20,7 +20,7 @@ Codebase-specific terms, one sentence each. Each entry names the map or file tha
 ## Turn pipeline and auxiliary models
 
 - **Subcortical**: the auxiliary LLM stage that runs before the main model call, handling entity extraction, memory filtering, query expansion, and complexity classification (`config/prompts/AGENTS.md`).
-- **Peanut gallery (Tuning Fork)**: a metacognitive observer that emits at most one out-of-band concern or coaching signal (`config/prompts/AGENTS.md`).
+- **Peanut gallery**: a standing append-only session record with rare steering — the observer that extends the record every five turns and emits at most one directive when the session degrades (`config/prompts/AGENTS.md`).
 - **Trinket**: a per-user slot in the system prompt with one `variable_name`, updated by events (`working_memory/AGENTS.md`).
 - **Compose (`ComposeSystemPromptEvent`)**: the event round-trip in which trinkets build the system prompt before a turn runs (`cns/services/AGENTS.md`).
 - **Route (`primary`, `fast`, `batch`, `assessment`, `other`)**: a named LLM configuration row in `model_configs`; code calls routes by name and no route falls back to another (`clients/llm/AGENTS.md`).
@@ -47,7 +47,7 @@ Codebase-specific terms, one sentence each. Each entry names the map or file tha
 - **Lunaroute**: the default hosted LLM gateway the installer uses for chat, subcortical, and embedding routes (`deploy/AGENTS.md`).
 - **Sarcophagus**: a sealed dump of a running instance, restored onto a dev VM with `pg_restore` (`deploy/vm/AGENTS.md`).
 - **POST gate**: the check in `main.py` that rejects POST requests before the server binds, held closed until a deploy has real configuration (`deploy/vm/AGENTS.md`).
-- **Lattice**: the federation subsystem, mounted only when `config.lattice.enabled` is set (`clients/AGENTS.md`).
+- **Lattice**: the federation subsystem for cross-server pager messaging, enabled only when `config.lattice.enabled` is set; it talks to latticed over the local Unix socket, delivers through a pull-based inbox poller, and has no HTTP surface (`clients/AGENTS.md`, `cns/services/AGENTS.md`).
 - **Firehose**: a debug mode that writes every LLM API call to `firehose_output.json`, toggled by `SIGUSR1` (`main.py`).
 
 ## Verification

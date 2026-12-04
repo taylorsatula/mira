@@ -24,7 +24,7 @@ render_mira_cli() {
 #!/bin/sh
 # MIRA terminal chat client — written by deploy/lib/host_artifacts.sh
 # (install and every update). Talk to this instance from any directory:
-# `mira` (first run: mira --login --base-url http://localhost:1993 --chat).
+# `mira` (first run auto-configures the local install; remote: mira --login --base-url URL --chat).
 export PYTHONPATH="/opt/mira/app${PYTHONPATH:+:$PYTHONPATH}"
 # -P: `python3 -m` prepends the CURRENT DIRECTORY to sys.path ahead of
 # PYTHONPATH, so `mira` run from inside a mira checkout silently resolved
@@ -42,7 +42,22 @@ install_host_file() {
     if [ -f "$target" ] && cmp -s "$content" "$target"; then
         return 0
     fi
-    if [ -w "$(dirname "$target")" ] && { [ ! -e "$target" ] || [ -w "$target" ]; }; then
+    local dir
+    dir="$(dirname "$target")"
+    if [ ! -d "$dir" ]; then
+        # Stock Apple Silicon macOS has no /usr/local/bin, so the write
+        # target's parent may not exist. Create it instead of failing the
+        # install silently. Applies to every caller — today the only targets
+        # are the mira CLI wrapper and the systemd unit, both intended paths.
+        mkdir -p "$dir" 2>/dev/null || sudo mkdir -p "$dir" || return 1
+        # Pin the mode: under a restrictive umask (027/077) mkdir leaves the
+        # new directory 750/700 and the 755 wrapper inside it unreachable.
+        # ACCEPTED-RESIDUAL: pins only the leaf this call created — a
+        # pre-existing restrictive-mode directory, or a mkdir -p-created
+        # ancestor on a non-stock host, keeps its umask-derived mode.
+        chmod 755 "$dir" 2>/dev/null || sudo chmod 755 "$dir" || return 1
+    fi
+    if [ -w "$dir" ] && { [ ! -e "$target" ] || [ -w "$target" ]; }; then
         cp "$content" "$target" && chmod "$mode" "$target"
     else
         sudo cp "$content" "$target" && sudo chmod "$mode" "$target"

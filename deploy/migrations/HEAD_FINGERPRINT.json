@@ -47,6 +47,10 @@
    "memories.memories_importance_score_check": "CHECKimportance_score>=0ANDimportance_score<=1",
    "memories.memories_pkey": "PRIMARYKEYid",
    "memories.memories_user_id_fkey": "FOREIGNKEYuser_idREFERENCESusersidONDELETECASCADE",
+   "memory_entities.memory_entities_entity_id_fkey": "FOREIGNKEYentity_idREFERENCESentitiesidONDELETECASCADE",
+   "memory_entities.memory_entities_memory_id_fkey": "FOREIGNKEYmemory_idREFERENCESmemoriesidONDELETECASCADE",
+   "memory_entities.memory_entities_pkey": "PRIMARYKEYmemory_id,entity_id",
+   "memory_entities.memory_entities_user_id_fkey": "FOREIGNKEYuser_idREFERENCESusersidONDELETECASCADE",
    "messages.messages_continuum_id_user_id_fkey": "FOREIGNKEYcontinuum_id,user_idREFERENCEScontinuumsid,user_idONDELETECASCADE",
    "messages.messages_pkey": "PRIMARYKEYid",
    "messages.messages_role_check": "CHECKrole=ANYARRAY['user','assistant','tool']",
@@ -384,6 +388,22 @@
     "SELECT",
     "UPDATE"
    ],
+   "memory_entities mira_admin": [
+    "DELETE",
+    "INSERT",
+    "MAINTAIN",
+    "REFERENCES",
+    "SELECT",
+    "TRIGGER",
+    "TRUNCATE",
+    "UPDATE"
+   ],
+   "memory_entities mira_dbuser": [
+    "DELETE",
+    "INSERT",
+    "SELECT",
+    "UPDATE"
+   ],
    "messages mira_admin": [
     "DELETE",
     "INSERT",
@@ -574,6 +594,7 @@
    "idx_memories_search_vector": "CREATEINDEXidx_memories_search_vectorONpublic.memoriesUSINGginsearch_vector",
    "idx_memories_source_segment": "CREATEINDEXidx_memories_source_segmentONpublic.memoriesUSINGbtreesource_segment_idWHEREsource_segment_idISNOTNULL",
    "idx_memories_user": "CREATEINDEXidx_memories_userONpublic.memoriesUSINGbtreeuser_id",
+   "idx_memory_entities_entity": "CREATEINDEXidx_memory_entities_entityONpublic.memory_entitiesUSINGbtreeentity_id,memory_id",
    "idx_messages_active_segments": "CREATEINDEXidx_messages_active_segmentsONpublic.messagesUSINGbtreecontinuum_id,created_atWHEREmetadata->>'is_segment_boundary'='true'ANDmetadata->>'status'=ANYARRAY['active','paused']",
    "idx_messages_continuum_time": "CREATEINDEXidx_messages_continuum_timeONpublic.messagesUSINGbtreecontinuum_id,created_at",
    "idx_messages_live_segment_unique": "CREATEUNIQUEINDEXidx_messages_live_segment_uniqueONpublic.messagesUSINGbtreecontinuum_idWHEREmetadata->>'is_segment_boundary'='true'ANDmetadata->>'status'=ANYARRAY['active','paused']",
@@ -589,6 +610,7 @@
    "magic_links_pkey": "CREATEUNIQUEINDEXmagic_links_pkeyONpublic.magic_linksUSINGbtreeid",
    "magic_links_token_hash_key": "CREATEUNIQUEINDEXmagic_links_token_hash_keyONpublic.magic_linksUSINGbtreetoken_hash",
    "memories_pkey": "CREATEUNIQUEINDEXmemories_pkeyONpublic.memoriesUSINGbtreeid",
+   "memory_entities_pkey": "CREATEUNIQUEINDEXmemory_entities_pkeyONpublic.memory_entitiesUSINGbtreememory_id,entity_id",
    "messages_pkey": "CREATEUNIQUEINDEXmessages_pkeyONpublic.messagesUSINGbtreeid",
    "model_configs_pkey": "CREATEUNIQUEINDEXmodel_configs_pkeyONpublic.model_configsUSINGbtreename",
    "persona_revisions_id_user_id_key": "CREATEUNIQUEINDEXpersona_revisions_id_user_id_keyONpublic.persona_revisionsUSINGbtreeid,user_id",
@@ -692,6 +714,14 @@
     "user_id=NULLIFcurrent_setting'app.current_user_id',true,''"
    ],
    "memories.memories_user_policy": [
+    "*",
+    [
+     "mira_dbuser"
+    ],
+    "user_id=NULLIFcurrent_setting'app.current_user_id',true,''",
+    "user_id=NULLIFcurrent_setting'app.current_user_id',true,''"
+   ],
+   "memory_entities.memory_entities_user_policy": [
     "*",
     [
      "mira_dbuser"
@@ -1398,11 +1428,6 @@
       false,
       null
      ],
-     "entity_links": [
-      "jsonb",
-      true,
-      "'[]'"
-     ],
      "expires_at": [
       "timestamp with time zone",
       false,
@@ -1471,6 +1496,34 @@
      "updated_at": [
       "timestamp with time zone",
       false,
+      null
+     ],
+     "user_id": [
+      "uuid",
+      true,
+      null
+     ]
+    },
+    "row_security": [
+     true,
+     false
+    ]
+   },
+   "memory_entities": {
+    "columns": {
+     "created_at": [
+      "timestamp with time zone",
+      true,
+      "now"
+     ],
+     "entity_id": [
+      "uuid",
+      true,
+      null
+     ],
+     "memory_id": [
+      "uuid",
+      true,
       null
      ],
      "user_id": [
@@ -1962,5 +2015,5 @@
    "global_memories_runtime": "SELECTid,text,embedding,search_vector,importance_score,created_at,updated_at,happens_at,entity_links,inbound_links,outbound_links,is_archived,archived_atFROMglobal_memoriesWHEREcan_read_global_memories;"
   }
  },
- "fingerprint_sha256": "f55f1174ec80253381a3d64ae0790f31c42b3fba3aa9e4ac44197c9122eba4c9"
+ "fingerprint_sha256": "1702e83a3d9bd8e86c1906f57b989eb9bfed56b7ab1ea948594f654dda546e46"
 }

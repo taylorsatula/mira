@@ -29,7 +29,7 @@
 - `live_context_compaction_user.txt` — the newly compacted range. Open it when the compaction input format changes.
 - `subcortical_system.txt` — the per-turn retrieval filter. Open it before changing which memories and entities a turn sees.
 - `subcortical_user.txt` — the turn half of that pair.
-- `behavioral_primer.txt` — a rehearsal correction dialogue spliced into the session cache. Open it before editing its turns; its shape is a parser contract, see `## Rules`.
+- `behavioral_primer.txt` — rehearsal correction dialogue retained for optional session-cache injection, disabled by `cns/core/segment_cache_loader.py:BEHAVIORAL_PRIMER_ENABLED`. Open it before editing its turns; its shape is a parser contract, see `## Rules`.
 
 **User model: assess, synthesize, validate, revise**
 
@@ -59,13 +59,14 @@
 
 - `repulsion_rewriter_system.txt` — the register-conditional de-telling rewriter. Open it before changing what counts as assistant-shaped writing.
 - `repulsion_rewriter_user.txt` — the message pair plus the flagged tells.
-- `peanutgallery_system.txt` — the Tuning Fork observer contract. Open it before changing when MIRA is told to correct itself mid-conversation.
-- `peanutgallery_user.txt` — the history and execution trace it judges.
+- `peanutgallery_system.txt` — the standing-record observer contract. Open it before changing how the standing record is extended or when steering is authorized.
+- `peanutgallery_user.txt` — the standing record, the delta window, and the evidence ledger it judges.
 - `domaindoc_summary_system.txt` — the table-of-contents sentence contract; open it before changing what a section's index line says.
 - `domaindoc_summary_user.txt` — the section header and content it summarizes.
 - `background_job_notice_system.txt` — the one-call contract for the message MIRA writes when a background job finishes: no tools, no history, report the record and stop. Open it before changing what a finished job says to the user.
 - `tool_call_summary_system.txt` — the tool-card sentence contract for the browser's live tool cards. Open it before changing what a tool call's card says.
 - `tool_call_summary_user.txt` — the tool name and arguments it summarizes.
+- `follow_up_system.txt` — the two-minute quiet-nudge decision contract: what the check may say or must stay silent on, and the output shape. Open it before changing what a follow-up may claim.
 
 **Untrusted content**
 
@@ -86,6 +87,10 @@ Tier-1 questions — one file per name in `SCREEN_QUESTIONS`, and the name is al
 **Sidebar agent rubrics**
 
 - `agents/base_system.txt` — the sidebar loop contract; open it before changing what an agent tells itself about its own loop.
+- `agents/template_investigator.txt` — the investigator contract for user-authored agents (read-only, sources, verdict). Open it before changing what a research agent owes its reader.
+- `agents/template_implementer.txt` — the implementer contract (smallest change, verify, no unauthorized side effects). Open it before changing what an implementer may do unprompted.
+- `agents/template_watcher.txt` — the watcher contract (delta-only reports against the agent's own memory). Open it before changing what a watcher reports.
+- `agents/template_general.txt` — the general-purpose contract (minimal, catch-all, steered by the tophat). Open it before changing what an unconstrained agent owes its reader.
 - `agents/forage_system.txt` — the research protocol; open it before changing how a sidebar research agent is told to get past the first page of results.
 - `agents/heartbeat_agent_system.txt` — the brief gate: bail, check, or dispatch, one report per brief.
 - `agents/phoneafriend_system.txt` — the outside voice, whose completion summary is the only channel back to the caller.
@@ -102,7 +107,7 @@ Tier-1 questions — one file per name in `SCREEN_QUESTIONS`, and the name is al
 - Pending-entity edge: `pending_memory_entities_*` is loaded and its reply parsed in `cns/services/segment_collapse_handler.py`, which owns the pending_id echo keyed by identity. An output-shape change to that template and the parser move in the same commit. Counterpart: `cns/services/AGENTS.md`.
 - Subcortical edge: `subcortical_system.txt` carries no output format. The report is a tool call whose schema `SubcorticalAnalysis` generates in `cns/services/subcortical.py`, and the worked example the model imitates is code-built there too, so changing what the fast route must return edits that class and never this template. Counterpart: `cns/services/AGENTS.md`.
 - Sidebar rubrics: `load_agent_prompt` → `load_prompt("agents/<name>")`. A rubric loads at the agent's first prompt fetch, not at import, so a `py_compile`-clean agent can still carry a missing rubric. Counterpart: `agents/AGENTS.md`.
-- Gated edge — `config/prompts/agents/base_system.txt`: reached only when `BaseAgent.inherit_base_prompt` is left at its default `True`, and every concrete agent sets it `False`, so the file currently reaches no live prompt. A new agent leaving the default re-activates it; the loop contract it states is enforced by `agents/base.py` either way. Counterpart: `agents/AGENTS.md`.
+- Gated edge — `config/prompts/agents/base_system.txt`: reached when `BaseAgent.inherit_base_prompt` is left at its default `True`. `TemplatedAgent` (user-authored persistent agents) leaves it `True`; every other concrete agent sets it `False`. The loop contract it states is enforced by `agents/base.py` either way. Counterpart: `agents/AGENTS.md`.
 
 ## Rules
 

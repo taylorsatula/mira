@@ -238,17 +238,22 @@ class WorkingMemory:
         Clears in-memory state and Valkey cache for every StatefulTrinket,
         scoped to the current user. Also invalidates the portrait cache
         so re-synthesized portraits are picked up on next compose.
+
+        Held under _compose_lock: the flush must serialize against
+        _handle_update_trinket and compose, or a late trinket update can
+        interleave with the clear that is supposed to drop it.
         """
         user_id = get_current_user_id()
-        flushed = []
-        for name, trinket in self._trinkets.items():
-            if isinstance(trinket, StatefulTrinket):
-                trinket._clear_all_state()
-                trinket.clear_user_turn(user_id)
-                trinket._clear_from_valkey()
-                flushed.append(name)
+        with _compose_lock:
+            flushed = []
+            for name, trinket in self._trinkets.items():
+                if isinstance(trinket, StatefulTrinket):
+                    trinket._clear_all_state()
+                    trinket.clear_user_turn(user_id)
+                    trinket._clear_from_valkey()
+                    flushed.append(name)
 
-        self.invalidate_portrait(user_id)
+            self.invalidate_portrait(user_id)
 
         if flushed:
             logger.info(f"Flushed {len(flushed)} stateful trinkets on segment collapse: {', '.join(flushed)}")
