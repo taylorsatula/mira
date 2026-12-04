@@ -1314,9 +1314,12 @@ class LTMemoryDB:
         """
         Link memory to entity.
 
-        Inserts one junction row; a repeat call is a no-op. The entity's
-        link_count and last_linked_at move only on a real insert, so
-        re-linking the same memory cannot inflate the tally.
+        Inserts one junction row; a repeat call is a no-op. The insert
+        re-reads the memory row, so a memory_id outside the caller's RLS
+        visibility inserts nothing — the foreign key's RI check bypasses
+        RLS, and without the re-read a foreign memory would link. The
+        entity's link_count and last_linked_at move only on a real insert,
+        so re-linking the same memory cannot inflate the tally.
 
         Args:
             memory_id: Memory UUID
@@ -1329,7 +1332,9 @@ class LTMemoryDB:
             with session.transaction():
                 inserted = session.execute_update("""
                     INSERT INTO memory_entities (memory_id, entity_id, user_id)
-                    VALUES (%(memory_id)s, %(entity_id)s, %(user_id)s)
+                    SELECT %(memory_id)s, %(entity_id)s, %(user_id)s::uuid
+                    FROM memories
+                    WHERE id = %(memory_id)s
                     ON CONFLICT (memory_id, entity_id) DO NOTHING
                 """, {
                     'memory_id': memory_id,
