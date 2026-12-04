@@ -119,12 +119,6 @@ class PeanutGalleryTrinket(StatefulTrinket):
             # Coupled to the "epoch" key in PeanutGalleryService._apply_result.
             # Skip super() on a drop: the flush already cleared Valkey, and
             # re-rendering here would republish on the dead segment's event.
-            # ACCEPTED-RESIDUAL: _flush_stateful_trinkets runs without
-            # _compose_lock, so a collapse landing between this check and the
-            # append below — or between the append and super()'s Valkey
-            # persist, which the next compose self-heals — is still possible:
-            # a microsecond window replacing the minutes-scale in-flight-pass
-            # window the epoch closes.
             if context.get('epoch') != self.get_flush_epoch():
                 logger.info(
                     "Dropping observation from a collapsed segment "
