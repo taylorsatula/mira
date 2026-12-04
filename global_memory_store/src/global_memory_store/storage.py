@@ -35,7 +35,7 @@ _POOL_TIMEOUT_SECONDS = 10.0
 
 _WS_RUN = re.compile(r"\s+")
 
-_MEMORY_COLUMNS = "id, seq, text, embedding, happens_at, created_at"
+_MEMORY_COLUMNS = "id, seq, text, embedding, happens_at, created_at, contributor_user_id"
 
 
 class StoreError(RuntimeError):
@@ -64,6 +64,10 @@ def _row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         "embedding": vector,
         "happens_at": row["happens_at"].isoformat() if row["happens_at"] else None,
         "created_at": row["created_at"].isoformat(),
+        # str() rather than the UUID psycopg returns: this dict is the JSON body
+        # of both the list and the add route, and the operator's cleanup path
+        # (list memories, then DELETE by id) attributes a row by this field.
+        "contributor_user_id": str(row["contributor_user_id"]),
     }
 
 
