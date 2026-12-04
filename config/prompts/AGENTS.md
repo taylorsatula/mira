@@ -28,7 +28,7 @@
 - `live_context_compaction_user.txt` — the newly compacted range. Open it when the compaction input format changes.
 - `subcortical_system.txt` — the per-turn retrieval filter. Open it before changing which memories and entities a turn sees.
 - `subcortical_user.txt` — the turn half of that pair.
-- `behavioral_primer.txt` — a rehearsal correction dialogue spliced into the session cache. Open it before editing its turns; its shape is a parser contract, see `## Rules`.
+- `behavioral_primer.txt` — rehearsal correction dialogue retained for optional session-cache injection, disabled by `cns/core/segment_cache_loader.py:BEHAVIORAL_PRIMER_ENABLED`. Open it before editing its turns; its shape is a parser contract, see `## Rules`.
 
 **User model: assess, synthesize, validate, revise**
 
@@ -65,6 +65,7 @@
 - `background_job_notice_system.txt` — the one-call contract for the message MIRA writes when a background job finishes: no tools, no history, report the record and stop. Open it before changing what a finished job says to the user.
 - `tool_call_summary_system.txt` — the tool-card sentence contract for the browser's live tool cards. Open it before changing what a tool call's card says.
 - `tool_call_summary_user.txt` — the tool name and arguments it summarizes.
+- `follow_up_system.txt` — the two-minute quiet-nudge decision contract: what the check may say or must stay silent on, and the output shape. Open it before changing what a follow-up may claim.
 
 **Untrusted content**
 

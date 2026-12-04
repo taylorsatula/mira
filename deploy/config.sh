@@ -50,6 +50,8 @@ STATUS_USER_NAME=""
 STATUS_TIMEZONE=""
 STATUS_PLAYWRIGHT=""
 STATUS_SYSTEMD=""
+STATUS_REMOTE_GATE=""
+STATUS_TAILSCALE=""
 STATUS_MIRA_SERVICE=""
 LUNAROUTE_MODE=""                    # yes when the LunaRoute shortcut prefilled the hosted stack
 
@@ -786,6 +788,51 @@ elif [ "$OS" = "macos" ]; then
     fi
 fi
 
+# Remote access gate (optional): one shared secret required from any peer that
+# is not loopback — browsers, PWAs, and API clients connecting over e.g.
+# Tailscale. Local access is unaffected. The secret is written to Vault
+# (secret/mira/gate) by finalize.sh and copied into the credential dump.
+echo -e "${BOLD}${BLUE}11. Remote Access Gate${RESET} ${DIM}(recommended — takes 5 seconds, off by default)${RESET}"
+echo -e "${DIM}    If you ever want to open MIRA from your phone or another device (e.g. over${RESET}"
+echo -e "${DIM}    Tailscale), this is the one thing standing between that and full access for${RESET}"
+echo -e "${DIM}    anyone who can reach the port. One shared secret, checked only for connections${RESET}"
+echo -e "${DIM}    from outside this machine — local use is never affected. Easy to turn on now${RESET}"
+echo -e "${DIM}    or later (one command + a restart). If you might use your phone someday, press y.${RESET}"
+read -p "$(echo -e ${CYAN}Require a secret for remote access?${RESET}) (y/n, default=n): " REMOTE_GATE_INPUT
+if [ -z "$REMOTE_GATE_INPUT" ]; then
+    REMOTE_GATE_INPUT="n"
+fi
+if [[ "$REMOTE_GATE_INPUT" =~ ^[Yy](es)?$ ]]; then
+    CONFIG_REMOTE_GATE="yes"
+    STATUS_REMOTE_GATE="${CHECKMARK} Enabled (secret written to Vault)"
+else
+    CONFIG_REMOTE_GATE="no"
+    STATUS_REMOTE_GATE="${DIM}Skipped${RESET}"
+fi
+
+# Phone access over Tailscale (optional): installs Tailscale on this machine,
+# signs it into the user's tailnet (they open a login link), and serves MIRA
+# at https://<machine>.<tailnet>.ts.net with the gate in front. Implies the
+# gate: without it, anyone on the tailnet gets full single-user access.
+echo -e "${BOLD}${BLUE}12. Phone Access (Tailscale)${RESET} ${DIM}(optional — reach MIRA from your phone anywhere)${RESET}"
+echo -e "${DIM}    Installs Tailscale on this machine, signs it into your tailnet (you open a${RESET}"
+echo -e "${DIM}    login link), and serves MIRA at https://<machine>.<tailnet>.ts.net. Your${RESET}"
+echo -e "${DIM}    phone needs the free Tailscale app, signed into the same account.${RESET}"
+echo -e "${DIM}    Requires the remote gate above — it is what keeps the tailnet honest.${RESET}"
+read -p "$(echo -e ${CYAN}Set up phone access now?${RESET}) (y/n, default=n): " PHONE_INPUT
+if [[ "$PHONE_INPUT" =~ ^[Yy](es)?$ ]]; then
+    CONFIG_TAILSCALE="yes"
+    STATUS_TAILSCALE="${CHECKMARK} Will be set up during install"
+    if [ "$CONFIG_REMOTE_GATE" != "yes" ]; then
+        CONFIG_REMOTE_GATE="yes"
+        STATUS_REMOTE_GATE="${CHECKMARK} Enabled (required for phone access)"
+        echo -e "${DIM}    Remote gate turned on — phone access without it would expose MIRA to the whole tailnet.${RESET}"
+    fi
+else
+    CONFIG_TAILSCALE="no"
+    STATUS_TAILSCALE="${DIM}Skipped${RESET}"
+fi
+
 fi
 
 # Timezone resolution: an empty CONFIG_TIMEZONE (yml "" or interview Enter)
@@ -832,6 +879,8 @@ echo -e "  DB Password:     ${STATUS_DB_PASSWORD}"
 echo -e "  Your Name:       ${STATUS_USER_NAME}"
 echo -e "  Timezone:        ${STATUS_TIMEZONE}"
 echo -e "  Playwright:      ${STATUS_PLAYWRIGHT}"
+echo -e "  Remote Gate:     ${STATUS_REMOTE_GATE}"
+echo -e "  Phone Access:    ${STATUS_TAILSCALE}"
 # The label names the supervisor that actually exists: systemd is Linux-only,
 # so macOS gets the honest word for the same thing (the LaunchAgent).
 if [ "$OS" = "macos" ]; then
