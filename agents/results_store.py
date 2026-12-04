@@ -42,13 +42,10 @@ _INDEX_ACTIVE = "CREATE INDEX IF NOT EXISTS idx_agent_results_active ON agent_re
 
 
 def ensure_results_table(db) -> None:
+    # The agent_results schema is unreleased: column changes edit _DDL (and
+    # migration step 6) in place, and pre-release scratch files are recreated,
+    # not migrated — a file with a stale shape fails loud on first use.
     db.create_table("agent_results", _DDL)
-    # CREATE TABLE IF NOT EXISTS never alters an existing file; files created
-    # before the pinned column existed get it here (migration step 6 covers
-    # files that predate the branch).
-    columns = {row["name"] for row in db.execute("PRAGMA table_info(agent_results)")}
-    if "pinned" not in columns:
-        db.execute("ALTER TABLE agent_results ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
     db.execute(_INDEX_AGENT)
     db.execute(_INDEX_ACTIVE)
 
