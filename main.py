@@ -34,6 +34,7 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -342,10 +343,6 @@ async def lifespan(app: FastAPI):
     from cns.services.federation_poller import stop_federation_inbox_poller
     stop_federation_inbox_poller()
     scheduler_service.stop()
-
-    from cns.api.websocket_chat import close_all_connections
-    await close_all_connections()
-    logger.info("WebSocket connections closed")
     
     if orchestrator.event_bus:
         orchestrator.event_bus.shutdown()
@@ -619,6 +616,50 @@ def create_app() -> FastAPI:
     return app
 
 
+
+async def _serve(app: FastAPI, hypercorn_config) -> None:
+    """Serve under Hypercorn, stopping chat turns and closing chat WebSockets before Hypercorn waits on connections.
+
+    Hypercorn's shutdown awaits `Server.wait_closed()`, which returns only after
+    every open connection has ended, and runs the lifespan shutdown after that. A
+    chat socket ends only when this side closes it, so the close happens in the
+    shutdown trigger: left to the lifespan, one connected client keeps the process
+    alive and not listening — a supervisor stop ends in SIGKILL, and a
+    `restart_mira` restart never exits while a tab stays open. HTTP chat turns
+    in flight are stopped first for the same reason: their worker threads keep
+    the process alive until they finish. Passing a
+    shutdown_trigger turns off Hypercorn's own signal handlers, so SIGINT and
+    SIGTERM (the signal `utils/self_restart.py` sends) are installed here.
+    """
+    import hypercorn.asyncio
+    from cns.api.chat import cancel_in_flight_turns
+    from cns.api.websocket_chat import close_all_connections
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+
+    async def shutdown_trigger() -> None:
+        await stop.wait()
+        stopped = cancel_in_flight_turns()
+        if stopped:
+            logger.warning("Shutdown stopped %d HTTP chat turn(s) in flight; each keeps its partial reply", stopped)
+        logger.info("Shutdown signal received; closing WebSocket connections")
+        try:
+            await close_all_connections()
+        except Exception:
+            logger.error(
+                "Closing WebSocket connections failed; shutdown continues, and a "
+                "client still connected holds the process until it disconnects",
+                exc_info=True,
+            )
+            return
+        logger.info("WebSocket connections closed")
+
+    await hypercorn.asyncio.serve(app, hypercorn_config, shutdown_trigger=shutdown_trigger)
+
+
 def main():
     """Main entry point."""
 
@@ -638,7 +679,6 @@ def main():
         logger.info(f"Starting MIRA on {config.api_server.host}:{config.api_server.port}")
         
         # HTTP/2 is required to prevent connection blocking during streaming
-        import hypercorn.asyncio
         from hypercorn import Config
         
         logger.info("Starting with Hypercorn (HTTP/2 enabled)")
@@ -662,7 +702,7 @@ def main():
         from utils.power_on_self_test import run_pre_server_post_gate
         run_pre_server_post_gate()
         
-        asyncio.run(hypercorn.asyncio.serve(create_app(), hypercorn_config))
+        asyncio.run(_serve(create_app(), hypercorn_config))
 
         # An in-process restart request (bash_tool restart_mira) SIGTERMed
         # this process at the requesting turn's end; hypercorn's graceful

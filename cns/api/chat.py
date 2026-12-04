@@ -10,7 +10,10 @@ exception propagates, because the client was told the message was received. The
 lock is renewed just before the commit so a long turn cannot race its own lock
 expiry. `trigger_restart_if_pending()` runs after the response dict exists, so
 hypercorn's graceful shutdown drains this request before a pending restart ends
-the process.
+the process. Each turn registers its cancel signal for its whole run, so server
+shutdown (`main.py:_serve`) stops it through `cancel_in_flight_turns` instead of
+waiting on a worker thread the supervisor would SIGKILL; a stopped turn commits
+what it has and answers 503.
 
 `_HTTP_TURN_LOCK_TTL_SECONDS` is the only derivation of the turn-lock TTL;
 `websocket_chat.py` imports it as `_TURN_LOCK_TTL_SECONDS` rather than deriving a
@@ -21,6 +24,7 @@ is changed here and nowhere else.
 import base64
 import binascii
 import logging
+import threading
 from typing import Any
 
 from cns.core.message import ContentBlock
@@ -38,8 +42,9 @@ from utils.image_compression import compress_image, CompressedImage
 from utils.self_restart import enter_turn, exit_turn, trigger_restart_if_pending
 from utils.text_sanitizer import sanitize_message_content
 from utils.timezone_utils import utc_now, format_utc_iso
+from utils.user_context import set_cancel_event, signal_cancel
 
-from .base import PropagatingHandler, SuccessResponse, ValidationError, create_success_response
+from .base import PropagatingHandler, ServiceUnavailableError, SuccessResponse, ValidationError, create_success_response
 from cns.services.orchestrator import get_orchestrator, MAX_LOCAL_TOOL_CALLS_PER_TURN
 from cns.infrastructure.continuum_pool import get_continuum_pool
 
@@ -80,6 +85,25 @@ _user_request_lock = UserRequestLock(ttl=_HTTP_TURN_LOCK_TTL_SECONDS)
 
 # cns/api/mcp.py imports this constant to key its busy-mapping row — change it here and nowhere else.
 _BUSY_REJECTION_MESSAGE = "Another chat request is already in progress for this user"
+
+# Cancel signals of the HTTP turns in flight. Server shutdown stops them here:
+# a turn running in a worker thread otherwise holds the process past the
+# supervisor's stop timeout, and the SIGKILL loses its staged user message.
+_in_flight_turns: set[threading.Event] = set()
+_in_flight_turns_lock = threading.Lock()
+
+
+def cancel_in_flight_turns() -> int:
+    """Stop every HTTP chat turn in flight (server shutdown); returns how many were signalled.
+
+    Each stops through the orchestrator's cancelled-turn path; the request then
+    commits the staged user message and any partial reply and answers 503.
+    """
+    with _in_flight_turns_lock:
+        events = list(_in_flight_turns)
+    for event in events:
+        signal_cancel(event, "disconnect")
+    return len(events)
 
 
 class ChatRequest(BaseModel):
@@ -139,6 +163,10 @@ class ChatEndpoint(PropagatingHandler):
         # Renewal at TTL/3 so a legal-length turn cannot outlive its own lock and admit a second turn.
         renewal_stop = _user_request_lock.start_renewal(user_id, lock_token)
         enter_turn()
+        cancel_event = threading.Event()
+        set_cancel_event(cancel_event)
+        with _in_flight_turns_lock:
+            _in_flight_turns.add(cancel_event)
 
         try:
             if len(msg) > MAX_TEXT_MESSAGE_LENGTH:
@@ -303,6 +331,14 @@ class ChatEndpoint(PropagatingHandler):
 
             uow.commit()
 
+            if metadata.get("stopped"):
+                # Only server shutdown stops an HTTP turn (cancel_in_flight_turns); the
+                # commit above kept the message and any partial reply.
+                raise ServiceUnavailableError(
+                    "MIRA is shutting down and cut this reply off; your message and any "
+                    "partial reply were saved. Send again once MIRA is back."
+                )
+
             cost_summary = None
             if show_cost:
                 from utils import cost_accumulator
@@ -335,6 +371,8 @@ class ChatEndpoint(PropagatingHandler):
             )
 
         finally:
+            with _in_flight_turns_lock:
+                _in_flight_turns.discard(cancel_event)
             renewal_stop.set()
             _user_request_lock.release(user_id, lock_token)
             exit_turn()

@@ -79,6 +79,18 @@ def set_cancel_reason(reason: CancelReason) -> None:
     event.mira_stop_reason = reason
 
 
+def signal_cancel(event: threading.Event, reason: CancelReason) -> None:
+    """Stop the turn that owns ``event`` from outside that turn's context.
+
+    Server shutdown uses this for HTTP turns, whose signal it holds only by
+    reference (``cns/api/chat.py:cancel_in_flight_turns``).
+    """
+    if reason not in {"halt", "disconnect", "stall"}:
+        raise ValueError("Cancellation reason must be halt, disconnect, or stall")
+    event.mira_stop_reason = reason
+    event.set()
+
+
 def get_cancel_reason() -> CancelReason:
     """Return the active signal's exact persistence reason."""
     event = _cancel_event.get(None)

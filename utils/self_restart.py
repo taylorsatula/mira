@@ -16,10 +16,11 @@ ends first in multi-user mode — and it cannot outlive that turn by more than
 one quiescence boundary.
 
 The mechanism is a graceful SIGTERM to this process followed by a dedicated
-non-zero exit code. Hypercorn installs the SIGTERM handler (see main.py), so
-the signal runs the graceful shutdown — in-flight requests drain (bounded by
-hypercorn's ``graceful_timeout``), the lifespan shutdown closes WebSocket
-connections — and main() then exits ``RESTART_EXIT_CODE`` so the deployment
+non-zero exit code. ``main.py:_serve`` installs the SIGTERM handler, so the
+signal runs the graceful shutdown — WebSocket clients get ``server_shutdown``
+and are closed first, in-flight requests drain (bounded by hypercorn's
+``graceful_timeout``), the lifespan shutdown runs — and main() then exits
+``RESTART_EXIT_CODE`` so the deployment
 supervisor starts a fresh process. Every supervised layout treats that exit
 as a restartable failure: systemd ``Restart=on-failure`` (deploy/finalize.sh),
 the macOS LaunchAgent ``KeepAlive`` with ``SuccessfulExit=false``, and s6,
@@ -113,8 +114,8 @@ def trigger_restart_if_pending() -> None:
     Called at turn end, after that turn's output is delivered or persisted.
     With another turn still in flight the call is a no-op — that turn's own
     end re-checks, so the restart waits for process quiescence. The signal
-    is delivered to the process and handled on the event loop (hypercorn's
-    native handler), so this returns immediately and the graceful shutdown
+    is delivered to the process and handled on the event loop
+    (``main.py:_serve``'s handler), so this returns immediately and the graceful shutdown
     proceeds while in-flight requests drain. Repeat calls after the first are
     no-ops.
     """
