@@ -203,11 +203,11 @@ class MyAgent(SidebarAgent):
 
 Agent prompts are **files**, not string literals. Create `config/prompts/agents/my_agent_system.txt` and load it with `load_agent_prompt()` (which delegates to `config.prompts.loader.load_prompt`). A missing prompt file fails at the first `get_agent_prompt()` call, not at import -- so this is a runtime failure you must verify.
 
-All three live agents set `inherit_base_prompt = False` and load a self-contained rubric that includes its own loop and `complete_task` framing.
+The built-in agents set `inherit_base_prompt = False` and load a self-contained rubric that includes its own loop and `complete_task` framing. `TemplatedAgent` (user-authored persistent agents) leaves the default `True` — the base prompt carries the loop contract its template files build on.
 
 **Default (`inherit_base_prompt = True`)**: `base_system.txt` (MIRA's personality/voice) is prepended to your rubric by `_build_system_prompt()`. Use for customer-facing agents (email, SMS) where voice coherence matters.
 
-**Override (`inherit_base_prompt = False`)**: only your prompt is used. Use for internal agents (research, analysis, curation) where MIRA's personality is noise. This is what every current implementation does.
+**Override (`inherit_base_prompt = False`)**: only your prompt is used. Use for internal agents (research, analysis, curation) where MIRA's personality is noise. This is what every built-in implementation does.
 
 Rubric shape that works:
 
@@ -248,7 +248,7 @@ class MyAgent(SidebarAgent):
     }
 ```
 
-The restricted schema pattern (a narrowed `input_schema` with a subset of operations) is your primary security boundary against tool misuse: an injected agent cannot call operations whose schemas are not in its context. The override replaces the tool's schema **wholesale** in `_get_tool_schemas()`.
+The restricted schema pattern (a narrowed `input_schema` with a subset of operations) is **prompt-shaping, not enforcement**: the model is never offered the withheld operations, but nothing rejects a call it emits anyway. The binding enforcement is name-level, at execution time — `agents/base.py:_execute_tool_calls()` refuses any tool name outside `_get_all_tool_names()` — while a call to a *granted* tool reaches the tool's `run()` with whatever operation and arguments the model sent. Narrow a schema to shape behavior; remove the tool from `available_tools` to actually take the capability away. The override replaces the tool's schema **wholesale** in `_get_tool_schemas()`.
 
 **Read the limits before copying the template — all three were verified the hard way:**
 
@@ -256,7 +256,7 @@ The restricted schema pattern (a narrowed `input_schema` with a subset of operat
 2. **Restriction cannot grant an operation the tool never had.** If the rubric needs a capability the tool doesn't expose, a restricted schema cannot conjure it. Either (a) add the read operation to the tool itself upstream, or (b) pre-fetch the data into `work_item.context` from the trigger, the way `memory_floor_trigger.py` fetches texts and scores so the agent judges without a search round-trip. Pre-fetched content enters the LLM context exactly as a tool result would -- restriction is about *limiting actions*, not about being the only pipe for content.
 3. **"Read-only" is verified by handler behavior, not by operation name.** Operations that look like reads can mutate: `domaindoc_tool`'s `expand`/`collapse` are `UPDATE domaindoc_sections SET collapsed = ...` writes. Read the actual `run()` handler before deciding an op is safe to grant — name-based restriction is how a "read-only" agent gets a mutating op.
 
-**Live template:** `memory_tool.py:CURATOR_MEMORY_SCHEMA` -- the full memory_tool schema minus `create_memory`, consumed by `MemoryCuratorAgent.tool_schema_overrides` so the curator can never mint memories. (`email_tool.py:SIDEBAR_EMAIL_SCHEMA` is a retained-but-unused earlier example of the same shape.)
+**Live template:** `memory_tool.py:CURATOR_MEMORY_SCHEMA` -- the full memory_tool schema minus `create_memory`, consumed by `MemoryCuratorAgent.tool_schema_overrides` so the curator is never *offered* memory minting (per the boundary note above, a granted `memory_tool` call still executes whatever operation the model emits). (`email_tool.py:SIDEBAR_EMAIL_SCHEMA` is a retained-but-unused earlier example of the same shape.)
 
 Export the restricted schema from the **tool's** module, not the agent's -- the tool owns its operation contract.
 
@@ -591,7 +591,7 @@ If your agent processes content from strangers (email, webhooks, public APIs):
 
    **Know what the gate does NOT cover.** It runs once, pre-loop, over `raw_content` only. Two large classes of untrusted content never pass through it: **mid-loop tool results** (every web-using agent receives fetched pages inside the loop — the defenses there are the tool's own wrapping of untrusted content plus your restricted schema, not the gate) and **main-conversation-trusted content** (a collapsed segment's transcript is trust-equivalent to what the primary model already processes; the extraction pipeline consumes segments ungated, and a collapse-spawned agent may do the same — with the honest caveat that a hostile quote inside a segment reaches the loop unsanitized). Size is the other axis: the gate truncates at 8000 chars, so segment-scale input cannot ride `raw_content` at all. Corollary: a sentry gate cannot filter content of any kind — it runs before the loop and before any tool call, so it never sees what the content is; content-shape filtering belongs in the trigger's deterministic discovery.
 2. **Triggers must be cheap** -- discovery (polling, dedup, content extraction) should involve no LLM calls. All LLM work belongs in the agent, gated by the dispatch decision. This prevents wasted calls on items that get capped or concurrency-blocked by the dispatcher.
-3. **Restrict tool operations** -- use `tool_schema_overrides` to limit what the agent can do. The LLM can't call operations whose schemas aren't in its context.
+3. **Restrict tool operations** -- use `tool_schema_overrides` to limit what the agent is *offered*. This is prompt-shaping, not enforcement: the binding check is the tool-name grant in `_execute_tool_calls()` (Step 3); a call to a granted tool runs with whatever operation the model sent.
 4. **Escape rendered output** -- anything the agent writes that ends up in the main conversation's system prompt (via trinkets) must have `<`/`>` escaped. `AsyncActivityTrinket` does this with `html.escape()`.
 
 ### Outbound Actions
@@ -674,7 +674,7 @@ The base class `run()` loop (do not override):
 
 **Prompt**
 - [ ] Rubric file in `config/prompts/agents/` loaded via `load_agent_prompt()`
-- [ ] `inherit_base_prompt` chosen deliberately (every current agent sets `False`)
+- [ ] `inherit_base_prompt` chosen deliberately (built-in agents set `False`; `TemplatedAgent` keeps the default)
 - [ ] `config/prompts/AGENTS.md` inventory updated
 
 **Completion**

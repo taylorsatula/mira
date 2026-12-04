@@ -202,6 +202,10 @@ class SidebarAgent(ABC):
     # internal data opt out explicitly (see MemoryCuratorAgent).
     sanitize_untrusted_input: bool = True
     max_retries: int = 0  # 0 = fire-and-forget, no retry on failure
+    # Set by run()'s exception boundary before _exit: True when the failure
+    # was provider/transport infra, so on_completion accounting (the
+    # auto-pause budget) can tell an outage from a data-caused failure.
+    _run_failure_is_infra: bool = False
 
     tool_schema_overrides: dict[str, dict[str, Any]] = {}
 
@@ -497,12 +501,66 @@ class SidebarAgent(ABC):
         """
         if self._blocking:
             return
+        # Ledger first: the trinket re-renders on the publish below, and the
+        # render reads the ledger — the row must exist before it fires.
+        self._record_result(work_item, status, summary)
         from cns.core.events import UpdateTrinketEvent
         event_bus.publish(UpdateTrinketEvent.create(
             continuum_id='sidebar',
             target_trinket=self._get_completion_trinket(),
             context=self._build_completion_context(status, summary, work_item),
         ))
+
+    def _record_result(
+        self,
+        work_item: 'WorkItem',
+        status: str,
+        summary: str,
+    ) -> None:
+        """Persist the run in the durable results ledger.
+
+        Every background run leaves a row; the SubagentResultsTrinket and
+        `recall` read from here. Blocking runs never reach on_completion,
+        so consults don't pollute the ledger. Agents whose completion is a
+        gate verdict rather than user-facing work opt out via
+        _record_agent_result = False. Never raises.
+        """
+        if not getattr(self, '_record_agent_result', True):
+            return
+        try:
+            from agents.results_store import record_run
+            from utils.userdata_manager import get_user_data_manager
+            from utils.user_context import get_current_user_id
+
+            record_run(
+                get_user_data_manager(get_current_user_id()),
+                agent=self._result_agent_key(),
+                status=status,
+                summary=summary,
+                subject=self._result_subject(work_item),
+                task_id=work_item.item_id,
+                payload={
+                    'interface_name': work_item.interface_name,
+                    'agent_class': type(self).__name__,
+                },
+            )
+        except Exception:
+            logger.exception("%s: failed to record agent result", self.agent_id)
+
+    def _result_agent_key(self) -> str:
+        """Key used for per-agent grouping/limits in the ledger."""
+        return self.agent_id
+
+    @property
+    def _record_agent_result(self) -> bool:
+        return type(self) not in _RESULT_LEDGER_EXEMPT
+
+    def _result_subject(self, work_item: 'WorkItem') -> str | None:
+        ctx = work_item.context or {}
+        subject = ctx.get('subject') or ctx.get('mission')
+        if subject:
+            return str(subject)
+        return None
 
     def _build_system_prompt(
         self, work_item: 'WorkItem', iteration: int = 1
@@ -671,6 +729,7 @@ class SidebarAgent(ABC):
 
         except Exception as e:
             logger.exception("%s: Failed", self.agent_id)
+            self._run_failure_is_infra = _is_infra_failure(e)
             self._exit('failed', f'Agent error: {e}')
 
         finally:
@@ -889,8 +948,29 @@ class SidebarAgent(ABC):
         assert self._work_item is not None
         tool_results: list[ToolResult] = []
         completed = False
+        # Dialects wave unknown tool names through, so this is the runtime
+        # enforcement of the agent's grant list (NEVER_GRANTABLE_TOOLS is
+        # checked only at definition-write time).
+        authorized_tools = set(self._get_all_tool_names())
 
         for tc in tool_calls:
+            if tc.tool_name not in authorized_tools:
+                logger.warning(
+                    "%s: refused unauthorized tool call %s",
+                    self.agent_id, tc.tool_name,
+                )
+                tool_results.append(ToolResult(
+                    tool_call_id=tc.id,
+                    content=json.dumps({
+                        "error": (
+                            f"Tool '{tc.tool_name}' is not available to this "
+                            "agent and was not executed."
+                        ),
+                    }),
+                    is_error=True,
+                ))
+                continue
+
             is_sidebar = tc.tool_name == 'sidebar_tool'
             is_complete = (
                 is_sidebar
@@ -915,6 +995,30 @@ class SidebarAgent(ABC):
                 break
 
         return completed, tool_results
+
+
+# Agents whose completion is not a user-facing result (the heartbeat gate is
+# a scheduler verdict, not a deliverable) opt out of the results ledger.
+_RESULT_LEDGER_EXEMPT: set[type] = set()
+
+
+def _is_infra_failure(exc: BaseException) -> bool:
+    """Whether a run-killing exception is provider/transport infra.
+
+    The auto-pause budget gates on data-caused failures only: a provider
+    outage must not consume strikes. Context overflow stays data-caused —
+    it recurs deterministically with the same work item.
+    """
+    # ACCEPTED-RESIDUAL: a stall that exhausts the wall clock exits via
+    # _exit('timeout') without crossing this boundary, so timeout exits keep
+    # consuming strikes — indistinguishable there from a hung mission.
+    import httpx
+    from clients.llm.dialects.base import ProviderContextOverflowError, ProviderError
+    from clients.llm_provider import ContextOverflowError
+
+    if isinstance(exc, (ProviderContextOverflowError, ContextOverflowError)):
+        return False
+    return isinstance(exc, (ProviderError, httpx.HTTPError))
 
 
 def _init_trace(
