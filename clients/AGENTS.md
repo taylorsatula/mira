@@ -4,7 +4,7 @@
 
 - `__init__.py` — the package's eager import chain and its `__all__`. Open it before adding a client module or a re-export.
 - `embeddings_provider.py` — text to vectors at the dimensionality the install's `embedding_config` row fixes, local or remote. Open it before changing how text is encoded or which model an install embeds with.
-- `global_memory_store_client.py` — the HTTP client for the shared global memory store (identity, paged list, add). Open it before changing how the instance talks to the store or what it does with a store failure.
+- `global_memory_store_client.py` — the HTTP client for the shared global memory store (identity, paged list, add). Open it before changing how the instance talks to the store or what it does with a store failure: `GlobalMemoryStoreError.status_code` is the whole signal it passes on, and `lt_memory/processing/execution_strategy.py:classify_store_failure` decides what each status means. Counterpart: `lt_memory/processing/AGENTS.md`.
 - `lattice_client.py` — the HTTP calls to the Lattice federation service. Open it before changing how a federated message is sent or this server's federation identity is read.
 - `llm_provider.py` — the LLM call application code makes. Open it before changing a request's shape or how a caller's thinking intent is read; route resolution and the stall lifecycle belong to `clients/llm/AGENTS.md`.
 - `postgres_client.py` — raw SQL over per-database pools with the RLS user context applied on every checkout. Open it before changing how a user's scope reaches a query or how a pool is sized.

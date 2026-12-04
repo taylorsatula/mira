@@ -33,13 +33,15 @@ methods behind `encode_deep`). The two must produce the same vector for the
 same text. The instance verifies agreement at every boot
 (`lt_memory/global_store.py`); a change to either side — model, normalization,
 input handling — must land in both, or every instance reports the store as
-mismatched and runs without it.
+mismatched and runs without it. The comparison is against the probe vector
+`api.py` caches for its own process lifetime, so a provider-side weight swap
+under an unchanged model name is witnessed only once the store restarts.
 
 ## Files
 
 - `src/global_memory_store/config.py` — the TOML config: every field required, no defaults, no environment variables. Open it before adding a field.
 - `src/global_memory_store/embedding.py` — the document-side encoder, remote (OpenAI-compatible `/v1/embeddings`) and local (sentence-transformers `encode_document`).
-- `src/global_memory_store/storage.py` — Postgres access: schema init, the identity check, the duplicate-checked insert, the paged list, delete.
+- `src/global_memory_store/storage.py` — Postgres access: schema init, the identity check, the duplicate-checked insert, the paged list, delete. `_MEMORY_COLUMNS` is the one column list its four row-returning queries share, so a column added there reaches every row shape a caller can receive and one added anywhere else reaches none of them.
 - `src/global_memory_store/api.py` — the four routes and the bearer-token dependency.
 - `src/global_memory_store/__main__.py` — `init` and `serve` subcommands.
 - `pyproject.toml` — the package's own dependencies; `local-embeddings` extra carries sentence-transformers so a remote-provider host installs no model runtime. The src layout keeps the project root from shadowing the installed package under `python -m`.
