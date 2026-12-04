@@ -1009,6 +1009,9 @@ def _is_infra_failure(exc: BaseException) -> bool:
     outage must not consume strikes. Context overflow stays data-caused —
     it recurs deterministically with the same work item.
     """
+    # ACCEPTED-RESIDUAL: a stall that exhausts the wall clock exits via
+    # _exit('timeout') without crossing this boundary, so timeout exits keep
+    # consuming strikes — indistinguishable there from a hung mission.
     import httpx
     from clients.llm.dialects.base import ProviderContextOverflowError, ProviderError
     from clients.llm_provider import ContextOverflowError
