@@ -25,8 +25,8 @@ A store failure raises before any personal row lands, so the sweep re-runs the
 segment. The re-run is a fresh model call, so nothing guarantees it re-emits the
 same text, and both dedup gates are probabilistic: ``memory_processor``'s 0.92
 similarity check against the local copy, which runs before the POST, and the
-store's exact whitespace-collapsed text hash followed by its own 0.92
-nearest-neighbour check. A re-run therefore usually stores nothing twice, and
+store's own 0.92 nearest-neighbour check, with its exact whitespace-collapsed
+text hash as the conflict backstop. A re-run therefore usually stores nothing twice, and
 can store a reworded variant. Store outages are excluded from the
 content-failure budget for the same reason.
 """

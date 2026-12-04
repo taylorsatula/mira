@@ -22,8 +22,9 @@ whose failure must abort the segment before any personal row lands, because the
 sweep re-runs the whole segment and a failure after personal rows are inserted
 would re-insert them. What protects the re-run's global write is two
 probabilistic gates, not an idempotent POST — ``memory_processor``'s 0.92 dedup
-against the local copy, which runs before the POST, and the store's exact
-whitespace-collapsed text hash followed by its own 0.92 nearest-neighbour check
+against the local copy, which runs before the POST, and the store's own 0.92
+nearest-neighbour check, with its exact whitespace-collapsed text hash as the
+conflict backstop
 — and a re-run is a fresh model call whose reworded text can miss both. Only a
 payload the store will never accept demotes the memory to personal; a rejected
 credential deactivates the store for the process, and every other failure raises
