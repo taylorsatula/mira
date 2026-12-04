@@ -108,7 +108,7 @@ class LatticeClient:
             except Exception as e:
                 raise RuntimeError(
                     f"Vault is unreachable, refused authentication, or lacks client "
-                    f"configuration (VAULT_ADDR/VAULT_ROLE_ID) while reading "
+                    f"configuration (VAULT_ADDR/VAULT_ROLE_ID/VAULT_SECRET_ID) while reading "
                     f"mira/services field lattice_service_secret (outage or "
                     f"misconfiguration, not a missing secret): {e}"
                 ) from e
