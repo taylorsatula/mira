@@ -16,8 +16,9 @@ with no active pager is also dropped and acked — a transient user state, but
 the operator chose the loud drop over holding the inbox — at ERROR naming the
 loss. Anything unexpected (database error, pager failure) is left un-acked and
 retried on a later poll. Priority rides inside the body because lattice never
-puts it on the wire; pager priorities top out at 2, so higher lattice values
-clamp.
+puts it on the wire; only 0, 1, or 2 pass through — any other value
+(out-of-range integer, bool, wrong type) delivers as 0 (normal), never as an
+escalation.
 """
 
 import json
@@ -163,9 +164,10 @@ class FederationInboxPoller:
                 )
                 return
             priority = body.get("priority", 0)
-            if not isinstance(priority, int) or isinstance(priority, bool):
+            # bool is an int subclass and True == 1, so both guards are needed;
+            # the membership test alone would also pass float 1.0.
+            if not isinstance(priority, int) or isinstance(priority, bool) or priority not in (0, 1, 2):
                 priority = 0
-            priority = max(0, min(2, priority))
             location = body.get("location")
             metadata = {"location": location} if location is not None else None
         except (ValueError, KeyError) as e:
