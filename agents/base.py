@@ -202,6 +202,10 @@ class SidebarAgent(ABC):
     # internal data opt out explicitly (see MemoryCuratorAgent).
     sanitize_untrusted_input: bool = True
     max_retries: int = 0  # 0 = fire-and-forget, no retry on failure
+    # Set by run()'s exception boundary before _exit: True when the failure
+    # was provider/transport infra, so on_completion accounting (the
+    # auto-pause budget) can tell an outage from a data-caused failure.
+    _run_failure_is_infra: bool = False
 
     tool_schema_overrides: dict[str, dict[str, Any]] = {}
 
@@ -725,6 +729,7 @@ class SidebarAgent(ABC):
 
         except Exception as e:
             logger.exception("%s: Failed", self.agent_id)
+            self._run_failure_is_infra = _is_infra_failure(e)
             self._exit('failed', f'Agent error: {e}')
 
         finally:
@@ -995,6 +1000,22 @@ class SidebarAgent(ABC):
 # Agents whose completion is not a user-facing result (the heartbeat gate is
 # a scheduler verdict, not a deliverable) opt out of the results ledger.
 _RESULT_LEDGER_EXEMPT: set[type] = set()
+
+
+def _is_infra_failure(exc: BaseException) -> bool:
+    """Whether a run-killing exception is provider/transport infra.
+
+    The auto-pause budget gates on data-caused failures only: a provider
+    outage must not consume strikes. Context overflow stays data-caused —
+    it recurs deterministically with the same work item.
+    """
+    import httpx
+    from clients.llm.dialects.base import ProviderContextOverflowError, ProviderError
+    from clients.llm_provider import ContextOverflowError
+
+    if isinstance(exc, (ProviderContextOverflowError, ContextOverflowError)):
+        return False
+    return isinstance(exc, (ProviderError, httpx.HTTPError))
 
 
 def _init_trace(

@@ -122,6 +122,9 @@ class TemplatedAgent(SidebarAgent):
                 db,
                 self.definition["agent_id"],
                 success=(status == "success"),
+                infra_failure=(
+                    status == "failed" and self._run_failure_is_infra
+                ),
             )
             if outcome and outcome.get("auto_paused"):
                 logger.warning(

@@ -273,8 +273,20 @@ def set_state(db, key: str, state: str) -> dict:
     return get_definition(db, current["agent_id"])
 
 
-def record_run_outcome(db, agent_id: str, *, success: bool, max_consecutive_failures: int = 3) -> dict | None:
-    """Update run counters after a run. Auto-pauses after repeated failures."""
+def record_run_outcome(
+    db,
+    agent_id: str,
+    *,
+    success: bool,
+    infra_failure: bool = False,
+    max_consecutive_failures: int = 3,
+) -> dict | None:
+    """Update run counters after a run. Auto-pauses after repeated failures.
+
+    infra_failure=True marks a provider/transport outage: the run is still
+    recorded (run_count, last_run_at), but consecutive_failures — the
+    auto-pause budget, which exists for data/logic failures — does not move.
+    """
     ensure_definitions_table(db)
     row = db.fetchone(
         "SELECT consecutive_failures, state FROM agent_definitions WHERE agent_id = :id",
@@ -282,10 +294,16 @@ def record_run_outcome(db, agent_id: str, *, success: bool, max_consecutive_fail
     )
     if not row:
         return None
-    failures = 0 if success else int(row.get("consecutive_failures") or 0) + 1
+    prior = int(row.get("consecutive_failures") or 0)
+    if success:
+        failures = 0
+    elif infra_failure:
+        failures = prior
+    else:
+        failures = prior + 1
     state = row.get("state") or "active"
     paused_now = False
-    if not success and failures >= max_consecutive_failures and state == "active":
+    if not success and not infra_failure and failures >= max_consecutive_failures and state == "active":
         state = "paused"
         paused_now = True
     db.execute(
