@@ -178,6 +178,9 @@ class PostgresClient:
                         timeout=30,
                         max_lifetime=3600,
                         max_idle=300,
+                        # A connection a Postgres restart or network reset killed
+                        # is replaced at checkout instead of failing the caller's query.
+                        check=ConnectionPool.check_connection,
                         # Register pgvector types once per physical connection
                         # (pool calls this at connection creation, not per checkout)
                         configure=register_vector if self._needs_vector() else None,

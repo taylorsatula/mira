@@ -69,6 +69,7 @@ from cns.infrastructure.continuum_repository import get_continuum_repository
 from cns.services.orchestrator import get_orchestrator
 from cns.services.tool_call_summary_service import is_summarizable, summarize_tool_call
 from config.config_manager import config as app_config
+from clients.llm.dialects.base import ProviderStallError
 from utils.distributed_lock import UserRequestLock
 from utils.self_restart import enter_turn, exit_turn, trigger_restart_if_pending
 # Same structural turn bound as the HTTP path (cns/api/chat.py): both
@@ -390,6 +391,8 @@ def validate_server_frame(value: object) -> ServerFrame:
 
 def get_friendly_error_message(error: Exception) -> str:
     """Convert infrastructure/provider failures into stable user-facing copy."""
+    if isinstance(error, ProviderStallError):
+        return "The AI service stopped responding partway through this reply. Please try again."
     error_text = str(error).lower()
     if "usage limit" in error_text or "rate limit" in error_text:
         return (

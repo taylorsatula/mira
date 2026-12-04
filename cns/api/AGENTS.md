@@ -9,7 +9,7 @@
 - `actions.py` — domain-routed mutations plus the whitelisted tool query surface. Open it before adding an action domain, mutating a domaindoc, or moving a value across the storage boundary.
 - `data.py` — the read surface, one `_get_*` per `DataType`. Open it before adding a read or changing history pagination.
 - `files.py` — artifact download and inline image serving. Open it before changing a stored artifact's headers or URL shape.
-- `health.py` — the public health probe and the token-gated thread diagnostics. Open it before changing what liveness requires of the database.
+- `health.py` — the public health probe and the token-gated thread diagnostics. Open it before changing what liveness requires of the database or Valkey.
 - `heartbeat_api.py` — brief inspection and cancellation over the heartbeat tool's store. Open it before changing a brief state name or the cancel path.
 - `location.py` — coordinates in, geocode and forecast cached for the location trinket. Open it before changing the cached payload's shape or TTL.
 - `mcp.py` — the single-tool MCP surface that self-calls the chat endpoint. Open it before touching MCP auth, the self-call URL, or the busy mapping.
