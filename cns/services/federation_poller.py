@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL_SECONDS = 5.0
 _FETCH_MAX = 16
+# Receive cap for third-party senders only; a Mira sender is held to
+# pager_tool's max_message_length (default 300, distilled or rejected) before
+# queueing, so 1000 stays above the send contract as headroom, never as the
+# Mira-side limit.
 _MAX_CONTENT_LENGTH = 1000
 
 
@@ -147,7 +151,13 @@ class FederationInboxPoller:
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("body.content must be a non-empty string")
             if len(content) > _MAX_CONTENT_LENGTH:
-                raise ValueError(f"body.content exceeds {_MAX_CONTENT_LENGTH} characters")
+                logger.warning(
+                    "Federated message %s from %s: content is %d characters, over the "
+                    "%d-character receive cap; the message is destroyed here and the "
+                    "sender already holds a success receipt",
+                    mid_hex, from_address, len(content), _MAX_CONTENT_LENGTH,
+                )
+                return
             priority = body.get("priority", 0)
             if not isinstance(priority, int) or isinstance(priority, bool):
                 priority = 0

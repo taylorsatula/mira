@@ -114,7 +114,7 @@ class PagerTool(Tool):
                     },
                     "content": {
                         "type": "string",
-                        "description": "Message body for send_message. Messages over 300 characters are AI-distilled to fit; if distillation is disabled, messages over 300 chars are rejected"
+                        "description": "Message body for send_message, local and federated alike. Messages over 300 characters are AI-distilled to fit; if distillation is disabled, messages over 300 chars are rejected"
                     },
                     "priority": {
                         "type": "integer",
@@ -938,6 +938,11 @@ class PagerTool(Tool):
         if priority not in [0, 1, 2]:
             raise ValueError("Priority must be 0 (normal), 1 (high), or 2 (urgent)")
 
+        # The receiver's over-length drop is a third-party defense only; a Mira
+        # sender must never emit over-length, so this path runs the same
+        # distill-or-reject gate the local branch does.
+        content, _, _ = self._apply_length_contract(content)
+
         sender = self.db.select(
             'pager_devices',
             'id = :sender_id',
@@ -1087,19 +1092,8 @@ class PagerTool(Tool):
             {'sender_id': sender_id}
         )
         
-        original_content = None
-        ai_distilled = False
-        
-        max_length = self.max_message_length
-        
-        if len(content) > max_length:
-            if self.ai_distillation_enabled:
-                original_content = content
-                content = self._distill_message(content, max_length)
-                ai_distilled = True
-            else:
-                raise ValueError(f"Message too long: {len(content)} characters (max {max_length})")
-            
+        content, original_content, ai_distilled = self._apply_length_contract(content)
+
         expires_at = utc_now() + timedelta(hours=expiry_hours)
         
         message_id = f"msg_{uuid.uuid4().hex[:8]}"
@@ -1476,6 +1470,30 @@ class PagerTool(Tool):
             "expired_messages_removed": expired_count,
             "message": f"Cleaned up {expired_count} expired message(s)"
         }
+
+    def _apply_length_contract(self, content: str) -> tuple:
+        """
+        Enforce the pager length contract on outbound content, for the local
+        and the federated send path alike: content over `max_message_length`
+        is AI-distilled when distillation is enabled, rejected otherwise.
+
+        Args:
+            content: Raw message content
+
+        Returns:
+            Tuple of (content_to_store_or_send, original_content, ai_distilled);
+            original_content is None and ai_distilled is False when the content
+            already fit.
+
+        Raises:
+            ValueError: If content is over-length and distillation is disabled
+        """
+        max_length = self.max_message_length
+        if len(content) <= max_length:
+            return content, None, False
+        if not self.ai_distillation_enabled:
+            raise ValueError(f"Message too long: {len(content)} characters (max {max_length})")
+        return self._distill_message(content, max_length), content, True
 
     def _distill_message(self, content: str, max_length: int) -> str:
         """
