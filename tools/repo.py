@@ -167,6 +167,9 @@ ESSENTIAL_TOOLS = [
     # invokeother-loaded optional (the catalog would otherwise name a tool the
     # model cannot see, and turn-end ephemeral cleanup would evict it).
     "invoke_skill_tool",
+    # Cards: yielding one is a display choice made mid-reply; an invokeother
+    # load first is a step the model rarely takes for presentation alone.
+    "viewcard_tool",
 ]
 
 # Reserved per-user key for enablement performed before any user context exists

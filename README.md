@@ -69,6 +69,7 @@ MIRA ships with
 - Punchclock
 - Reminder
 - Sidebar agents
+- Viewcards (cards in the browser's artifact lane)
 - Weather
 - Web Search
 - While The Cat's Away
