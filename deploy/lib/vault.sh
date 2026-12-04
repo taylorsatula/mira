@@ -138,12 +138,14 @@ EOF
         fi
 
         # Ensure role-id and secret-id files exist
+        # umask 077: the file is born 0600 — a vault command that errors
+        # mid-output under set -e would otherwise skip the chmod below.
         if [ ! -f /opt/vault/role-id.txt ]; then
-            vault read -field=role_id auth/approle/role/mira/role-id > /opt/vault/role-id.txt
+            (umask 077; vault read -field=role_id auth/approle/role/mira/role-id > /opt/vault/role-id.txt)
             chmod 600 /opt/vault/role-id.txt
         fi
         if [ ! -f /opt/vault/secret-id.txt ]; then
-            vault write -field=secret_id -f auth/approle/role/mira/secret-id > /opt/vault/secret-id.txt
+            (umask 077; vault write -field=secret_id -f auth/approle/role/mira/secret-id > /opt/vault/secret-id.txt)
             chmod 600 /opt/vault/secret-id.txt
         fi
 
@@ -188,10 +190,10 @@ EOF
     run_with_status "Creating AppRole" \
         vault write auth/approle/role/mira policies="mira-policy" token_ttl=1h token_max_ttl=4h
 
-    # Extract credentials
-    vault read -field=role_id auth/approle/role/mira/role-id > /opt/vault/role-id.txt
+    # Extract credentials (umask 077: born 0600 even if the write aborts mid-output)
+    (umask 077; vault read -field=role_id auth/approle/role/mira/role-id > /opt/vault/role-id.txt)
     chmod 600 /opt/vault/role-id.txt
-    vault write -field=secret_id -f auth/approle/role/mira/secret-id > /opt/vault/secret-id.txt
+    (umask 077; vault write -field=secret_id -f auth/approle/role/mira/secret-id > /opt/vault/secret-id.txt)
     chmod 600 /opt/vault/secret-id.txt
 }
 
