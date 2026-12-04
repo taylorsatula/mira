@@ -562,10 +562,10 @@ print_header "Step 16: Cleanup"
 
 if [ "$LOUD_MODE" = true ]; then
     print_step "Flushing pip cache..."
-    venv/bin/pip3 cache purge 2>/dev/null || print_info "pip cache purge skipped (cache may be empty)"
+    /opt/mira/app/venv/bin/pip3 cache purge 2>/dev/null || print_info "pip cache purge skipped (cache may be empty)"
 else
     run_with_status "Flushing pip cache" \
-        venv/bin/pip3 cache purge 2>/dev/null || true
+        /opt/mira/app/venv/bin/pip3 cache purge 2>/dev/null || true
 fi
 
 # Remove temporary files silently
