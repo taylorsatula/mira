@@ -52,6 +52,9 @@ install_host_file() {
         mkdir -p "$dir" 2>/dev/null || sudo mkdir -p "$dir" || return 1
         # Pin the mode: under a restrictive umask (027/077) mkdir leaves the
         # new directory 750/700 and the 755 wrapper inside it unreachable.
+        # ACCEPTED-RESIDUAL: pins only the leaf this call created — a
+        # pre-existing restrictive-mode directory, or a mkdir -p-created
+        # ancestor on a non-stock host, keeps its umask-derived mode.
         chmod 755 "$dir" 2>/dev/null || sudo chmod 755 "$dir" || return 1
     fi
     if [ -w "$dir" ] && { [ ! -e "$target" ] || [ -w "$target" ]; }; then
