@@ -22,7 +22,7 @@ Do not create one for a single task. Do not create one "just in case".
 - `template`: `investigator` (read-only research, sources required), `implementer` (makes changes, verifies, reports diffs), `watcher` (reports deltas only, against its own memory), or `general` (the catch-all — full tool access, minimal contract). Pick the narrowest template that fits; `general` is for work that fits none of the three.
 - `name`: a short slug (`payment_rail_watcher`). Lowercase, unique per user.
 - `tophat`: the standing brief. Write it for a reader with no other context — every run starts fresh. State the job, the standard, what to report, and what to stay silent about.
-- `tools`: the allowlist. For `general`, omit it to grant every grantable tool. `heartbeat_tool` and `agent_tool` are never grantable — an agent can never re-arm its own schedule or mint other agents.
+- `tools`: the allowlist. For `general`, omit it to grant every grantable tool. `heartbeat_tool`, `agent_tool`, and `subagent_tool` are never grantable — an agent can never re-arm its own schedule, mint other agents, or dispatch the built-in sidebar agents.
 
 ## Running one
 

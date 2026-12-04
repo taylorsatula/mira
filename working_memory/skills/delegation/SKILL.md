@@ -50,7 +50,7 @@ Nothing in the code caps how many agents you dispatch directly: every call spawn
 Some work recurs. When the same standing job comes up again and again — watch this page, sweep this inbox, check this metric — a one-off brief re-authored each time is the wrong shape. Create a persistent agent instead:
 
 - `agent_tool create` with a `template` (`investigator` for read-only research, `implementer` for changes with verification, `watcher` for recurring checks that report only deltas, `general` for everything else — full tool access, minimal contract), a `name`, and a `tophat` — the standing brief, written for a reader with no other context, because each run starts fresh.
-- Grant only the tools the job needs. `heartbeat_tool` and `agent_tool` are never grantable: agents cannot re-arm their own schedule and cannot mint other agents.
+- Grant only the tools the job needs. `heartbeat_tool`, `agent_tool`, and `subagent_tool` are never grantable: agents cannot re-arm their own schedule, cannot mint other agents, and cannot dispatch the built-in sidebar agents.
 - The agent keeps its own memory across runs (`agent:<name>`), so a watcher can compare against what it saw last time.
 - Run it on demand with `agent_tool run_now`, or on a cadence with a heartbeat brief whose `agent_id` names the agent — the gate evaluates the condition and the system dispatches the agent when it fires. The gate never runs the work itself.
 - Results land in the results feed (five most recent per agent, older ones archived, never deleted) and stay queryable with `agent_tool recall`.

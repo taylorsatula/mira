@@ -4,10 +4,11 @@ Custom agents are rows, not classes: a template name, an allowlist of
 tools, a prompt tophat authored in-session with Mira, and a state. Code
 provides the four templates; everything user-specific lives here.
 
-Blacklist: `heartbeat_tool` and `agent_tool` (NEVER_GRANTABLE_TOOLS) can
-never be granted, regardless of what a create call carries. Agents
-do not arm, cancel, or edit heartbeats — the scheduler is owned by the
-user and by Mira in-session — and agents do not create other agents.
+Blacklist: `heartbeat_tool`, `agent_tool`, and `subagent_tool`
+(NEVER_GRANTABLE_TOOLS) can never be granted, regardless of what a create
+call carries. Agents do not arm, cancel, or edit heartbeats — the scheduler
+is owned by the user and by Mira in-session — agents do not create other
+agents, and agents do not dispatch the built-in sidebar agents.
 """
 from __future__ import annotations
 
@@ -24,8 +25,10 @@ TEMPLATES = ("investigator", "implementer", "watcher", "general")
 # let a spawned agent re-arm or edit its own wake conditions; the gate is
 # the one component that must stay user-owned. agent_tool would let a
 # spawned agent mint further agents — user-authored agents are created by
-# the user in-session, never by other agents.
-NEVER_GRANTABLE_TOOLS = frozenset({"heartbeat_tool", "agent_tool"})
+# the user in-session, never by other agents. subagent_tool would let a
+# spawned agent recursively dispatch the built-in sidebar agents;
+# delegation stays a main-conversation surface.
+NEVER_GRANTABLE_TOOLS = frozenset({"heartbeat_tool", "agent_tool", "subagent_tool"})
 
 MAX_TOPHAT_CHARS = 8000
 MAX_NAME_CHARS = 64
@@ -93,7 +96,8 @@ def validate_tools(db_tool_names: set[str], requested: list[str]) -> list[str]:
         if name in NEVER_GRANTABLE_TOOLS:
             raise ValueError(
                 f"{name!r} is never grantable to an agent: agents may not arm, "
-                f"cancel, or edit heartbeats, and may not create other agents. "
+                f"cancel, or edit heartbeats, may not create other agents, and "
+                f"may not dispatch the built-in subagents. "
                 f"Those surfaces stay with the user."
             )
         if name not in db_tool_names:
