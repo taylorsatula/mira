@@ -8,7 +8,9 @@ path. Steering is the exception: at most one directive per pass, rendered
 only until the next pass (which either replaces it or clears it).
 
 Both are session-scoped, cleared on segment collapse by the central flush
-(WorkingMemory._flush_stateful_trinkets). No Valkey-side copy beyond the
+(WorkingMemory._flush_stateful_trinkets). An observe stamped with an epoch
+older than the current flush epoch outlived a collapse and is dropped.
+No Valkey-side copy beyond the
 base-class content persistence — the standing block is an in-memory,
 session-scoped slot like every other trinket.
 
@@ -41,6 +43,7 @@ class PeanutGalleryTrinket(StatefulTrinket):
 
         self._user_records: Dict[str, List[str]] = {}
         self._user_steering: Dict[str, Optional[Dict[str, Any]]] = {}
+        self._user_flush_epochs: Dict[str, int] = {}
 
         logger.info("PeanutGalleryTrinket initialized (standing record)")
 
@@ -58,6 +61,19 @@ class PeanutGalleryTrinket(StatefulTrinket):
         user_id = get_current_user_id()
         self._user_records.pop(user_id, None)
         self._user_steering.pop(user_id, None)
+        # The epoch survives the flush: it is what a late observe compares
+        # against to learn the segment it observed is gone.
+        self._user_flush_epochs[user_id] = self._user_flush_epochs.get(user_id, 0) + 1
+
+    def get_flush_epoch(self) -> int:
+        """
+        Return how many times the active user's state has been collapse-flushed.
+
+        The observer stamps this onto its payload at trigger time and the
+        update handler drops payloads whose stamp is behind, so a pass held
+        in flight across a collapse cannot resurrect the flushed record.
+        """
+        return self._user_flush_epochs.get(get_current_user_id(), 0)
 
     def get_session_log(self) -> List[str]:
         """Return the current standing record for the active user."""
@@ -100,6 +116,20 @@ class PeanutGalleryTrinket(StatefulTrinket):
         """Process incoming observation from the Peanut Gallery observer."""
         context = event.context or {}
         if context.get('action') == 'observe':
+            # Coupled to the "epoch" key in PeanutGalleryService._apply_result.
+            # Skip super() on a drop: the flush already cleared Valkey, and
+            # re-rendering here would republish on the dead segment's event.
+            # ACCEPTED-RESIDUAL: _flush_stateful_trinkets runs without
+            # _compose_lock, so a collapse landing between this check and the
+            # append below is still possible — a microsecond window replacing
+            # the minutes-scale in-flight-pass window the epoch closes.
+            if context.get('epoch') != self.get_flush_epoch():
+                logger.info(
+                    "Dropping observation from a collapsed segment "
+                    "(stamped epoch %r, current %d): record stays flushed",
+                    context.get('epoch'), self.get_flush_epoch(),
+                )
+                return
             added = 0
             for line in context.get('log_lines') or []:
                 if self._append_record_line(line):

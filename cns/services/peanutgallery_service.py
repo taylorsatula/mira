@@ -11,9 +11,11 @@ turn that already completed.
 The contract between the two halves lives in `PeanutGalleryModel` (what an
 observation is made of, how a verdict is read) and `PeanutGalleryTrinket` (how a
 record is stored and rendered). This service only orchestrates: snapshot the
-continuum and the standing record, run the model, publish one `observe`
-update carrying the new beats and any steering. Every pass re-decides the
-steering — an absent steering in the result clears the previous one.
+continuum at trigger time, read the standing record at pass start, run the
+model, publish one `observe` update stamped with the segment's flush epoch so a
+pass that outlived a collapse is dropped instead of resurrecting the flushed
+record. Every pass re-decides the steering — an absent steering in the result
+clears the previous one.
 """
 import contextvars
 import logging
@@ -37,8 +39,8 @@ class PeanutGalleryService:
     Orchestrates the Peanut Gallery standing-record observer.
 
     Every N segment turns, asynchronously:
-    1. Captures the turn-completed continuum snapshot and the standing record
-    2. Runs PeanutGalleryModel evaluation
+    1. Captures the turn-completed continuum snapshot and the segment's flush epoch
+    2. Runs PeanutGalleryModel evaluation against the standing record as of pass start
     3. Applies the result into the standing record and (rarely) steering
 
     Fire-and-forget pattern ensures observation doesn't block conversation.
@@ -82,7 +84,7 @@ class PeanutGalleryService:
         )
 
         messages_snapshot = tuple(event.continuum.messages)
-        standing_log = tuple(self.trinket.get_session_log())
+        flush_epoch = self.trinket.get_flush_epoch()
 
         ctx = contextvars.copy_context()
         self._executor.submit(
@@ -90,14 +92,14 @@ class PeanutGalleryService:
             self._run_observation,
             event.continuum_id,
             messages_snapshot,
-            standing_log,
+            flush_epoch,
         )
 
     def _run_observation(
         self,
         continuum_id: str,
         messages_snapshot: tuple[Message, ...],
-        standing_log: tuple[str, ...],
+        flush_epoch: int,
     ) -> None:
         """
         Execute Peanut Gallery observation and apply results.
@@ -109,8 +111,11 @@ class PeanutGalleryService:
                 logger.debug("No messages in snapshot for observation")
                 return
 
-            result = self.model.evaluate(list(messages_snapshot), list(standing_log))
-            self._apply_result(continuum_id, result)
+            # Read at pass start, not trigger time: a queued pass must see the
+            # beats earlier passes already applied, or it re-reports them.
+            standing_log = self.trinket.get_session_log()
+            result = self.model.evaluate(list(messages_snapshot), standing_log)
+            self._apply_result(continuum_id, result, flush_epoch)
 
         except Exception as e:
             logger.warning("Peanut Gallery observation failed (non-critical): %s", e)
@@ -118,11 +123,11 @@ class PeanutGalleryService:
             # previous pass set, so a stale directive (possibly critical) does
             # not render indefinitely while the observer is down.
             try:
-                self._apply_result(continuum_id, PeanutGalleryResult())
+                self._apply_result(continuum_id, PeanutGalleryResult(), flush_epoch)
             except Exception:
                 logger.warning("Peanut Gallery: could not clear steering after observation failure", exc_info=True)
 
-    def _apply_result(self, continuum_id: str, result: PeanutGalleryResult) -> None:
+    def _apply_result(self, continuum_id: str, result: PeanutGalleryResult, flush_epoch: int) -> None:
         """Apply observation results to the standing record and steering."""
         steering = None
         if result.steering:
@@ -144,6 +149,7 @@ class PeanutGalleryService:
             target_trinket="PeanutGalleryTrinket",
             context={
                 "action": "observe",
+                "epoch": flush_epoch,
                 "log_lines": list(result.session_log),
                 "steering": steering,
             },
