@@ -18,15 +18,18 @@ whose next sweep re-inserts the same memories.
 Global memories (scope="global", offered only when the store is active) are
 written to the store and the local copy BEFORE the personal path runs, and
 never reach ``store_and_tend_extraction``: the store write is the only step
-whose failure must abort the segment before any personal row lands, because
-the sweep re-runs the whole segment and the store answers a repeated POST
-with ``duplicate``. A failure after personal rows are inserted would
-re-insert them. Only a payload the store will never accept demotes the memory
-to personal; a rejected credential deactivates the store for the process, and
-every other failure raises so the sweep re-runs the segment — see
-``classify_store_failure``. Global rows get no entity links,
-candidate hints, or curator callback — no retrieval path from a global row
-follows them.
+whose failure must abort the segment before any personal row lands, because the
+sweep re-runs the whole segment and a failure after personal rows are inserted
+would re-insert them. What protects the re-run's global write is two
+probabilistic gates, not an idempotent POST — ``memory_processor``'s 0.92 dedup
+against the local copy, which runs before the POST, and the store's exact
+whitespace-collapsed text hash followed by its own 0.92 nearest-neighbour check
+— and a re-run is a fresh model call whose reworded text can miss both. Only a
+payload the store will never accept demotes the memory to personal; a rejected
+credential deactivates the store for the process, and every other failure raises
+so the sweep re-runs the segment — see ``classify_store_failure``. Global rows
+get no entity links, candidate hints, or curator callback — no retrieval path
+from a global row follows them.
 """
 
 from __future__ import annotations

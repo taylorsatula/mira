@@ -22,9 +22,13 @@ own data.
 Global memories (scope="global") are written to the shared store before the
 personal insert, inside ``DirectExecutionStrategy._process_and_store_memories``.
 A store failure raises before any personal row lands, so the sweep re-runs the
-segment; the store answers a repeated write with ``duplicate``, so the re-run
-does not double-store. Store outages are excluded from the content-failure
-budget for the same reason.
+segment. The re-run is a fresh model call, so nothing guarantees it re-emits the
+same text, and both dedup gates are probabilistic: ``memory_processor``'s 0.92
+similarity check against the local copy, which runs before the POST, and the
+store's exact whitespace-collapsed text hash followed by its own 0.92
+nearest-neighbour check. A re-run therefore usually stores nothing twice, and
+can store a reworded variant. Store outages are excluded from the
+content-failure budget for the same reason.
 """
 import json
 import logging
