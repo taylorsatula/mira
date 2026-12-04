@@ -1348,8 +1348,9 @@ def _check_global_memory_store() -> dict[str, Any]:
     # One 5s attempt, no retries: this check runs last inside the hard
     # PRE_SERVER_POST_DEADLINE_SECONDS budget whose gate failure action is park,
     # and the client default (3 attempts x 30s) would spend a third of that
-    # budget on a store host that is merely down. The lifespan boot step keeps
-    # the defaults, which its paginated pull needs.
+    # budget on a store host that is merely down. The lifespan boot step bounds
+    # its own compatibility probe the same way and keeps the retrying client for
+    # the paginated pull.
     client = GlobalMemoryStoreClient(
         url, get_api_key("global_memory_store"), timeout=5.0, max_retries=0
     )
