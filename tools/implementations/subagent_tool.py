@@ -22,7 +22,7 @@ and scratchpad SQLite tables sidebar_tool writes, through self.db (same
 per-user UserDataManager).
 
 Three operations manage that pool from the main conversation rather than from
-the agent that wrote it: `memory_inspect` (requires `agent_type`),
+the agent that wrote it: `memory_inspect` (requires `agent_type` or `agent_id`),
 `memory_update`, and `memory_deprecate` (one or more ids). Deprecation is the
 bound `agent_memory_max_count` alerts on, so this surface is how an agent's
 memory is compacted without a code change.
@@ -186,7 +186,13 @@ class SubagentTool(Tool):
             "  inspect (task_id?, interface_name?): list sidebar agent activity, "
             "or with task_id read one thread's details and scratchpad notes.\n"
             "  resolve (task_id): mark an activity thread resolved — "
-            "escalation-lifecycle closure, distinct from dismiss."
+            "escalation-lifecycle closure, distinct from dismiss.\n"
+            "  memory_inspect (agent_type, or agent_id): list one agent's memory "
+            "pool — the notes it carries between runs — with each row's integer id.\n"
+            "  memory_update (memory_id + at least one of content, justification, "
+            "status): rewrite one memory row by its integer id.\n"
+            "  memory_deprecate (memory_ids): retire one or more rows so they stop "
+            "loading into that agent's prompt."
         ),
         "input_schema": {
             "type": "object",
@@ -278,6 +284,34 @@ class SubagentTool(Tool):
                         "memory_deprecate only: one or more agent_memory ids "
                         "to mark deprecated."
                     ),
+                },
+                "agent_id": {
+                    "type": "string",
+                    "description": (
+                        "memory_inspect only, in place of agent_type: an agent "
+                        "whose pool agent_type cannot name — memory_curator, "
+                        "heartbeat, or an authored agent as 'agent:<name>'."
+                    ),
+                },
+                "memory_id": {
+                    "type": "integer",
+                    "description": (
+                        "memory_update only: the integer id memory_inspect "
+                        "returns for the row."
+                    ),
+                },
+                "content": {
+                    "type": "string",
+                    "description": "memory_update only: the replacement memory text.",
+                },
+                "justification": {
+                    "type": "string",
+                    "description": "memory_update only: the replacement justification.",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["active", "deprecated"],
+                    "description": "memory_update only: the row's new status.",
                 },
             },
             "required": ["operation"],
