@@ -639,7 +639,8 @@ class WebTool(Tool):
         try:
             from clients.vault_client import get_api_key
             api_key = get_api_key("kagi_api_key")
-        except FileNotFoundError:
+        except (FileNotFoundError, KeyError):
+            # FileNotFoundError: no mira/api_keys path; KeyError: the path exists without this field.
             self.logger.warning(
                 "kagi_api_key not set in Vault (mira/api_keys); using DuckDuckGo for search. "
                 "To run without Kagi deliberately, set the field to an empty value — "

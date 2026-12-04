@@ -616,9 +616,9 @@ else
     # Anthropic chat: no provider_key needed
     API_KEYS_ARGS+=(anthropic_key="${CONFIG_ANTHROPIC_KEY}" subcortical_key="${CONFIG_SUBCORTICAL_API_KEY}")
 fi
-if [ -n "$CONFIG_KAGI_KEY" ]; then
-    API_KEYS_ARGS+=(kagi_api_key="${CONFIG_KAGI_KEY}")
-fi
+# Written even when skipped: an empty kagi_api_key is web_tool's deliberate
+# no-Kagi opt-out, and deploy/docker/scripts/init-mira.sh seeds it the same way.
+API_KEYS_ARGS+=(kagi_api_key="${CONFIG_KAGI_KEY}")
 if [ "$CONFIG_EMBEDDING_PROVIDER" = "remote" ] && [ -n "$CONFIG_EMBEDDING_API_KEY" ]; then
     API_KEYS_ARGS+=("${EMBEDDING_VAULT_KEY_NAME}=${CONFIG_EMBEDDING_API_KEY}")
 fi
