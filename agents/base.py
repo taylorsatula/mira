@@ -1052,7 +1052,10 @@ def _get_tool_schemas(
             if tool:
                 schemas.append(tool.tool_schema)
         except Exception:
-            logger.debug("%s: Tool %s unavailable", agent_id, tool_name, exc_info=True)
+            logger.warning(
+                "%s: Tool %s could not be built; this run proceeds without it",
+                agent_id, tool_name, exc_info=True,
+            )
     return schemas
 
 

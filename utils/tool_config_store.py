@@ -275,35 +275,38 @@ def save_tool_config_update(
     credential_service = UserCredentialService()
     dm = get_user_data_manager(credential_service.user_id)
     dm._ensure_credentials_table()
-    conn = dm.connection
-    # Close any implicit read transaction left open by earlier statements so
-    # BEGIN IMMEDIATE cannot nest inside it.
-    conn.commit()
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        for field_name, value in secret_updates.items():
-            if value is None:
-                # Sentinel: field omitted/echoed — preserve existing, write nothing
-                continue
-            service_name = get_tool_secret_service_name(tool_name, field_name)
-            if value == "":
-                conn.execute(
-                    "DELETE FROM credentials "
-                    "WHERE credential_type = :ctype AND service_name = :service",
-                    {"ctype": SECRET_CREDENTIAL_TYPE, "service": service_name},
-                )
-            else:
-                _upsert_credential_row(dm, SECRET_CREDENTIAL_TYPE, service_name, value)
-        _upsert_credential_row(
-            dm,
-            TOOL_CONFIG_CREDENTIAL_TYPE,
-            tool_name,
-            json.dumps(public_config),
-        )
+    # The manager's lock spans the whole transaction: another thread's statement
+    # on this shared connection would otherwise commit it halfway.
+    with dm.lock:
+        conn = dm.connection
+        # Close any implicit read transaction left open by earlier statements so
+        # BEGIN IMMEDIATE cannot nest inside it.
         conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for field_name, value in secret_updates.items():
+                if value is None:
+                    # Sentinel: field omitted/echoed — preserve existing, write nothing
+                    continue
+                service_name = get_tool_secret_service_name(tool_name, field_name)
+                if value == "":
+                    conn.execute(
+                        "DELETE FROM credentials "
+                        "WHERE credential_type = :ctype AND service_name = :service",
+                        {"ctype": SECRET_CREDENTIAL_TYPE, "service": service_name},
+                    )
+                else:
+                    _upsert_credential_row(dm, SECRET_CREDENTIAL_TYPE, service_name, value)
+            _upsert_credential_row(
+                dm,
+                TOOL_CONFIG_CREDENTIAL_TYPE,
+                tool_name,
+                json.dumps(public_config),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
 
 
 def strip_secret_fields(tool_name: str, config: dict[str, Any]) -> dict[str, Any]:
