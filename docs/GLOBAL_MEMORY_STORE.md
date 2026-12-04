@@ -116,6 +116,7 @@ Instances pick up the deletion at their next restart. To find an id, list memori
 ## Limits
 
 - Another instance's new memories are visible only after this instance restarts.
+- The boot pull replaces the local `global_memories` table wholesale with the store's copy, so the first boot after configuring a store deletes any row an operator curated in that table directly. The instance logs how many rows it replaced. Curate through the store's HTTP API instead; a local row that is not in the store does not survive the next restart.
 - Two statements of one fact with different values (two different dates for one person's birthday) are close enough in vector space to count as duplicates. The first one written stays. Correction is by DELETE. An instance that submits a near-duplicate of a fact already in the store logs a warning naming both texts and stores nothing.
 - Personal memories that existed before the store was configured are not copied into it.
 - There is no per-user opt-out. Any user whose segments are extracted contributes.

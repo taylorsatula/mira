@@ -1516,10 +1516,12 @@ class LTMemoryDB:
 
         One transaction: delete every row, then insert the given rows. Used by
         the boot pull; the local copy is a mirror of the store, never a union.
+        A non-empty table at entry is logged after the commit, since those rows
+        may have been curated locally rather than pulled.
         Returns the number of rows inserted.
         """
         with self.session_manager.get_admin_session() as session:
-            session.execute_update("DELETE FROM global_memories")
+            removed = session.execute_update("DELETE FROM global_memories")
             rows = list(rows)
             for start in range(0, len(rows), 200):
                 chunk = rows[start:start + 200]
@@ -1545,7 +1547,15 @@ class LTMemoryDB:
                         """,
                         params,
                     )
-            return len(rows)
+            inserted = len(rows)
+
+        if removed:
+            logger.warning(
+                "Replaced %d previously stored global memories with the store's %d; "
+                "a row curated locally and absent from the store is now gone",
+                removed, inserted,
+            )
+        return inserted
 
     def insert_global_memory(self, row: GlobalMemoryRow) -> None:
         """Insert one row into the local copy; a repeated id is a no-op."""
