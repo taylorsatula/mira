@@ -5,7 +5,7 @@ tools, a prompt tophat authored in-session with Mira, and a state. Code
 provides the four templates; everything user-specific lives here.
 
 Blacklist: `heartbeat_tool` and `agent_tool` (NEVER_GRANTABLE_TOOLS) can
-never be granted, regardless of what a create/update call carries. Agents
+never be granted, regardless of what a create call carries. Agents
 do not arm, cancel, or edit heartbeats — the scheduler is owned by the
 user and by Mira in-session — and agents do not create other agents.
 """
@@ -225,38 +225,6 @@ def list_definitions(db, *, include_retired: bool = True) -> list[dict]:
             "SELECT * FROM agent_definitions WHERE state != 'retired' ORDER BY created_at ASC"
         )
     return [_row(r) for r in (rows or [])]
-
-
-def update_definition(db, key: str, changes: dict[str, Any], tool_names: set[str]) -> dict:
-    current = get_definition(db, key)
-    if not current:
-        raise ValueError(f"no agent {key!r}")
-    updates: dict[str, Any] = {}
-    if "name" in changes:
-        updates["name"] = validate_name(changes["name"])
-    if "template" in changes:
-        updates["template"] = validate_template(changes["template"])
-    if "prompt_tophat" in changes:
-        updates["prompt_tophat"] = validate_tophat(changes["prompt_tophat"])
-    if "tools" in changes:
-        updates["tools_json"] = json.dumps(validate_tools(tool_names, changes["tools"]))
-    if "display_name" in changes:
-        updates["display_name"] = str(changes["display_name"])[:120]
-    if "model_route" in changes:
-        updates["model_route"] = validate_model_route(changes["model_route"])
-    if "max_iterations" in changes:
-        updates["max_iterations"] = validate_max_iterations(changes["max_iterations"])
-    if "workdir" in changes:
-        updates["workdir"] = (str(changes["workdir"]).strip() or None) if changes["workdir"] is not None else None
-    if "min_interval_sec" in changes:
-        updates["min_interval_sec"] = validate_min_interval(changes["min_interval_sec"])
-    if not updates:
-        raise ValueError("no recognized fields to update")
-    updates["updated_at"] = _now()
-    assignments = ", ".join(f"{k} = :{k}" for k in updates)
-    updates["id"] = current["agent_id"]
-    db.execute(f"UPDATE agent_definitions SET {assignments} WHERE agent_id = :id", updates)
-    return get_definition(db, current["agent_id"])
 
 
 def set_state(db, key: str, state: str) -> dict:
