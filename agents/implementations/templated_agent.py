@@ -49,7 +49,8 @@ class TemplatedAgent(SidebarAgent):
 
     inherit_base_prompt = True
     max_iterations = 12
-    sanitize_untrusted_input = True
+    # Brief-derived work items are user- or MIRA-authored — no external/untrusted content rides the work item (same rationale as HeartbeatAgent).
+    sanitize_untrusted_input = False
 
     def __init__(self, tool_repo: 'ToolRepository', definition: dict):
         self.definition = definition
