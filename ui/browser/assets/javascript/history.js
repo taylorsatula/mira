@@ -30,6 +30,7 @@
  *   (filterReplyText, messageDisplayText, isSegmentSentinel,
  *   replyPartsFromRows, renderReplyParts, renderMarkdown, lastUserIndex)
  * - ui.js: hapticFeedback
+ * - cards.js: window.ViewCards.sync
  *
  * DEPENDENTS:
  * - messaging.js (beginExchange, notifyNewMessage)
@@ -104,6 +105,9 @@ async function loadInlineHistory() {
 			elements.inlineHistoryContainer.querySelector('.inline-history-message')?.remove();
 			InlineHistoryState.renderedAny = true;
 			elements.inlineHistorySentinel.after(fragment);
+			// The page's cards take their place before the anchoring below
+			// measures; on a narrow screen they sit inline and add height.
+			window.ViewCards.sync();
 		} else if (!InlineHistoryState.renderedAny && !InlineHistoryState.hasMore) {
 			// An empty conversation. Nothing else will say so, and a turn already
 			// under way owns the live region.

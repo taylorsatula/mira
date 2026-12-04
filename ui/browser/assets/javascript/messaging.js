@@ -13,7 +13,8 @@
  * - assistant_delta   raw model text, fed through ReplyFilter per entry_id
  * - thinking          reasoning text, shown live then folded into a drawer
  * - tool              ends the provider step (flush) and records the tool call;
- *                     the toolbar indicator is driven by core.js
+ *                     the toolbar indicator is driven by core.js; a completed
+ *                     viewcard_tool call carries a card slot (cards.js)
  * - context_reset     discards everything streamed so far for the turn
  * - model_error       informational notice, removed when the turn settles
  * The send promise settles once: complete | stopped (halt|disconnect|stall) |
@@ -34,6 +35,7 @@
  * - repulsion-feedback.js: window.repulsionFeedback
  * - inactivity-warning.js: window.inactivityWarningManager
  * - domain-knowledge.js: window.domainManager
+ * - cards.js: window.ViewCards (slot markup, sync, busy state)
  * - External: marked, DOMPurify
  *
  * FILTER LITERALS: THINK_OPEN and THINK_CLOSE, declared below the header, hold
@@ -44,7 +46,7 @@
  * withheld.
  *
  * LOAD ORDER:
- * After core.js and ui.js, before history.js.
+ * After core.js, ui.js and cards.js, before history.js.
  */
 
 // ========================================
@@ -601,7 +603,12 @@ function renderToolCall(part) {
 		+ '<div class="tool-call-body">'
 		+ (input ? `<div class="tool-call-section"><span class="tool-call-label">input</span><pre class="tool-call-pre">${escapeHtml(input)}</pre></div>` : '')
 		+ (output ? `<div class="tool-call-section"><span class="tool-call-label">output</span><pre class="tool-call-pre">${escapeHtml(output)}</pre></div>` : '')
-		+ '</div></div>';
+		+ '</div>'
+		// A viewcard_tool result carries a card; cards.js places it from this slot.
+		// Inside the element, because appendToolCall and the in-place re-renders
+		// keep only the first element of this markup.
+		+ window.ViewCards.slotMarkup(part)
+		+ '</div>';
 }
 
 function renderReplyParts(parts) {
@@ -704,6 +711,20 @@ async function sendMessage() {
 	elements.inputContainer.classList.remove('firing');
 }
 
+// A card action is a user message the model wrote in advance: it starts a turn
+// the way the composer does, without touching the composer's draft, its send
+// animation, or a pending attachment. cards.js disables the buttons while a turn
+// is in flight; the guard here covers a click that lands in between.
+function sendCardAction(prompt) {
+	if (streamingState.isGenerating) return;
+	window.repulsionFeedback.noteUserMessage(prompt);
+	window.inactivityWarningManager.trackActivity('message_sent');
+	hapticFeedback(100);
+	resetBadges();
+	runTurn(prompt, null);
+	scheduleLoadingScreen(CARD_ACTION_LOADING_DELAY_MS);
+}
+
 // ========================================
 // STREAMING STATE
 // ========================================
@@ -735,6 +756,9 @@ const streamingState = {
 };
 
 const DEFAULT_EMOTION = '🤖';
+// The composer path shows the loading screen only after its send animation and
+// a settle pause; a card action has no animation, so it waits this long instead.
+const CARD_ACTION_LOADING_DELAY_MS = 500;
 const TURN_FRAME_TYPES = new Set(['assistant_delta', 'thinking', 'tool', 'context_reset', 'model_error', 'provider_notice']);
 
 // Resolved once the page-load restore has decided what the response box shows;
@@ -795,6 +819,7 @@ function cancelGeneration() {
 
 function setGenerating(active) {
 	streamingState.isGenerating = active;
+	window.ViewCards.setBusy(active);
 	const btn = elements.sendButton;
 
 	if (active) {
@@ -1139,10 +1164,15 @@ function handleTurnFrame(frame) {
 				// Re-render in place: the card grows the result and never keeps a
 				// stale "ok" while the tool was still running.
 				if (part.el && part.el.isConnected) {
+					const stick = isNearBottom();
 					const holder = document.createElement('div');
 					holder.innerHTML = renderToolCall(part);
 					part.el.replaceWith(holder.firstElementChild);
 					part.el = holder.firstElementChild;
+					// A viewcard result places its card now rather than on the
+					// observer's microtask, so the follow below measures it.
+					window.ViewCards.sync();
+					followNewest(stick);
 				}
 				// Keep the settled card handle so a late tool_summary frame can
 				// swap its description in place; history rows carry no summary,
@@ -1532,6 +1562,7 @@ function createThinkingDrawer(thinkingText) {
 // ========================================
 
 window.sendMessage = sendMessage;
+window.sendCardAction = sendCardAction;
 window.cancelGeneration = cancelGeneration;
 window.handleFileSelect = handleFileSelect;
 window.downscaleImage = downscaleImage;

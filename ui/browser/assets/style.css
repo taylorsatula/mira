@@ -830,6 +830,361 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   border-top-right-radius: 0;
 }
 
+/* Cards (cards.js). One card per successful viewcard_tool result: in the lane
+   above on a wide screen, in the .card-slot inside its tool call on a narrow
+   one. The chrome below reads only tokens, so it follows dusk. */
+.viewcard {
+  animation: card-in var(--motion-enter) ease-out;
+}
+
+@keyframes card-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.card-type-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  min-height: 25px;
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  color: var(--card-ink, var(--muted-ink));
+  background-color: var(--paper-3);
+  background-image: var(--grain);
+  box-shadow: var(--emboss-inset);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  letter-spacing: var(--tracking-label);
+  line-height: var(--leading-tight);
+  text-transform: uppercase;
+}
+
+.button-pin,
+.card-expand {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  color: var(--muted-ink);
+  background-color: var(--parchment);
+  background-image: var(--grain);
+  box-shadow: var(--emboss-inset);
+}
+
+.button-pin {
+  border-bottom: 2px solid var(--line-strong);
+}
+
+.button-pin[hidden] {
+  display: none;
+}
+
+.button-pin[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--blue) 34%, transparent);
+  color: var(--blue-ink);
+  background-color: var(--blue-surface);
+}
+
+.card-expand {
+  box-shadow: var(--emboss-inset), inset 0 -1px 0 var(--line-strong);
+}
+
+.button-pin:hover,
+.card-expand:hover {
+  color: var(--ink);
+}
+
+.button-pin:focus-visible,
+.card-expand:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.card-expand-icon,
+.pin-icon {
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.card-expand-icon {
+  width: 16px;
+  height: 16px;
+  stroke-width: 2;
+  transition: transform var(--motion-normal) ease;
+}
+
+.card-expand[aria-expanded="true"] .card-expand-icon {
+  transform: rotate(180deg);
+}
+
+.pin-icon {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.7;
+}
+
+.viewcard.superseded {
+  opacity: 0.64;
+}
+
+.viewcard.collapsed {
+  border-radius: var(--radius-pill);
+}
+
+.viewcard.collapsed .viewcard-header {
+  min-height: 38px;
+  padding: var(--space-2) var(--space-4);
+}
+
+.viewcard.collapsed .viewcard-body,
+.viewcard.collapsed .viewcard-actions,
+.viewcard.collapsed .card-superseded-note {
+  display: none;
+}
+
+.card-superseded-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  padding: 0 var(--space-4) var(--space-4);
+  color: var(--muted-ink);
+  font-size: var(--text-sm);
+}
+
+/* Each typed card reads one hue family. The card-doc primitives read only the
+   --card-* variables, each with a neutral fallback for the content card, which
+   sets none. */
+.viewcard[data-card-type="calendar"],
+.viewcard[data-card-type="notification"][data-level="info"] {
+  --card-hue: var(--blue);
+  --card-surface: var(--blue-surface);
+  --card-ink: var(--blue-ink);
+}
+
+.viewcard[data-card-type="confirmation"],
+.viewcard[data-card-type="notification"][data-level="success"] {
+  --card-hue: var(--green);
+  --card-surface: var(--green-surface);
+  --card-ink: var(--green-ink);
+}
+
+.viewcard[data-card-type="notification"][data-level="warning"] {
+  --card-hue: var(--orange);
+  --card-surface: var(--orange-surface);
+  --card-ink: var(--orange-ink);
+}
+
+.viewcard[data-card-type="notification"][data-level="error"] {
+  --card-hue: var(--red);
+  --card-surface: var(--red-surface);
+  --card-ink: var(--red-ink);
+}
+
+.viewcard[data-card-type="calendar"],
+.viewcard[data-card-type="confirmation"],
+.viewcard[data-card-type="notification"] {
+  --card-label-ink: color-mix(in srgb, var(--card-ink) 78%, transparent);
+  --card-border: color-mix(in srgb, var(--card-hue) 35%, transparent);
+  --card-border-strong: color-mix(in srgb, var(--card-hue) 50%, transparent);
+  --card-wash: color-mix(in srgb, var(--card-hue) 9%, var(--paper));
+  background-color: var(--card-surface);
+}
+
+.viewcard[data-card-type="calendar"] .viewcard-body,
+.viewcard[data-card-type="confirmation"] .viewcard-body,
+.viewcard[data-card-type="notification"] .viewcard-body {
+  padding: var(--space-3);
+}
+
+.card-doc {
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--card-border, var(--line));
+  border-radius: var(--radius-control);
+  color: var(--card-ink, var(--ink));
+  background-color: var(--paper);
+  background-image: var(--grain);
+  background-size: 48px 48px;
+  box-shadow:
+    var(--highlight-inset),
+    inset 0 0 0 4px color-mix(in srgb, var(--card-hue, transparent) 4%, transparent);
+}
+
+.card-doc-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.card-doc-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding-bottom: var(--space-3);
+  border-bottom: 2px solid var(--card-border-strong, var(--line-strong));
+}
+
+.card-doc-identity {
+  min-width: 0;
+  flex: 1;
+}
+
+.card-doc-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-1);
+}
+
+.card-doc-label {
+  display: block;
+  color: var(--card-label-ink, var(--faint-ink));
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+  letter-spacing: var(--tracking-label);
+  line-height: var(--leading-tight);
+  text-transform: uppercase;
+}
+
+.card-doc-title {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--card-ink, var(--ink-strong));
+  font-size: var(--text-2xl);
+  letter-spacing: -0.025em;
+  line-height: 1.05;
+}
+
+/* Two classes deep so the thread's own paragraph margins do not reach an
+   inline card on a narrow screen. */
+.viewcard .card-doc-message {
+  margin: var(--space-1) 0 0;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  font-size: var(--text-md);
+  line-height: var(--leading-normal);
+}
+
+.viewcard .card-doc-message-strong {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-bold);
+}
+
+.card-doc-seal {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--card-hue) 26%, transparent);
+  border-radius: 50%;
+  color: var(--card-ink);
+  background: var(--card-surface);
+  box-shadow: var(--highlight-inset);
+  font-size: var(--text-2xl);
+  font-weight: var(--weight-heavy);
+  line-height: 1;
+}
+
+.viewcard .card-doc-failure {
+  margin: 0;
+  color: var(--red-ink);
+  font-size: var(--text-sm);
+}
+
+.calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: var(--space-1);
+}
+
+.calendar-weekday {
+  padding-bottom: var(--space-1);
+  color: var(--card-label-ink);
+  font-size: var(--text-xxs);
+  font-weight: var(--weight-bold);
+  letter-spacing: 0.05em;
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.calendar-day {
+  min-height: 54px;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: 1px solid color-mix(in srgb, var(--card-hue) 11%, transparent);
+  border-radius: var(--radius-control);
+  color: var(--card-ink);
+  background: var(--card-wash);
+}
+
+.calendar-day-empty {
+  border-color: transparent;
+  background: transparent;
+}
+
+.calendar-day-today {
+  border-color: var(--card-border-strong);
+  box-shadow: inset 0 0 0 1px var(--card-border-strong);
+}
+
+.calendar-day-number {
+  font-size: var(--text-md);
+  font-weight: var(--weight-bold);
+  line-height: var(--leading-tight);
+}
+
+.calendar-dots {
+  min-height: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+}
+
+.calendar-dot {
+  width: 5px;
+  height: 5px;
+  display: block;
+  border-radius: 50%;
+  background: var(--card-hue);
+  box-shadow: 0 0 0 1px var(--paper);
+}
+
+/* A narrow screen's cards sit in the tool call that produced them, and the
+   reply holding one takes the thread's full width so the card is not
+   squeezed by the bubble's measure. */
+.inline-history-assistant:has(.card-slot > .viewcard) {
+  width: 100%;
+  max-width: 100%;
+}
+
+.card-slot {
+  padding: 0 var(--space-2) var(--space-2);
+}
+
+.card-slot:empty {
+  display: none;
+}
+
+.card-slot .viewcard {
+  margin-bottom: 0;
+}
+
 #loading-screen {
   position: fixed;
   z-index: 50;
@@ -3817,6 +4172,10 @@ html[data-theme="dark"] .attachment-item img {
 
   .artifact-pane {
     display: none;
+  }
+
+  .calendar-day {
+    min-height: 48px;
   }
 
   #toolbar {
