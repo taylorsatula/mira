@@ -50,6 +50,9 @@ install_host_file() {
         # install silently. Applies to every caller — today the only targets
         # are the mira CLI wrapper and the systemd unit, both intended paths.
         mkdir -p "$dir" 2>/dev/null || sudo mkdir -p "$dir" || return 1
+        # Pin the mode: under a restrictive umask (027/077) mkdir leaves the
+        # new directory 750/700 and the 755 wrapper inside it unreachable.
+        chmod 755 "$dir" 2>/dev/null || sudo chmod 755 "$dir" || return 1
     fi
     if [ -w "$dir" ] && { [ ! -e "$target" ] || [ -w "$target" ]; }; then
         cp "$content" "$target" && chmod "$mode" "$target"
