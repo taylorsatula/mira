@@ -1516,11 +1516,15 @@ class LTMemoryDB:
 
         One transaction: delete every row, then insert the given rows. Used by
         the boot pull; the local copy is a mirror of the store, never a union.
-        A non-empty table at entry is logged after the commit, since those rows
-        may have been curated locally rather than pulled.
+        Ids present locally but absent from the store are logged after the
+        commit — those, and only those, may have been curated locally.
         Returns the number of rows inserted.
         """
         with self.session_manager.get_admin_session() as session:
+            local_ids = {
+                str(row["id"])
+                for row in session.execute_query("SELECT id FROM global_memories")
+            }
             removed = session.execute_update("DELETE FROM global_memories")
             rows = list(rows)
             for start in range(0, len(rows), 200):
@@ -1549,11 +1553,15 @@ class LTMemoryDB:
                     )
             inserted = len(rows)
 
-        if removed:
+        logger.info(
+            "Global memory copy replaced: %d local rows removed, %d inserted from the store",
+            removed, inserted,
+        )
+        lost = local_ids - {str(row["id"]) for row in rows}
+        if lost:
             logger.warning(
-                "Replaced %d previously stored global memories with the store's %d; "
-                "a row curated locally and absent from the store is now gone",
-                removed, inserted,
+                "%d locally stored global memories are absent from the store and were "
+                "deleted; a locally curated row is now gone", len(lost),
             )
         return inserted
 
