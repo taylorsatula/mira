@@ -1460,7 +1460,7 @@ class LTMemoryDB:
         with self.session_manager.get_session(resolved_user_id) as session:
             return session.execute_update("""
                 INSERT INTO memory_entities (memory_id, entity_id, user_id, created_at)
-                SELECT DISTINCT %(target_id)s, entity_id, %(user_id)s, NOW()
+                SELECT DISTINCT %(target_id)s, entity_id, %(user_id)s::uuid, NOW()
                 FROM memory_entities
                 WHERE memory_id = ANY(%(source_ids)s::uuid[])
                 ON CONFLICT (memory_id, entity_id) DO NOTHING
