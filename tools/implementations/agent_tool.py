@@ -206,7 +206,7 @@ class AgentTool(Tool):
             "run_id": row.get("run_id"),
             "agent": row.get("agent"),
             "status": row.get("status"),
-            "subject": row.get("subject"),
+            "subject": row.get("encrypted__subject"),
             "summary": row.get("encrypted__summary"),
             "payload": row.get("encrypted__payload"),
             "created_at": row.get("created_at"),

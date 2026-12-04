@@ -314,7 +314,7 @@ class SubagentResultsTrinket(StatefulTrinket):
     def _format_ledger_row(self, row: Dict[str, Any]) -> str:
         agent = row.get("agent", "unknown")
         status = row.get("status") or "unknown"
-        subject = row.get("subject") or ""
+        subject = row.get("encrypted__subject") or ""
         summary = row.get("encrypted__summary") or ""
         run_id = row.get("run_id", "")
         subject_attr = f' subject="{html.escape(subject, quote=True)}"' if subject else ""

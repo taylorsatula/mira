@@ -228,7 +228,7 @@ def _agents_and_briefs_columns(ctx: UserdataStepContext) -> None:
             run_id TEXT PRIMARY KEY,
             agent TEXT NOT NULL,
             status TEXT NOT NULL,
-            subject TEXT,
+            encrypted__subject TEXT,
             task_id TEXT,
             encrypted__summary TEXT,
             encrypted__payload TEXT,
