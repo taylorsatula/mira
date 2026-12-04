@@ -8,7 +8,7 @@
 - `spawn.py` — the one seam that starts an agent thread, and the process-global in-flight registry behind it. Open it before writing code that starts an agent or reports a refused spawn.
 - `specs.py` — one policy row per subagent type, and the lazy class import every dispatcher reads. Open it before adding a subagent type or changing what a type's results entry does.
 - `definitions.py` — the `agent_definitions` table: user-authored persistent agents (template, tophat, tool allowlist, state) and their create/read/state operations. Open it before changing what a persistent agent is, or what a create call accepts.
-- `results_store.py` — the `agent_results` ledger: every completed run's row, the 14-day archive sweep, and the read paths the trinket and `agent_tool` share. Open it before changing what a run leaves behind or how results are recalled.
+- `results_store.py` — the `agent_results` ledger: every completed run's row, the 14-day archive sweep (recalled rows are pinned against it), and the read paths the trinket, `agent_tool`, and `subagent_tool`'s dismiss share. Open it before changing what a run leaves behind or how results are recalled.
 - `dispatch.py` — the deterministic bridge from a fired brief to its agent: brief-state check, definition lookup, `min_interval_sec` and in-flight guards, spawn. No model is involved. Open it before changing when a fired brief does or does not run its agent.
 - `HOW_TO_BUILD_AN_AGENT.md` — the add-an-agent walkthrough: step recipe, tool-restriction limits, security checklist, offline verification floor. Open it before building, wiring, or restricting an agent.
 - `implementations/` — the concrete agents and the Mode Contract; its own map.
