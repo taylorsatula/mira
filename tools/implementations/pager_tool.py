@@ -372,7 +372,10 @@ class PagerTool(Tool):
             metadata: Optional metadata dict (location, etc.)
 
         Returns:
-            Dict with success status and message_id or error
+            Dict with success status and message_id or error. A recipient
+            with no active pager device returns success=False with
+            reason='no_active_device' so the caller can distinguish that
+            transient user state from a malformed delivery.
 
         Raises:
             ValueError: If parameters are invalid or delivery fails
@@ -401,7 +404,11 @@ class PagerTool(Tool):
             )
 
             if not pager_devices or len(pager_devices) == 0:
-                raise ValueError(f"No active pager device found for user {self.user_id}")
+                return {
+                    'success': False,
+                    'reason': 'no_active_device',
+                    'error': f"No active pager device found for user {self.user_id}",
+                }
 
             pager_id = pager_devices[0]['id']
 

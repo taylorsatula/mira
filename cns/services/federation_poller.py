@@ -11,10 +11,13 @@ message id, hex), so a re-fetched delivery is written once even across
 restarts; the ack itself is the at-least-once re-delivery gate.
 
 Ack policy: anything that can never succeed (unknown recipient, undecodable
-body) is logged and acked so it does not clog the inbox forever; anything
-unexpected (database error, pager failure) is left un-acked and retried on a
-later poll. Priority rides inside the body because lattice never puts it on
-the wire; pager priorities top out at 2, so higher lattice values clamp.
+body) is logged and acked so it does not clog the inbox forever; a recipient
+with no active pager is also dropped and acked — a transient user state, but
+the operator chose the loud drop over holding the inbox — at ERROR naming the
+loss. Anything unexpected (database error, pager failure) is left un-acked and
+retried on a later poll. Priority rides inside the body because lattice never
+puts it on the wire; pager priorities top out at 2, so higher lattice values
+clamp.
 """
 
 import json
@@ -115,9 +118,10 @@ class FederationInboxPoller:
         Deliver one fetched message; return normally when it can be acked.
 
         Permanently undeliverable deliveries (unknown recipient, undecodable
-        body) return normally so the caller acks them; unexpected failures
-        (database error, pager failure) raise, leaving the delivery in the
-        inbox for a later retry.
+        body) and a recipient with no active pager (transient, but dropped by
+        operator decision at ERROR) return normally so the caller acks them;
+        unexpected failures (database error, pager failure) raise, leaving the
+        delivery in the inbox for a later retry.
         """
         mid_hex = bytes(delivery.mid).hex()
 
@@ -185,12 +189,23 @@ class FederationInboxPoller:
             clear_user_context()
 
         if not result.get("success"):
-            # deliver_federated_message reports failure only for permanent
-            # per-user reasons (e.g. no active pager) — ack so it does not wedge the inbox.
-            logger.warning(
-                "Federated message %s for user %s not delivered: %s",
-                mid_hex, user_id, result.get("error"),
-            )
+            if result.get("reason") == "no_active_device":
+                # Operator decision (PR #78 review): a recipient merely between
+                # devices loses the page instead of holding the inbox; ERROR
+                # because the loss is silent to both sender and recipient.
+                logger.error(
+                    "Federated message %s from %s for user %r DROPPED, unrecoverable: "
+                    "recipient has no active pager device; acking so the inbox is not "
+                    "wedged. Content began: %.80s",
+                    mid_hex, from_address, username, content,
+                )
+            else:
+                # deliver_federated_message reports other failures as
+                # per-user rejections — ack so they do not wedge the inbox.
+                logger.warning(
+                    "Federated message %s for user %s not delivered: %s",
+                    mid_hex, user_id, result.get("error"),
+                )
             return
 
         logger.info("Delivered federated message %s from %s to user %s", mid_hex, from_address, user_id)
