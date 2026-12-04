@@ -7,7 +7,9 @@
  * (tools/implementations/viewcard_content.py). The body lives in an open
  * shadow root so the model's <style> cannot reach the page and the page's
  * rules cannot reach the body. DOMPurify runs here as a second gate over the
- * same allowlist, not as the only one.
+ * same allowlist and URL rules, not as the only one: the server's
+ * canonical string is what this parses, and a parse that disagrees with the
+ * server's would otherwise pass straight through.
  *
  * THEME:
  * The base sheet reads the page's tokens (--ink, --line, --blue-ink, ...).
@@ -26,12 +28,15 @@
  * After purify.min.js, before cards.js.
  */
 
-// CROSS-FILE-COUPLING: these two lists are the client twin of
-// tools/implementations/viewcard_content.py's HTML_TAGS | SVG_TAGS and
-// GLOBAL_ATTRIBUTES | HTML_ATTRIBUTES | SVG_ATTRIBUTES. The server refuses
-// anything outside its lists; a name the server accepts and this list lacks
-// is stripped here without a word, so a widened server allowlist must land
-// here in the same commit.
+// CROSS-FILE-COUPLING: these two lists, ALLOW_DATA_ATTR, and the URL rules in
+// the uponSanitizeAttribute hook are the client twin of
+// tools/implementations/viewcard_content.py's HTML_TAGS | SVG_TAGS,
+// GLOBAL_ATTRIBUTES | HTML_ATTRIBUTES | SVG_ATTRIBUTES plus its aria-/data-
+// prefixes, and its _validate_http_url / _validate_data_image /
+// _validate_local_fragment. The server refuses anything outside its rules; a
+// name the server accepts and this list lacks is stripped here without a word,
+// so a widened server allowlist must land here in the same commit. The server
+// writes xlink:href out as plain href, so only href reaches this list.
 const RICH_CONTENT_TAGS = [
 	'a', 'blockquote', 'br', 'code', 'dd', 'details', 'div', 'dl', 'dt', 'em',
 	'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'img',
@@ -93,7 +98,23 @@ const RICH_CONTENT_BASE_STYLES = `
 	}
 `;
 
+// The server's URL rules, restated: an image is a base64 data image, a link
+// (HTML or SVG <a>) is absolute http(s), and any other SVG href points inside
+// the card. DOMPurify's own URI check would pass an https image, which loads
+// from outside the page.
+const RICH_CONTENT_DATA_IMAGE = /^data:image\/(?:png|jpeg|gif|webp);base64,/i;
+const RICH_CONTENT_HTTP_URL = /^https?:\/\/[^/\s]/i;
+
 const richContentPurifier = DOMPurify(window);
+richContentPurifier.addHook('uponSanitizeAttribute', (node, data) => {
+	if (data.attrName === 'src') {
+		data.keepAttr = RICH_CONTENT_DATA_IMAGE.test(data.attrValue);
+	} else if (data.attrName === 'href') {
+		data.keepAttr = node.localName === 'a'
+			? RICH_CONTENT_HTTP_URL.test(data.attrValue)
+			: data.attrValue.startsWith('#');
+	}
+});
 // Links leave the page in a new tab. An SVG <a> is not an HTMLAnchorElement,
 // so it is matched by its own class and given the same two attributes.
 richContentPurifier.addHook('afterSanitizeAttributes', (node) => {
@@ -129,7 +150,7 @@ function renderRichContent(data) {
 		ALLOWED_TAGS: RICH_CONTENT_TAGS,
 		ALLOWED_ATTR: RICH_CONTENT_ATTRIBUTES,
 		ALLOW_ARIA_ATTR: true,
-		ALLOW_DATA_ATTR: false,
+		ALLOW_DATA_ATTR: true,
 		// Without it a body that opens with <style> parses that sheet into
 		// <head>, and DOMPurify returns the body alone: the sheet is dropped.
 		FORCE_BODY: true,

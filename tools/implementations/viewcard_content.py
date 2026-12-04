@@ -89,17 +89,39 @@ def normalize_content(content: str, content_mode: str) -> tuple[str, str]:
     elif content_mode != "html":
         raise ValueError("content_mode must be text, markdown, or html")
 
+    canonical = _canonicalize(content)
+    # The browser parses this string, not the tree validated above, and the two
+    # can disagree: html5lib's serializer writes a <style> element's text raw in
+    # any namespace, so `&lt;/style&gt;&lt;img src=...&gt;` that parsed as text
+    # inside an SVG <style> serializes to a real end tag and a real <img> the
+    # validator never saw. The canonical string is therefore parsed and
+    # validated again, and that second tree is the one the browser builds.
+    # DECLINED-ALTERNATIVE: requiring the re-serialization to match byte for
+    # byte. The serializer writes xlink:href as plain href and orders it by
+    # namespace first, so a valid SVG reference moves position on the second
+    # pass and would be refused for no change in meaning.
+    try:
+        _canonicalize(canonical)
+    except ValueError as error:
+        raise ValueError(
+            f"Generated content changes meaning once serialized ({error}). The usual cause is "
+            "escaped markup such as &lt;/style&gt; inside a <style> element; retry without it"
+        ) from error
+    return canonical, "html"
+
+
+def _canonicalize(content: str) -> str:
+    """Parse, validate, and re-serialize one HTML fragment."""
     fragment = html5lib.parseFragment(content, treebuilder="etree", namespaceHTMLElements=False)
     _remove_comments(fragment)
     _validate_fragment(fragment)
-    canonical = html5lib.serialize(
+    return html5lib.serialize(
         fragment,
         tree="etree",
         quote_attr_values="always",
         omit_optional_tags=False,
         alphabetical_attributes=True,
     )
-    return canonical, "html"
 
 
 def _remove_comments(fragment: object) -> None:

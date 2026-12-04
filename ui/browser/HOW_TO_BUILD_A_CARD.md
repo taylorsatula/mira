@@ -79,7 +79,7 @@ crm_mira's sheet has more (monogram, wash, tag pills, two-column details, totals
 - Size: `run()` refuses a card whose serialized result exceeds `orchestrator.TOOL_RESULT_MAX_CHARS`. The orchestrator truncates a longer persisted result mid-JSON, so the card would render live and then disappear on reload.
 - Actions: each action is a label and a prompt, and pressing it sends the prompt as the user's next message (`messaging.js:sendCardAction`). Buttons are disabled while a turn runs and on a superseded card.
 - Supersession: `supersedes_card_id` marks an older card superseded while the newer one is in the thread. The model gets card ids from earlier results in its context. An id it never saw matches nothing and does nothing.
-- Content cards: the client allowlist in `rich-content.js` is the twin of the server's in `viewcard_content.py`. Widen both in one commit, or the browser silently strips what the server accepted.
+- Content cards: the client allowlist and URL rules in `rich-content.js` are the twin of the server's in `viewcard_content.py`. Widen both in one commit, or the browser silently strips what the server accepted. The server validates its own canonical output a second time, so a serializer quirk cannot hand the browser markup that was never checked.
 
 ## Checking a new type
 
