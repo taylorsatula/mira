@@ -102,8 +102,23 @@ class SubagentResultsTrinket(StatefulTrinket):
         elif agent_type == 'memory_curator':
             self._handle_memory_curator(task_id, status, context, event)
         elif agent_type and agent_type.startswith('agent:'):
-            # Templated agents publish terminal events only; the ledger row
-            # is written by the base class before the publish.
+            # Templated agents publish pending at spawn and terminal events
+            # at completion: the pending entry is the in-flight render, and
+            # the ledger row (written by the base class before the terminal
+            # publish) is the terminal record that replaces it.
+            if status == 'pending':
+                if task_id in self.active_results:
+                    # An existing entry is the agent's own earlier update;
+                    # a late pending must not overwrite it.
+                    super().handle_update_request(event)
+                    return
+                self.active_results[task_id] = {
+                    'type': 'pending',
+                    'data': context,
+                    'received_turn': self.current_turn,
+                }
+                super().handle_update_request(event)
+                return
             if status in ('success', 'timeout', 'failed', 'rejected', 'skipped'):
                 self.active_results.pop(task_id, None)
                 super().handle_update_request(event)
