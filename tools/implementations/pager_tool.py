@@ -46,6 +46,8 @@ from utils.timezone_utils import (
 from utils.userdata_manager import get_user_data_manager
 from clients.llm_provider import get_llm_provider
 
+NO_ACTIVE_DEVICE_REASON = "no_active_device"
+
 
 def _validate_contact_name(name: Optional[str]) -> str:
     """Normalize and validate an address-book name (case-insensitive, no ':', '@' or whitespace)."""
@@ -407,7 +409,7 @@ class PagerTool(Tool):
             if not pager_devices or len(pager_devices) == 0:
                 return {
                     'success': False,
-                    'reason': 'no_active_device',
+                    'reason': NO_ACTIVE_DEVICE_REASON,
                     'error': f"No active pager device found for user {self.user_id}",
                 }
 
@@ -941,7 +943,7 @@ class PagerTool(Tool):
         # The receiver's over-length drop is a third-party defense only; a Mira
         # sender must never emit over-length, so this path runs the same
         # distill-or-reject gate the local branch does.
-        content, _, _ = self._apply_length_contract(content)
+        content, original_content, ai_distilled = self._apply_length_contract(content)
 
         sender = self.db.select(
             'pager_devices',
@@ -998,7 +1000,7 @@ class PagerTool(Tool):
                 f"(message_id: {mid.hex()})"
             )
 
-            return {
+            result = {
                 "success": True,
                 "message_id": mid.hex(),
                 "status": "queued_for_federation",
@@ -1006,6 +1008,12 @@ class PagerTool(Tool):
                 "to_address": recipient_address,
                 "message": f"Message queued for delivery to {recipient_address}"
             }
+            if ai_distilled:
+                # The wire body carries the distilled text; without this the
+                # receipt lets the model report the original was sent verbatim.
+                result["content"] = content
+                result["distillation_note"] = f"Message was distilled from {len(original_content)} to {len(content)} characters"
+            return result
 
         except Exception as e:
             self.logger.error(f"Failed to queue federated message: {e}")
@@ -1471,7 +1479,7 @@ class PagerTool(Tool):
             "message": f"Cleaned up {expired_count} expired message(s)"
         }
 
-    def _apply_length_contract(self, content: str) -> tuple:
+    def _apply_length_contract(self, content: str) -> tuple[str, Optional[str], bool]:
         """
         Enforce the pager length contract on outbound content, for the local
         and the federated send path alike: content over `max_message_length`

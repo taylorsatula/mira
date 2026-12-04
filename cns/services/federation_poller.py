@@ -158,8 +158,8 @@ class FederationInboxPoller:
             if len(content) > _MAX_CONTENT_LENGTH:
                 logger.warning(
                     "Federated message %s from %s: content is %d characters, over the "
-                    "%d-character receive cap; the message is destroyed here and the "
-                    "sender already holds a success receipt",
+                    "%d-character receive cap; the message is destroyed here and a "
+                    "Mira sender already holds a success receipt",
                     mid_hex, from_address, len(content), _MAX_CONTENT_LENGTH,
                 )
                 return
@@ -174,7 +174,7 @@ class FederationInboxPoller:
             logger.warning("Federated message %s: undecodable body (%s); dropping", mid_hex, e)
             return
 
-        from tools.implementations.pager_tool import PagerTool
+        from tools.implementations.pager_tool import NO_ACTIVE_DEVICE_REASON, PagerTool
 
         user_id = str(row["user_id"])
         try:
@@ -191,14 +191,14 @@ class FederationInboxPoller:
             clear_user_context()
 
         if not result.get("success"):
-            if result.get("reason") == "no_active_device":
+            if result.get("reason") == NO_ACTIVE_DEVICE_REASON:
                 # Operator decision (PR #78 review): a recipient merely between
                 # devices loses the page instead of holding the inbox; ERROR
                 # because the loss is silent to both sender and recipient.
                 logger.error(
                     "Federated message %s from %s for user %r DROPPED, unrecoverable: "
                     "recipient has no active pager device; acking so the inbox is not "
-                    "wedged. Content began: %.80s",
+                    "wedged. Content began: %.80r",
                     mid_hex, from_address, username, content,
                 )
             else:
