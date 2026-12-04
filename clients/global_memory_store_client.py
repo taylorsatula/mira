@@ -124,6 +124,11 @@ class GlobalMemoryStoreClient:
             response = self._http.request(method, f"{self._base_url}{path}", **kwargs)
         except httpx.HTTPError as e:
             raise GlobalMemoryStoreError(f"{method} {path} failed: {e}") from e
+        except RuntimeError as e:
+            # A concurrent deactivate (401/403 in another user's extraction)
+            # closed the client; as a bare RuntimeError the orchestrator would
+            # count this infrastructure event as a content-caused failure.
+            raise GlobalMemoryStoreError(f"{method} {path} failed on a closed store client: {e}") from e
         if response.status_code >= 400:
             raise GlobalMemoryStoreError(
                 f"{method} {path} returned HTTP {response.status_code}: {response.text[:300]}",
