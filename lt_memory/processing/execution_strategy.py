@@ -14,23 +14,76 @@ the segment only after this whole call returns. Every post-store step — entity
 links, candidate hints, the ``on_memories_stored`` callback — is therefore
 tolerate-and-log; a raise from one of them would surface as an unmarked segment
 whose next sweep re-inserts the same memories.
+
+Global memories (scope="global", offered only when the store is active) are
+written to the store and the local copy BEFORE the personal path runs, and
+never reach ``store_and_tend_extraction``: the store write is the only step
+whose failure must abort the segment before any personal row lands, because the
+sweep re-runs the whole segment and a failure after personal rows are inserted
+would re-insert them. What protects the re-run's global write is two
+probabilistic gates, not an idempotent POST — ``memory_processor``'s 0.92 dedup
+against the local copy, which runs before the POST, and the store's own 0.92
+nearest-neighbour check, with its exact whitespace-collapsed text hash as the
+conflict backstop
+— and a re-run is a fresh model call whose reworded text can miss both. Only a
+payload the store will never accept demotes the memory to personal; a rejected
+credential deactivates the store for the process, and every other failure raises
+so the sweep re-runs the segment — see ``classify_store_failure``. Global rows
+get no entity links, candidate hints, or curator callback — no retrieval path
+from a global row follows them.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Literal, Optional
 from uuid import UUID, uuid4
 
+from clients.global_memory_store_client import GlobalMemoryStoreError
 from clients.llm_provider import LLMProvider
 from lt_memory.db_access import LTMemoryDB
 from lt_memory.linking import LinkingService
-from lt_memory.models import ExtractedMemory, ProcessingChunk
+from lt_memory.models import MEMORY_SCOPE_GLOBAL, ExtractedMemory, ProcessingChunk
 from lt_memory.processing.extraction_engine import ExtractionEngine, ExtractionPayload
 from lt_memory.processing.memory_processor import MemoryProcessor
 from lt_memory.vector_ops import VectorOps
 
 logger = logging.getLogger(__name__)
+
+# CROSS-FILE-COUPLING: 422 is the only status
+# global_memory_store/src/global_memory_store/api.py returns for a payload it
+# will not store — FastAPI's MemoryIn validation (empty text, text over
+# MAX_TEXT_CHARS, a happens_at with no offset, an unparseable
+# contributor_user_id). Its other 4xx are the refused token (401) and an
+# unknown route (404). A status added there for a bad payload must be added
+# here, or a rejection that retrying cannot heal is retried forever.
+_PAYLOAD_REJECTION_STATUSES = frozenset({422})
+
+# A credential the store refuses. Retrying cannot heal it inside this process,
+# and every retry leaves its segment unmarked for the next sweep.
+_CREDENTIAL_REJECTION_STATUSES = frozenset({401, 403})
+
+StoreFailureAction = Literal["demote_to_personal", "deactivate_and_retry", "retry"]
+
+
+def classify_store_failure(status_code: Optional[int]) -> StoreFailureAction:
+    """Decide what a failed global-memory write means for its segment.
+
+    A payload-shaped rejection is the segment's own data: retrying re-sends the
+    same text, so the memory is kept as a personal one instead. A refused
+    credential is process-wide and permanent, so the store is deactivated —
+    which also stops extraction offering the global scope, so the sweep's
+    re-run stores the segment as personal rather than failing again. Every
+    other status, including a transport failure (``status_code`` None), 404,
+    408, 429 and any 5xx, is an outage: the segment stays unmarked for the
+    sweep, and ``_is_content_caused_extraction_failure`` keeps it off the
+    abandonment budget.
+    """
+    if status_code in _PAYLOAD_REJECTION_STATUSES:
+        return "demote_to_personal"
+    if status_code in _CREDENTIAL_REJECTION_STATUSES:
+        return "deactivate_and_retry"
+    return "retry"
 
 
 def persist_llm_entities(
@@ -228,17 +281,50 @@ class DirectExecutionStrategy:
             short_to_uuid=payload.short_to_uuid,
             memory_context=payload.memory_context,
             segment_id=segment_id,
+            global_scope_offered=payload.global_scope_offered,
         )
         if not result.memories:
             return []
-        return store_and_tend_extraction(
-            user_id=user_id,
-            segment_id=segment_id,
-            memories=result.memories,
-            vector_ops=self.vector_ops,
-            db=self.db,
-            linking=self.linking,
+
+        global_memories = [m for m in result.memories if m.scope == MEMORY_SCOPE_GLOBAL]
+        personal_memories = [m for m in result.memories if m.scope != MEMORY_SCOPE_GLOBAL]
+
+        from lt_memory.global_store import deactivate_global_store, write_global_memory
+
+        stored_ids: list[UUID] = []
+        for memory in global_memories:
+            try:
+                stored_ids.append(write_global_memory(memory, UUID(user_id), self.db))
+            except GlobalMemoryStoreError as e:
+                action = classify_store_failure(e.status_code)
+                if action == "demote_to_personal":
+                    logger.warning(
+                        "Global memory store will never accept this memory's payload "
+                        "(HTTP %s); keeping it as a personal memory instead of sharing "
+                        "it: %s",
+                        e.status_code, e,
+                    )
+                    personal_memories.append(memory)
+                    continue
+                if action == "deactivate_and_retry":
+                    deactivate_global_store(
+                        f"the store answered HTTP {e.status_code} to an authenticated write"
+                    )
+                raise
+
+        if not personal_memories:
+            return stored_ids
+        stored_ids.extend(
+            store_and_tend_extraction(
+                user_id=user_id,
+                segment_id=segment_id,
+                memories=personal_memories,
+                vector_ops=self.vector_ops,
+                db=self.db,
+                linking=self.linking,
+            )
         )
+        return stored_ids
 
 
 def create_execution_strategy(

@@ -9,6 +9,7 @@
 - `REMOTE_GATE.md` — the remote-access gate: what it protects, how the installer enables it, and how to enable, rotate, or disable it by hand. Open it when exposing an install beyond loopback.
 - `OFFLINE_MODELS.md` — the local llama-server endpoints, model-name configuration, and pre-start checklist. Open it before an offline-mode install.
 - `SEGMENT_SYSTEM.md` — the operator-level account of segments, sentinels, collapse, and live context compaction. Open it when explaining stored conversation history to an operator.
+- `GLOBAL_MEMORY_STORE.md` — the operator guide for the shared global memory store: host prerequisites, install, config, the `init`/`serve` commands, pointing an instance at it, deleting a memory, and the limits. Open it before setting up or troubleshooting the store.
 - `GLOSSARY.md` — one sentence per codebase-specific term, each naming the map or file that owns the detail. Open it when a term in a user message or a tool result does not decode.
 - `PEANUT_GALLERY_TOPHAT.md` — the Peanut Gallery redesign runbook: the pre-change audit (§1, line citations name `main` @ `531d73e`), the design, and the verification path. Open it when working on the standing session record or the steering contract.
 

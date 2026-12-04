@@ -46,6 +46,7 @@ from lt_memory.models import Memory, MemoryLink, TraversalResult, VALID_RELATION
 from utils.database_session_manager import get_shared_session_manager
 from utils.timezone_utils import utc_now, format_utc_iso
 from utils.tag_parser import format_memory_id, parse_memory_id
+from utils.untrusted_content import wrap_untrusted
 from utils.user_context import get_current_segment_id
 
 
@@ -446,6 +447,11 @@ class MemoryTool(Tool):
             )
 
             for memory in paginated_results[:5]:
+                if getattr(memory, 'source', 'personal') == 'global':
+                    # Global rows live outside the per-user memories table; a
+                    # traversal finds nothing and would run remove_dead_links.
+                    memory.linked_memories = []
+                    continue
                 related: List[TraversalResult] = linking_service.traverse_related(memory.id, depth=traversal_depth)
                 memory.linked_memories = [r["memory"] for r in related]
                 for i, linked in enumerate(memory.linked_memories):
@@ -527,12 +533,19 @@ class MemoryTool(Tool):
 
     def _format_memory_for_output(self, memory, links_by_id=None) -> Dict[str, Any]:
         """Format a Memory model for API output."""
+        source = getattr(memory, 'source', 'personal')
+        text = (
+            wrap_untrusted(memory.text, 'global_memory_shared')
+            if source == 'global'
+            else memory.text
+        )
         if links_by_id is None:
             links_by_id = self._memory_db.get_entity_links([memory.id])
         result = {
             "memory_id": format_memory_id(str(memory.id)),
             "full_uuid": str(memory.id),
-            "text": memory.text,
+            "source": source,
+            "text": text,
             "importance_score": round(memory.importance_score, 3),
             "similarity_score": round(memory.similarity_score, 3) if memory.similarity_score else None,
             "created_at": format_utc_iso(memory.created_at),
