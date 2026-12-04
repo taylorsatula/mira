@@ -261,7 +261,7 @@ class AuthConfig(BaseModel):
 class WorkerPoolsConfig(BaseModel):
     """Background executor thread-pool sizes."""
 
-    peanutgallery_workers: int = Field(default=1, ge=1, description="Peanut-gallery observer executor workers")
+    peanutgallery_workers: int = Field(default=1, ge=1, description="Peanut-gallery observer executor workers; keep at 1 — parallel passes break the FIFO ordering the pass-start record read relies on, re-introducing stale-record beats")
     orchestrator_encode_workers: int = Field(default=2, ge=1, description="Orchestrator dual-embedding encode executor workers")
     repulsion_rewriter_workers: int = Field(default=4, ge=1, description="Repulsion-rewrite executor workers")
 
