@@ -27,6 +27,7 @@ coordinates.
 
 import logging
 import base64
+import inspect
 import json
 import uuid
 import hashlib
@@ -607,46 +608,38 @@ class PagerTool(Tool):
            - Returns: Dict with cleanup stats
         """
         try:
-            if operation == "register_device":
-                return self._register_device(**kwargs)
-            elif operation == "send_message":
-                return self._send_message(**kwargs)
-            elif operation == "get_received_messages":
-                return self._get_received_messages(**kwargs)
-            elif operation == "get_sent_messages":
-                return self._get_sent_messages(**kwargs)
-            elif operation == "mark_message_read":
-                return self._mark_message_read(**kwargs)
-            elif operation == "get_devices":
-                return self._get_devices(**kwargs)
-            elif operation == "deactivate_device":
-                return self._deactivate_device(**kwargs)
-            elif operation == "cleanup_expired":
-                return self._cleanup_expired(**kwargs)
-            elif operation == "list_trusted_devices":
-                return self._list_trusted_devices(**kwargs)
-            elif operation == "revoke_trust":
-                return self._revoke_trust(**kwargs)
-            elif operation == "send_location":
-                return self._send_location(**kwargs)
-            elif operation == "register_username":
-                return self._register_username(**kwargs)
-            elif operation == "add_federation_contact":
-                return self._add_federation_contact(**kwargs)
-            elif operation == "remove_federation_contact":
-                return self._remove_federation_contact(**kwargs)
-            elif operation == "list_federation_contacts":
-                return self._list_federation_contacts(**kwargs)
-            else:
+            # Route to the appropriate operation, filtering kwargs to params
+            # the target method actually accepts. The repo filters unknown
+            # schema properties, but can't filter per-operation — schema-valid
+            # params like 'contact_address' pass through and crash methods
+            # that don't accept them.
+            operation_map = {
+                "register_device": self._register_device,
+                "send_message": self._send_message,
+                "get_received_messages": self._get_received_messages,
+                "get_sent_messages": self._get_sent_messages,
+                "mark_message_read": self._mark_message_read,
+                "get_devices": self._get_devices,
+                "deactivate_device": self._deactivate_device,
+                "cleanup_expired": self._cleanup_expired,
+                "list_trusted_devices": self._list_trusted_devices,
+                "revoke_trust": self._revoke_trust,
+                "send_location": self._send_location,
+                "register_username": self._register_username,
+                "add_federation_contact": self._add_federation_contact,
+                "remove_federation_contact": self._remove_federation_contact,
+                "list_federation_contacts": self._list_federation_contacts,
+            }
+            method = operation_map.get(operation)
+            if method is None:
                 self.logger.error(f"Unknown operation: {operation}")
                 raise ValueError(
                     f"Unknown operation: {operation}. Valid operations are: "
-                    "register_device, register_username, send_message, get_received_messages, "
-                    "get_sent_messages, mark_message_read, get_devices, "
-                    "deactivate_device, cleanup_expired, list_trusted_devices, "
-                    "revoke_trust, send_location, add_federation_contact, "
-                    "remove_federation_contact, list_federation_contacts"
+                    + ", ".join(operation_map)
                 )
+            accepted = set(inspect.signature(method).parameters)
+            filtered = {k: v for k, v in kwargs.items() if k in accepted}
+            return method(**filtered)
         except Exception as e:
             self.logger.error(f"Error executing {operation} in pager_tool: {e}")
             raise
