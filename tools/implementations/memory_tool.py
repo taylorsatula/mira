@@ -526,9 +526,6 @@ class MemoryTool(Tool):
     def _format_memory_for_output(self, memory) -> Dict[str, Any]:
         """Format a Memory model for API output."""
         source = getattr(memory, 'source', 'personal')
-        # A global row was written by another user on another instance: at this
-        # user's boundary its text is external content, so it crosses the wrap
-        # (which escapes markup itself) rather than reaching the tool result raw.
         text = (
             wrap_untrusted(memory.text, 'global_memory_shared')
             if source == 'global'

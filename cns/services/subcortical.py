@@ -621,9 +621,6 @@ class SubcorticalLayer:
             if len(words) > max_passage_words:
                 text = " ".join(words[:max_passage_words]) + "..."
 
-            # A global row was written by another user on another instance: at
-            # this user's boundary its text is external content, so it crosses
-            # the wrap (which escapes markup itself) instead of the bare escape.
             rendered = (
                 wrap_untrusted(text, 'global_memory_shared')
                 if memory.get('source') == 'global'
