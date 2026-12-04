@@ -156,6 +156,17 @@ def write_global_memory(memory: ExtractedMemory, contributor_user_id: UUID, db) 
         contributor_user_id=str(contributor_user_id),
     )
     stored = result.memory
+    if result.status == "duplicate" and stored.text != memory.text.strip():
+        # The store answers a near-duplicate with the row it already holds, so a
+        # corrected restatement of a stored fact is dropped here and this
+        # warning is the only record of it. The comparison strips because the
+        # store strips submitted text before hashing it, which is what keeps an
+        # idempotent sweep re-POST quiet.
+        logger.warning(
+            "Global memory NOT stored: the store answered 'duplicate' while holding "
+            "different text. submitted=%r already-stored=%r",
+            memory.text.strip()[:120], stored.text[:120],
+        )
     db.insert_global_memory(
         GlobalMemoryRow(
             id=stored.id,

@@ -116,7 +116,7 @@ Instances pick up the deletion at their next restart. To find an id, list memori
 ## Limits
 
 - Another instance's new memories are visible only after this instance restarts.
-- Two statements of one fact with different values (two different dates for one person's birthday) are close enough in vector space to count as duplicates. The first one written stays. Correction is by DELETE.
+- Two statements of one fact with different values (two different dates for one person's birthday) are close enough in vector space to count as duplicates. The first one written stays. Correction is by DELETE. An instance that submits a near-duplicate of a fact already in the store logs a warning naming both texts and stores nothing.
 - Personal memories that existed before the store was configured are not copied into it.
 - There is no per-user opt-out. Any user whose segments are extracted contributes.
 - `contributor_user_id` is asserted by the instance under a shared token. It supports cleanup by an operator and proves nothing.
