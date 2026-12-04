@@ -29,6 +29,7 @@ import logging
 from datetime import datetime
 from dataclasses import replace
 from typing import Any, Optional
+from uuid import UUID
 from fastapi import APIRouter, Request, Response, HTTPException, Depends
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import RedirectResponse
@@ -382,7 +383,7 @@ async def list_api_tokens(
 
 @router.delete("/api-tokens/{token_id}")
 async def revoke_api_token(
-    token_id: str,
+    token_id: UUID,
     response: Response,
     current_user: SessionData = Depends(get_current_session_user),
     auth_service: AuthService = Depends(get_auth_service)
@@ -390,7 +391,7 @@ async def revoke_api_token(
     """Revoke an API token by its ID."""
     request_id = generate_request_id()
     try:
-        success = await run_in_threadpool(auth_service.revoke_api_token, token_id)
+        success = await run_in_threadpool(auth_service.revoke_api_token, str(token_id))
         if success:
             api_response: SuccessResponse | ErrorResponse = create_auth_success_response(
                 data={"message": "Token revoked"},
@@ -1102,6 +1103,7 @@ async def webauthn_remove_credential(
 
 @router.get("/webauthn/credentials")
 async def webauthn_list_credentials(
+    response: Response,
     current_user: SessionData = Depends(get_current_session_user),
     webauthn_service: WebAuthnService = Depends(get_webauthn_service)
 ):
@@ -1118,6 +1120,7 @@ async def webauthn_list_credentials(
     except Exception as e:
         logger.error(f"[{request_id}] WebAuthn list credentials error: {e}", exc_info=True)
         api_response = create_auth_error_response(e, 500, request_id)
+        response.status_code = 500
         return api_response.to_dict()
 
 

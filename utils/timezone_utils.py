@@ -479,11 +479,13 @@ def format_relationship_duration(created_at: datetime) -> str:
         return f"{_fractional_duration(int(years), years - int(years), 'year')} {date_str}"
 
 
-# Mirrors the strptime mask accepted by local_datetime_to_utc_iso: a full local
-# wall time, no UTC designator, no offset. Seconds optional — punchclock_tool's
-# schema advertises '2025-01-02T09:00'.
+# A full local wall time, no UTC designator, no offset; seconds optional. The
+# date/time separator is T, t, or a space (ISO 8601 / RFC 3339 both admit the
+# space): a form this misses takes the lenient path, which resolves a nonexistent
+# or ambiguous daylight-saving wall time to an instant silently.
+# normalize_exact_local_wall_time rebuilds the T form local_datetime_to_utc_iso parses.
 _EXACT_LOCAL_WALL_TIME = re.compile(
-    r"^(?P<date>\d{4}-\d{2}-\d{2})[tT](?P<hour>\d{2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?$"
+    r"^(?P<date>\d{4}-\d{2}-\d{2})[tT ](?P<hour>\d{2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?$"
 )
 
 

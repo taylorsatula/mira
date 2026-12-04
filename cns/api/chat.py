@@ -19,6 +19,7 @@ second one, because a drifting TTL lets a legal turn outlive its lock.
 is changed here and nowhere else.
 """
 import base64
+import binascii
 import logging
 from typing import Any
 
@@ -182,17 +183,14 @@ class ChatEndpoint(PropagatingHandler):
                     )
                 try:
                     decoded = base64.b64decode(image, validate=True)
-                    if len(decoded) > MAX_IMAGE_SIZE_MB * 1024 * 1024:
-                        raise ValidationError(f"Image exceeds maximum size of {MAX_IMAGE_SIZE_MB}MB")
-
+                except binascii.Error as e:
+                    raise ValidationError(f"Invalid base64 image: {e}")
+                if len(decoded) > MAX_IMAGE_SIZE_MB * 1024 * 1024:
+                    raise ValidationError(f"Image exceeds maximum size of {MAX_IMAGE_SIZE_MB}MB")
+                try:
                     compressed = compress_image(decoded, image_type)
-
-                except ValidationError:
-                    raise
                 except ValueError as e:
                     raise ValidationError(f"Image compression failed: {e}")
-                except Exception as e:
-                    raise ValidationError(f"Invalid base64 image: {str(e)}")
 
             document_bytes: bytes | None = None
             if document:
@@ -206,10 +204,8 @@ class ChatEndpoint(PropagatingHandler):
                     document_bytes = base64.b64decode(document, validate=True)
                     if len(document_bytes) > MAX_DOCUMENT_SIZE_MB * 1024 * 1024:
                         raise ValidationError(f"Document exceeds maximum size of {MAX_DOCUMENT_SIZE_MB}MB")
-                except ValidationError:
-                    raise
-                except Exception as e:
-                    raise ValidationError(f"Invalid base64 document: {str(e)}")
+                except binascii.Error as e:
+                    raise ValidationError(f"Invalid base64 document: {e}")
 
             orchestrator = get_orchestrator()
             continuum_pool = get_continuum_pool()
