@@ -107,9 +107,10 @@ class LatticeClient:
                 ) from e
             except Exception as e:
                 raise RuntimeError(
-                    f"Vault is unreachable or refused authentication while reading "
-                    f"mira/services field lattice_service_secret (transport/auth outage, "
-                    f"not a missing secret): {e}"
+                    f"Vault is unreachable, refused authentication, or lacks client "
+                    f"configuration (VAULT_ADDR/VAULT_ROLE_ID) while reading "
+                    f"mira/services field lattice_service_secret (outage or "
+                    f"misconfiguration, not a missing secret): {e}"
                 ) from e
             if not isinstance(secret, str) or not secret:
                 raise ValueError("Vault mira/services field lattice_service_secret must be a non-empty string")
