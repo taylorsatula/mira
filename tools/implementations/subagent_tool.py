@@ -501,7 +501,7 @@ class SubagentTool(Tool):
         else:
             # Terminal results are popped from active_results; the ledger is
             # the only surface that still knows the task. The trinket's
-            # 'dismissed' handler archives the ledger rows by task_id.
+            # 'dismissed' handler archives the newest ledger row by task_id.
             agent_type = unarchived_agent_for_task(self.db, task_id)
             if agent_type is not None:
                 if not self._type_dismissable(agent_type):
@@ -532,11 +532,21 @@ class SubagentTool(Tool):
                 "task_id": task_id,
                 "error": "not found",
             }
+        if ledger_archived:
+            # Truthful about scope: a persistent agent's task_id spans every
+            # run, and one dismiss archives one (the newest) result.
+            message = (
+                f"Archived the newest result from {agent_type} for task "
+                f"{task_id[:8]}; older results from this agent, if any, "
+                "remain in the feed."
+            )
+        else:
+            message = f"Result {task_id[:8]} dismissed."
         return {
             "success": True,
             "task_id": task_id,
             "action": "dismissed",
-            "message": f"Result {task_id[:8]} dismissed.",
+            "message": message,
         }
 
     # inspect

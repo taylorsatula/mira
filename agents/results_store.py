@@ -197,26 +197,28 @@ def recall(db, run_id: str) -> dict | None:
 
 
 def archive_by_task_id(db, task_id: str) -> int:
-    """Archive every unarchived row for a work-item id (dismiss path)."""
+    """Archive the newest unarchived, unpinned row for a work-item id.
+
+    The dismiss path. Persistent agents reuse one task_id (the definition's
+    agent_id) across runs, so one dismiss takes the newest result only;
+    pinned rows are recall's forever rows and are never touched. Built-in
+    types mint a fresh task_id per run, where newest-only is the same
+    single row.
+    """
     ensure_results_table(db)
-    rows = db.execute(
-        "SELECT run_id FROM agent_results WHERE task_id = :t AND archived_at IS NULL",
+    row = db.fetchone(
+        "SELECT run_id FROM agent_results "
+        "WHERE task_id = :t AND archived_at IS NULL AND pinned = 0 "
+        "ORDER BY created_at DESC LIMIT 1",
         {"t": task_id},
     )
-    ids = [r["run_id"] for r in rows]
-    if not ids:
+    if row is None:
         return 0
-    now = format_utc_iso(utc_now())
-    for i in range(0, len(ids), 200):
-        chunk = ids[i:i + 200]
-        placeholders = ", ".join(f":p{j}" for j in range(len(chunk)))
-        params = {f"p{j}": rid for j, rid in enumerate(chunk)}
-        params["now"] = now
-        db.execute(
-            f"UPDATE agent_results SET archived_at = :now WHERE run_id IN ({placeholders})",
-            params,
-        )
-    return len(ids)
+    db.execute(
+        "UPDATE agent_results SET archived_at = :now WHERE run_id = :r",
+        {"now": format_utc_iso(utc_now()), "r": row["run_id"]},
+    )
+    return 1
 
 
 def unarchived_agent_for_task(db, task_id: str) -> str | None:
