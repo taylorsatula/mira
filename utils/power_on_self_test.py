@@ -1345,7 +1345,14 @@ def _check_global_memory_store() -> dict[str, Any]:
         return {"configured": False}
 
     provider = get_embeddings_provider(cache_enabled=False)
-    client = GlobalMemoryStoreClient(url, get_api_key("global_memory_store"))
+    # One 5s attempt, no retries: this check runs last inside the hard
+    # PRE_SERVER_POST_DEADLINE_SECONDS budget whose gate failure action is park,
+    # and the client default (3 attempts x 30s) would spend a third of that
+    # budget on a store host that is merely down. The lifespan boot step keeps
+    # the defaults, which its paginated pull needs.
+    client = GlobalMemoryStoreClient(
+        url, get_api_key("global_memory_store"), timeout=5.0, max_retries=0
+    )
     try:
         identity, cosine = check_store_compatibility(client, provider)
     finally:

@@ -111,9 +111,23 @@ def replace_global_memories_from_store(db, embeddings_provider) -> GlobalStoreBo
         return GlobalStoreBootResult(configured=False, active=False, memories_loaded=0)
 
     token = get_api_key("global_memory_store")
+
+    # The compatibility probe is one GET, so it gets one attempt: a store host
+    # that is down must not cost three connect timeouts before this step gives
+    # up and the instance serves from its local copy. Its timeout stays the
+    # client default because /v1/identity answers with a server-side embed on
+    # the store's first call after its own restart, which a cold local model
+    # makes slower than any bound worth imposing here — a probe that timed out
+    # on a healthy cold store would cost sharing for the whole process
+    # lifetime. The pull keeps the retrying client: it is many paged requests.
+    probe_client = GlobalMemoryStoreClient(url, token, max_retries=0)
+    try:
+        identity, _cosine = check_store_compatibility(probe_client, embeddings_provider)
+    finally:
+        probe_client.close()
+
     client = GlobalMemoryStoreClient(url, token)
     try:
-        identity, _cosine = check_store_compatibility(client, embeddings_provider)
         rows = list(client.iter_memories())
         for row in rows:
             if len(row.embedding) != identity.dimensions:
