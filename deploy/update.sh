@@ -885,6 +885,7 @@ if [ "$CANONICAL" = "yes" ]; then
     SERVICE_STOPPED="yes"
     stop_mira_service
     print_success "MIRA stopped"
+    run_with_status "Turning on Valkey's append-only file" enable_valkey_aof
 else
     print_info "Non-canonical root ${APP_DIR}: no service stop (the real install's service is never touched)."
     SERVICE_STOPPED="yes"

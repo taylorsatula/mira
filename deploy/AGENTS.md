@@ -24,7 +24,7 @@
 - `HOW_TO_MIGRATE_OLD_INSTALLS.txt` — the agent-run runbook for porting pre-2.0 data by hand. Open it when an install kept a database aside and the operator wants that data forward.
 - `docker/Dockerfile` — the thin application layer over `mira-base`: code copy, s6 tree, entrypoint, HEALTHCHECK, volume list. Open it before changing what a container build includes or which paths persist.
 - `docker/Dockerfile.base` — the heavy half of the container image: every system package and Python package a container starts with. Open it when a dependency or system package moves, or when a container needs something the thin layer cannot supply.
-- `docker/config/valkey.conf` — the container's Valkey config. Open it before changing how a container caches or persists.
+- `docker/config/valkey.conf` — the container's Valkey config; it keeps the append-only file on, as `deploy/lib/services.sh:enable_valkey_aof` does for host installs. Open it before changing how a container caches or persists.
 - `docker/config/vault.hcl` — the container's Vault config. Open it before changing container Vault storage or its listener.
 - `docker/s6-rc.d/` — the container supervision tree: longruns, oneshots, boot dependencies. Open it before changing container start order.
 - `lib/` — sourced bash helpers (output, elevation, services, Vault, provenance, state preservation, install-time probes); its own map.

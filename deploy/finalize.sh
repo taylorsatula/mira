@@ -82,6 +82,8 @@ chmod 600 "$SYSTEMONE_ENV_FILE"
 chown "$MIRA_USER:$MIRA_GROUP" "$SYSTEMONE_ENV_FILE" 2>/dev/null || chown "$MIRA_USER" "$SYSTEMONE_ENV_FILE"
 echo -e "${CHECKMARK}"
 
+run_with_status "Turning on Valkey's append-only file" enable_valkey_aof
+
 # Seed the config.py reconciliation baseline: the pristine release config.py the
 # operator's future edits are measured against. mira update carries operator
 # values forward against this baseline (deploy/lib/config_reconcile.py); without
