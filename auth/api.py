@@ -26,11 +26,12 @@ leaves the revoked cookie alive in the browser.
 """
 
 import logging
+from urllib.parse import quote
 from datetime import datetime
 from dataclasses import replace
 from typing import Any, Optional
 from uuid import UUID
-from fastapi import APIRouter, Request, Response, HTTPException, Depends
+from fastapi import APIRouter, Request, Response, HTTPException, Depends, Query
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -413,8 +414,17 @@ async def revoke_api_token(
         return api_response.to_dict()
 
 
+# CROSS-FILE-COUPLING: main.py:create_app's browser page routes.
+_BROWSER_PAGE_PATHS = frozenset(
+    f"/{page}{slash}"
+    for page in ("chat", "memories", "domaindocs", "settings")
+    for slash in ("", "/")
+)
+
+
 @router.get("/local/session", include_in_schema=False)
 def create_local_session(
+    next_page: str = Query("/chat", alias="next"),
     auth_service: AuthService = Depends(get_auth_service),
 ) -> RedirectResponse:
     """Bootstrap the single-mode local account and issue a browser session.
@@ -426,13 +436,16 @@ def create_local_session(
     `user@localhost` fixture only when no member account exists. Refused
     elsewhere with the same 404 as `/signup`: one unauthenticated GET
     on a multi install would create a stray row alongside public signups.
+
+    `next` returns the browser to the page that sent it here; anything but
+    a browser page path lands on `/chat`, so the hop redirects nowhere else.
     """
     if auth_mode() != "single":
         raise HTTPException(status_code=404, detail="Not found")
 
     _, session_token = auth_service.create_local_session()
     cookie_settings = auth_service.get_cookie_settings()
-    response = RedirectResponse("/chat", status_code=303)
+    response = RedirectResponse(next_page if next_page in _BROWSER_PAGE_PATHS else "/chat", status_code=303)
     response.set_cookie(
         key="session",
         value=session_token,
@@ -1124,18 +1137,21 @@ async def webauthn_list_credentials(
         return api_response.to_dict()
 
 
-def _page_auth_failure() -> HTTPException:
+def _page_auth_failure(page_path: str) -> HTTPException:
     """Where an unauthenticated page request goes, by mode.
 
     mira-OSS ships no `/login/` page (the CRM web redesign is omitted).
     Under `single` the auth surface itself bootstraps the session:
     `/v1/auth/local/session` provisions the local account, mints a cookie,
-    and bounces back to `/chat`. Under `multi` there is nothing to redirect
+    and bounces back to the page that was asked for. Under `multi` there is nothing to redirect
     to yet, so the page request fails with the standard 401 envelope and the
     operator's own sign-in surface is the entry point.
     """
     if auth_mode() == "single":
-        return HTTPException(status_code=302, headers={"Location": "/v1/auth/local/session"})
+        return HTTPException(
+            status_code=302,
+            headers={"Location": f"/v1/auth/local/session?next={quote(page_path, safe='/')}"},
+        )
     return _auth_http_exception(AuthError("UNAUTHORIZED", "Authentication required"), 401)
 
 
@@ -1160,11 +1176,11 @@ def get_current_user_for_pages(
         token = request.cookies.get("session")
 
     if not token:
-        raise _page_auth_failure()
+        raise _page_auth_failure(request.url.path)
     try:
         session_data = auth_service.validate_session(token, True)
         if not session_data:
-            raise _page_auth_failure()
+            raise _page_auth_failure(request.url.path)
 
         set_current_user_id(session_data.user_id)
         set_current_user_data(session_data.model_dump())
@@ -1172,4 +1188,4 @@ def get_current_user_for_pages(
         return session_data
 
     except AuthError:
-        raise _page_auth_failure()
+        raise _page_auth_failure(request.url.path)
