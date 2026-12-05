@@ -2,14 +2,19 @@
 
 MIRA's single-user mode auto-provisions a browser session for anyone who can
 reach port 1993. That is the right default on loopback and the wrong one on a
-tailnet or LAN. The remote gate closes that gap with one shared secret.
+tailnet or LAN. MIRA therefore binds `127.0.0.1` by default
+(`api_server.host`) and is reached from other devices through
+`tailscale serve`, a loopback proxy the gate treats as remote. The remote gate
+closes the remaining gap — every device on the tailnet — with one shared
+secret.
 
 ## What it does
 
 When the gate is enabled, every request from a non-loopback peer — pages,
 assets, the API, and the WebSocket — must carry a `mira_gate` cookie derived
 from the shared secret. Browser navigations without it are redirected to
-`/remote-gate`, a self-contained page that asks for the secret; API clients
+`/remote-gate`, a page that asks for the secret (its script is served from
+`/remote-gate.js`, which the gate also exempts); API clients
 get a `401` with code `REMOTE_GATE_REQUIRED`. Loopback peers are never gated,
 so local tooling, the installer's health checks, and the Docker healthcheck
 are unaffected.
@@ -80,7 +85,7 @@ Restart MIRA.
   is never parsed for the gate decision — its presence alone disqualifies the
   loopback exemption — so no header content can make a proxied request look
   local. The header is ignored from non-loopback peers.
-- `/remote-gate` and `/v1/auth/remote-gate` are the only exempt paths.
+- `/remote-gate`, its script `/remote-gate.js` and `/v1/auth/remote-gate` are the only exempt paths.
 - For HTTPS (recommended for a PWA over cellular), put `tailscale serve` in
   front: `tailscale serve --bg 1993` gives `https://<host>.<tailnet>.ts.net`
   with a valid certificate. The gate works over plain HTTP too — the tunnel

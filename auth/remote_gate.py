@@ -25,8 +25,8 @@ unguessable random token rather than opening the door.
 
 The cookie carries HMAC-SHA256(token, purpose) rather than the token itself,
 so the stored value is not the secret. Comparison is constant-time. The gate
-page and its submit endpoint are the only exempt paths; everything else —
-pages, assets, API, WebSocket — sits behind the check.
+page, its script and its submit endpoint are the only exempt paths; everything
+else — pages, assets, API, WebSocket — sits behind the check.
 """
 
 import hashlib
@@ -37,7 +37,7 @@ from typing import Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
 from cns.api.base import APIError, create_error_response, generate_request_id
@@ -46,10 +46,13 @@ logger = logging.getLogger(__name__)
 
 GATE_PATH = "/remote-gate"
 GATE_AUTH_PATH = "/v1/auth/remote-gate"
+# Served beside the page, not from /assets: /assets sits behind the gate, and the
+# strict CSP (script-src 'self') refuses the page's script if it is inline.
+GATE_SCRIPT_PATH = "/remote-gate.js"
 GATE_COOKIE = "mira_gate"
 _COOKIE_PURPOSE = b"mira-remote-gate-v1"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
-_EXEMPT_PATHS = frozenset({GATE_PATH, GATE_AUTH_PATH})
+_EXEMPT_PATHS = frozenset({GATE_PATH, GATE_AUTH_PATH, GATE_SCRIPT_PATH})
 
 # Process-lifetime cache. _UNSET = not yet read; None = gate disabled;
 # a string = the configured token (or, after a Vault failure, an unguessable
@@ -236,8 +239,13 @@ _GATE_PAGE = """<!DOCTYPE html>
   <button type="submit">Unlock</button>
   <p id="error" role="alert"></p>
 </form>
-<script>
-const params = new URLSearchParams(window.location.search);
+<script src="/remote-gate.js"></script>
+</body>
+</html>
+"""
+
+
+_GATE_SCRIPT = """const params = new URLSearchParams(window.location.search);
 let next = params.get('next') || '/';
 if (!next.startsWith('/') || next.startsWith('//') || next.includes('\\\\')) next = '/';
 const form = document.getElementById('gate');
@@ -265,15 +273,17 @@ form.addEventListener('submit', async (e) => {
     button.disabled = false;
   }
 });
-</script>
-</body>
-</html>
 """
 
 
 @router.get(GATE_PATH, include_in_schema=False)
 def gate_page() -> HTMLResponse:
     return HTMLResponse(_GATE_PAGE)
+
+
+@router.get(GATE_SCRIPT_PATH, include_in_schema=False)
+def gate_script() -> Response:
+    return Response(_GATE_SCRIPT, media_type="text/javascript")
 
 
 class GateSubmission(BaseModel):

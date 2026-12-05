@@ -9,20 +9,21 @@
 # HTTP call — we wait up to 15 min and stream nothing back until it lands.
 #
 # Unlike every other driver in this directory it does not source lib.sh: the
-# whole request runs on the libvirt host (`ssh "$HOST" … 'bash -s'`) against the
-# VM's API, so no payload is ever pushed into the VM. That remote block needs a
-# heredoc, and the heredoc IS its stdin — the one sanctioned place without
-# `ssh -n`.
+# whole request runs inside the VM (`ssh -J "$HOST" "$VM_USER@$VM_IP" … 'bash -s'`)
+# against MIRA on 127.0.0.1, since MIRA listens only on the VM's loopback. That
+# remote block needs a heredoc, and the heredoc IS its stdin — the one
+# sanctioned place without `ssh -n`.
 #
 # Environment overrides:
-#   MIRA_HOST   ssh target of the libvirt host (required; no default — export
-#               it or pass --host USER@HOST)
-#   MIRA_DOMAIN libvirt domain to resolve (default ubuntu_vm)
-#   MIRA_VM_IP  skip domifaddr resolution if you already know the IP
+#   MIRA_LIBVIRT_HOST  ssh target of the libvirt host (required; no default —
+#                      export it or pass --host USER@HOST)
+#   MIRA_DOMAIN        libvirt domain to resolve (default ubuntu_vm)
+#   MIRA_VM_IP         skip domifaddr resolution if you already know the IP
+#   MIRA_VM_USER       ssh user inside the VM (default ubuntu)
 #
 # Options:
 #   -m, --message TEXT   the message to send (required)
-#       --host USER@HOST  override MIRA_HOST for this call
+#       --host USER@HOST  override MIRA_LIBVIRT_HOST for this call
 #       --raw             print the full JSON reply instead of just the text
 #   -h, --help           this help
 #
@@ -32,9 +33,10 @@
 
 set -euo pipefail
 
-HOST="${MIRA_HOST:-}"
+HOST="${MIRA_LIBVIRT_HOST:-}"
 DOMAIN="${MIRA_DOMAIN:-ubuntu_vm}"
 VM_IP="${MIRA_VM_IP:-}"
+VM_USER="${MIRA_VM_USER:-ubuntu}"
 MSG=""
 RAW="no"
 
@@ -49,7 +51,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$HOST" ]]; then
-    echo "error: no libvirt host set — export MIRA_HOST=<user>@<libvirt-host> or pass --host <user>@<libvirt-host> (see --help)" >&2
+    echo "error: no libvirt host set — export MIRA_LIBVIRT_HOST=<user>@<libvirt-host> or pass --host <user>@<libvirt-host> (see --help)" >&2
     exit 2
 fi
 
@@ -71,12 +73,12 @@ fi
 # Base64 carries the message through both ssh and shell quoting unharmed.
 MSG_B64=$(printf '%s' "$MSG" | base64 | tr -d '\n')
 
-# Everything below runs on the libvirt host, against the VM's API.
+# Everything below runs inside the VM, against MIRA on its loopback.
 # NOTE: no ssh -n here — the heredoc IS stdin (gotcha 1: -n is for command
 # execution only, never pipe/stream transfers).
-ssh "$HOST" VM_IP="$VM_IP" MSG_B64="$MSG_B64" RAW="$RAW" 'bash -s' <<'REMOTE'
+ssh -J "$HOST" "$VM_USER@$VM_IP" MSG_B64="$MSG_B64" RAW="$RAW" 'bash -s' <<'REMOTE'
 set -euo pipefail
-BASE="http://${VM_IP}:1993"
+BASE="http://127.0.0.1:1993"
 JAR=$(mktemp)
 trap 'rm -f "$JAR"' EXIT
 

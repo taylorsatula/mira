@@ -7,13 +7,18 @@ newer turn; a follow-up never arms a second timer, so one turn yields at most
 one nudge. Pending timers are in-memory only: a restart drops them, which is
 intended, because the message on the other side of a restart is stale anyway.
 
-When the timer fires it re-checks the world under the same per-user lock the
-chat transports use, because state may have moved in the two minutes: the
-segment may have collapsed or paused, the user may have replied, or the model
-may decide silence is correct. Every gate fails closed to silence. The model
-is asked once, with no tools, and the reply must be a single JSON object;
-anything other than a clean `{"follow_up": true, "message": ...}` persists
-nothing.
+When the timer fires it re-checks the world, because state may have moved in
+the two minutes: the segment may have collapsed or paused, the user may have
+replied, or the model may decide silence is correct. Every gate fails closed
+to silence. The model is asked once, with no tools, and the reply must be a
+single JSON object; anything other than a clean
+`{"follow_up": true, "message": ...}` persists nothing.
+
+The model call runs without the turn lock, as in `background_job_notice.py`:
+the lock guards the write, not the generation. A user who writes while the
+nudge is being composed gets an ordinary turn instead of a busy rejection;
+the write then takes the per-user lock the chat transports use, reloads, and
+drops the nudge if a turn is running or the user has spoken.
 
 A delivered follow-up is an ordinary assistant message stamped
 `follow_up: true` (plus `segment_id`/`turn_id`), pushed through the same
@@ -141,30 +146,29 @@ def run_follow_up(user_id: str, segment_id: str | None, anchor_id: str) -> None:
 def _fire(user_id: str, segment_id: str | None, anchor_id: str) -> None:
     from cns.infrastructure.continuum_pool import get_continuum_pool
 
+    pool = get_continuum_pool()
+    snapshot = _load_anchor(pool, user_id, segment_id, anchor_id)
+    if snapshot is None:
+        return
+    message = _compose_follow_up(snapshot[2])
+    if not message:
+        return
+
     lock = _get_request_lock()
     token = lock.acquire(user_id)
     if token is None:
-        logger.info("Follow-up for user %s dropped: turn lock held", user_id)
+        logger.info("Follow-up for user %s dropped: a turn is in progress", user_id)
         return
-    renewal_stop = lock.start_renewal(user_id, token)
     try:
-        pool = get_continuum_pool()
+        # A fresh load under the lock: get_or_create stages the cache epoch
+        # begin_work's compare-and-set consumes, and a user message that
+        # landed while the nudge was composed wins.
         snapshot = _load_anchor(pool, user_id, segment_id, anchor_id)
         if snapshot is None:
             return
-        continuum, sentinel, messages = snapshot
-        message = _compose_follow_up(messages)
-        if not message:
-            return
-        # The model call ran without the segment being re-checked; re-verify
-        # before writing so a user message that landed mid-composition wins.
-        snapshot = _load_anchor(pool, user_id, segment_id, anchor_id)
-        if snapshot is None:
-            return
-        continuum, sentinel, messages = snapshot
+        continuum, sentinel, _messages = snapshot
         _persist_and_push(pool, continuum, user_id, sentinel, message)
     finally:
-        renewal_stop.set()
         lock.release(user_id, token)
 
 
@@ -235,15 +239,22 @@ def _compose_follow_up(messages: list[Message]) -> str | None:
         logger.warning("Follow-up call failed: %s", exc)
         return None
 
-    decision = _parse_decision(raw)
-    if decision is None:
-        logger.info("Follow-up decision unparseable; staying silent (%r)", raw[:200])
+    try:
+        decision = _parse_decision(raw)
+    except ValueError as exc:
+        logger.info("Follow-up decision unparseable (%s); staying silent (%r)", exc, raw[:200])
         return None
+    if decision is None:
+        logger.info("Follow-up: the model chose silence")
     return decision
 
 
 def _parse_decision(raw: str) -> str | None:
-    """Strict JSON contract: {"follow_up": bool, "message": str?}."""
+    """Strict JSON contract: {"follow_up": bool, "message": str?}.
+
+    Returns the message, or None for `{"follow_up": false}`; raises ValueError
+    for anything outside the contract.
+    """
     text = raw.strip()
     if text.startswith("```"):
         # Tolerate a fenced block despite the prompt forbidding one.
@@ -254,21 +265,21 @@ def _parse_decision(raw: str) -> str | None:
     except json.JSONDecodeError:
         start, end = text.find("{"), text.rfind("}")
         if start == -1 or end <= start:
-            return None
+            raise ValueError("no JSON object") from None
         try:
             data = json.loads(text[start : end + 1])
         except json.JSONDecodeError:
-            return None
+            raise ValueError("no JSON object") from None
     if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    if data.get("follow_up") is False:
         return None
     if data.get("follow_up") is not True:
-        return None
+        raise ValueError("follow_up is not a boolean")
     message = data.get("message")
-    if not isinstance(message, str):
-        return None
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("follow_up true without a message")
     message = message.strip()
-    if not message:
-        return None
     if len(message) > FOLLOW_UP_MAX_MESSAGE_CHARS:
         message = message[:FOLLOW_UP_MAX_MESSAGE_CHARS].rstrip()
     return message

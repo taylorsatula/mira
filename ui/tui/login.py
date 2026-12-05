@@ -24,6 +24,8 @@ Bootstrap chain (server contracts, verified live):
 
 from __future__ import annotations
 
+import time
+
 import httpx
 
 from .endpoints import EndpointConfig, EndpointStore
@@ -190,7 +192,7 @@ def mint_api_token(base_url: str, token_name: str = _TOKEN_NAME) -> str:
             raise LoginError(f"csrf: 2xx without data.csrf_token: {data}")
 
         for attempt in range(1, 5):
-            name = token_name if attempt == 1 else f"{token_name}-{attempt}"
+            name = token_name if attempt == 1 else f"{token_name}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{attempt}"
             response = _request(
                 client, "POST", base_url + _API_TOKENS_PATH, "api-tokens",
                 headers={**headers, **csrf_headers(csrf_token)},

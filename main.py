@@ -34,6 +34,7 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -85,6 +86,7 @@ UI_BROWSER_FILES = (
     "memories/index.html",
     "domaindocs/index.html",
     "settings/index.html",
+    "verify-magic-link/index.html",
     "favicon.ico",
     "apple-touch-icon.png",
     "manifest.json",
@@ -279,9 +281,10 @@ async def lifespan(app: FastAPI):
     asyncio.get_running_loop().run_in_executor(None, check_for_update)
 
     # Collapse any segments stale during downtime through the existing event pipeline.
-    # check_timeouts() publishes SegmentTimeoutEvent for stale segments, which the
-    # collapse handler processes (summary + extraction). The 6-hour extract_unprocessed_segments
-    # sweep catches any that fail.
+    # check_timeouts() publishes SegmentTimeoutEvent for stale segments; the bus is
+    # synchronous, so each collapse (summary + extraction) finishes here, before the
+    # server binds, and check_timeouts logs each one. The 6-hour
+    # extract_unprocessed_segments sweep catches any that fail.
     from cns.services.segment_timeout_service import get_timeout_service
     timeout_service = get_timeout_service(orchestrator.event_bus)
     try:
@@ -289,7 +292,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.critical(f"Startup stale-segment timeout check failed: {e}")
         raise RuntimeError(f"segment_timeout_check failed - cannot start MIRA: {e}") from e
-    logger.info("Startup timeout check complete (stale segments will collapse via event pipeline)")
+    logger.info("Startup timeout check complete")
 
     from clients.vault_client import test_vault_connection
     vault_status = test_vault_connection()
@@ -342,10 +345,6 @@ async def lifespan(app: FastAPI):
     from cns.services.federation_poller import stop_federation_inbox_poller
     stop_federation_inbox_poller()
     scheduler_service.stop()
-
-    from cns.api.websocket_chat import close_all_connections
-    await close_all_connections()
-    logger.info("WebSocket connections closed")
     
     if orchestrator.event_bus:
         orchestrator.event_bus.shutdown()
@@ -400,7 +399,10 @@ def create_app() -> FastAPI:
         title="MIRA",
         description="A lil Brain-in-a-Box",
         version=(Path(__file__).resolve().parent / "VERSION").read_text().strip(),
-        lifespan=lifespan
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     
     @app.exception_handler(ValidationError)
@@ -512,7 +514,7 @@ def create_app() -> FastAPI:
     # Middleware stack (order matters — applied in reverse registration order)
     from utils.perf import PerfMiddleware
     app.add_middleware(PerfMiddleware)
-    # CSP posture is governed by MIRA_CSP=off|strict, parsed strictly when
+    # CSP posture is governed by MIRA_CSP=strict|off (strict by default), parsed strictly when
     # this constructor runs (auth/security_middleware.py). It takes no
     # importmap hash: the browser client (ui/browser/) loads no import map.
     app.add_middleware(SecurityHeadersMiddleware)
@@ -600,6 +602,11 @@ def create_app() -> FastAPI:
     async def serve_settings():
         return FileResponse(UI_BROWSER_DIR / "settings" / "index.html")
 
+    # Ungated: the multi-mode email sign-in lands here before any session exists.
+    @app.get("/verify-magic-link", include_in_schema=False)
+    async def serve_verify_magic_link():
+        return FileResponse(UI_BROWSER_DIR / "verify-magic-link" / "index.html")
+
     @app.get("/apple-touch-icon.png", include_in_schema=False)
     async def serve_apple_touch_icon():
         return FileResponse(UI_BROWSER_DIR / "apple-touch-icon.png")
@@ -617,6 +624,53 @@ def create_app() -> FastAPI:
     app.mount("/assets", StaticFiles(directory=UI_BROWSER_DIR / "assets"), name="assets")
 
     return app
+
+
+
+async def _serve(app: FastAPI, hypercorn_config) -> None:
+    """Serve under Hypercorn, stopping chat turns and closing chat WebSockets before Hypercorn waits on connections.
+
+    Hypercorn's shutdown awaits `Server.wait_closed()`, which returns only after
+    every open connection has ended, and runs the lifespan shutdown after that. A
+    chat socket ends only when this side closes it, so the close happens in the
+    shutdown trigger: left to the lifespan, one connected client keeps the process
+    alive and not listening — a supervisor stop ends in SIGKILL, and a
+    `restart_mira` restart never exits while a tab stays open. HTTP chat turns
+    in flight are stopped first for the same reason: their worker threads keep
+    the process alive until they finish. Passing a
+    shutdown_trigger turns off Hypercorn's own signal handlers, so SIGINT and
+    SIGTERM (the signal `utils/self_restart.py` sends) are installed here.
+    """
+    import hypercorn.asyncio
+    from cns.api.chat import cancel_in_flight_turns
+    from cns.api.websocket_chat import close_all_connections
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+
+    # ACCEPTED-RESIDUAL (2026-12-04): scheduled-job provider calls (follow-up, background-job
+    # notice, collapse/extraction) are not cancelled here; asyncio.run joins them at exit, so a
+    # stop waits up to the supervisor's stop timeout before SIGKILL. Those paths tolerate a crash.
+    async def shutdown_trigger() -> None:
+        await stop.wait()
+        stopped = cancel_in_flight_turns()
+        if stopped:
+            logger.warning("Shutdown stopped %d HTTP chat turn(s) in flight; each keeps its partial reply", stopped)
+        logger.info("Shutdown signal received; closing WebSocket connections")
+        try:
+            await close_all_connections()
+        except Exception:
+            logger.error(
+                "Closing WebSocket connections failed; shutdown continues, and a "
+                "client still connected holds the process until it disconnects",
+                exc_info=True,
+            )
+            return
+        logger.info("WebSocket connections closed")
+
+    await hypercorn.asyncio.serve(app, hypercorn_config, shutdown_trigger=shutdown_trigger)
 
 
 def main():
@@ -638,7 +692,6 @@ def main():
         logger.info(f"Starting MIRA on {config.api_server.host}:{config.api_server.port}")
         
         # HTTP/2 is required to prevent connection blocking during streaming
-        import hypercorn.asyncio
         from hypercorn import Config
         
         logger.info("Starting with Hypercorn (HTTP/2 enabled)")
@@ -662,7 +715,7 @@ def main():
         from utils.power_on_self_test import run_pre_server_post_gate
         run_pre_server_post_gate()
         
-        asyncio.run(hypercorn.asyncio.serve(create_app(), hypercorn_config))
+        asyncio.run(_serve(create_app(), hypercorn_config))
 
         # An in-process restart request (bash_tool restart_mira) SIGTERMed
         # this process at the requesting turn's end; hypercorn's graceful

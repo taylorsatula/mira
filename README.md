@@ -231,10 +231,10 @@ Run interactively (setup wizard) or headless with environment variables:
 
 ```bash
 # Interactive setup
-docker run -it -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 1993:1993 mira:latest
+docker run -it -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 127.0.0.1:1993:1993 mira:latest
 
 # Headless (non-interactive)
-docker run -e MIRA_PROVIDER_KEY=lr_xxx -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 1993:1993 mira:latest
+docker run -e MIRA_PROVIDER_KEY=lr_xxx -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 127.0.0.1:1993:1993 mira:latest
 ```
 
 Vault data persists in the `mira-data` volume. User data (uploaded and generated files, per-user tool data) persists in the `mira-userdata` volume, conversations in the `mira-pgdata` volume, Valkey state in the `mira-valkey` volume, and the backups MIRA takes before each database upgrade in the `mira-backups` volume. Always re-create the container with the same named volumes — without them, recreating the container attaches fresh empty volumes and loses those files and every conversation.
@@ -250,6 +250,15 @@ credentials, automations, and API tokens for other clients).
 The browser client works only in single-user mode. A multi-user install
 (`MIRA_AUTH_MODE=multi`) has no browser sign-in page; use the terminal client
 below.
+
+MIRA listens only on the machine it runs on (`127.0.0.1:1993`): on a
+single-user install, anyone who can reach the port gets your session, so other
+devices reach it through Tailscale, with the remote gate on
+([docs/REMOTE_GATE.md](docs/REMOTE_GATE.md)), rather than over your LAN. The Docker image
+binds every interface inside the container; publish it on the host's loopback
+(`-p 127.0.0.1:1993:1993`) as in the commands above. Don't run it with
+`--network host`: the container then shares the host's interfaces, so MIRA
+listens on every one of them.
 
 To reach MIRA from your phone while you're away from home, answer yes to the
 installer's phone-access question (or set `tailscale: yes` in a `--config`

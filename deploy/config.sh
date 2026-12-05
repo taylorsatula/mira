@@ -136,8 +136,15 @@ if [ -d "/opt/mira/app" ]; then
     if [ -f "/opt/mira/app/deploy/update.sh" ]; then
         EXISTING_KIND="reinstall"
         CONTINUE_WORD="reinstall"
-        print_info "That install can update itself in place -- run: mira update"
-        print_info "(a reinstall is only needed when that refuses; its message says so)."
+        # update.sh lands with the code copy (python.sh), the CLI only in finalize.sh, so an
+        # install that stopped between them carries update.sh with no way to run it.
+        if [ -x "$MIRA_CLI_PATH" ]; then
+            print_info "That install can update itself in place -- run: mira update"
+            print_info "(a reinstall is only needed when that refuses; its message says so)."
+        else
+            print_info "That install did not finish (no ${MIRA_CLI_PATH}), so it cannot update itself;"
+            print_info "a reinstall is how to complete it."
+        fi
         print_info "Continuing here is a REINSTALL: the program files at /opt/mira/app are replaced."
     else
         EXISTING_KIND="migration"

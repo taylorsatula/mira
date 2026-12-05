@@ -215,7 +215,10 @@ def _wait_for_dependencies(deadline_seconds: float) -> list[str]:
 
     The vault_client logger is held at CRITICAL for the duration: every failed
     probe logs full tracebacks there, and a boot with Vault down would bury
-    the one CRITICAL line that names the missing dependency.
+    the one CRITICAL line that names the missing dependency. The not-ready,
+    still-waiting and late-ready lines are WARNING because the process runs
+    under a WARNING root filter (``main.py``); at INFO a sealed Vault reads as
+    a silent hang for the whole wait.
     """
     pending = dict(_DEPENDENCY_PROBES)
     started = time.monotonic()
@@ -242,10 +245,10 @@ def _wait_for_dependencies(deadline_seconds: float) -> list[str]:
                     last_errors[name] = exc
                     if name not in reported:
                         reported.add(name)
-                        logger.info("Dependency not ready yet: %s: %s", name, _short_error(exc))
+                        logger.warning("Dependency not ready yet: %s: %s", name, _short_error(exc))
                 else:
                     del pending[name]
-                    logger.info(
+                    (logger.warning if name in reported else logger.info)(
                         "Dependency ready: %s (after %.1fs)",
                         name,
                         time.monotonic() - started,
@@ -260,7 +263,7 @@ def _wait_for_dependencies(deadline_seconds: float) -> list[str]:
                 waiting = ", ".join(
                     f"{name} ({_short_error(last_errors[name])})" for name in sorted(pending)
                 )
-                logger.info(
+                logger.warning(
                     "Still waiting (%.0fs of %.0fs): %s",
                     now - started,
                     deadline_seconds,

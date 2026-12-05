@@ -29,6 +29,7 @@ new ones.
 
 import copy
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import Dict, Any, Optional, List
@@ -86,6 +87,10 @@ class MemoryToolConfig(BaseModel):
 registry.register("memory_tool", MemoryToolConfig)
 
 
+# Hex only: a short ID becomes a SQL LIKE prefix, where `_` and `%` are wildcards.
+_SHORT_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8,32}")
+
+
 def _memory_id_form(memory_id: str) -> str:
     """Classify a memory reference for identity resolution.
 
@@ -105,11 +110,7 @@ def _memory_id_form(memory_id: str) -> str:
         UUID(clean)
         return "full"
     except ValueError:
-        try:
-            int(clean, 16)
-            return "short" if len(clean) >= 8 else "invalid"
-        except ValueError:
-            return "invalid"
+        return "short" if _SHORT_ID_PATTERN.fullmatch(clean) else "invalid"
 
 
 class MemoryTool(Tool):
@@ -862,11 +863,11 @@ class MemoryTool(Tool):
 
         Accepts either identity form:
         - Full UUID (dashed or dash-less, optionally mem_-prefixed): exact
-          match against memories.id — the unambiguous identity, preferred.
+          match against memories.id.
         - Short id (mem_XXXXXXXX or raw 8+ hex): UUID-prefix match with a
           LIMIT 2 collision check; an ambiguous prefix raises instead of
-          guessing (short IDs are an irreversible prefix — the caller holding
-          the full UUID must pass it instead).
+          guessing, naming each match's full UUID and opening text so the
+          caller can pass the one it means.
 
         Args:
             memory_id: Full UUID or mem_XXXXXXXX short ID
@@ -882,9 +883,9 @@ class MemoryTool(Tool):
                 )
                 return Memory(**row) if row else None
 
-        clean_id = parse_memory_id(memory_id)
-        if not clean_id or len(clean_id) < 8:
+        if _memory_id_form(memory_id) != "short":
             return None
+        clean_id = parse_memory_id(memory_id)
 
         with self._memory_db.session_manager.get_session(self.user_id) as session:
             query = """
@@ -896,8 +897,10 @@ class MemoryTool(Tool):
             result = session.execute_query(query, {'pattern': f"{clean_id.lower()}%"})
 
             if len(result) > 1:
+                matches = "; ".join(f"{row['id']} (\"{row['text'][:60]}\")" for row in result)
                 raise ValueError(
-                    f"Ambiguous short ID '{memory_id}' — matches multiple memories; use the full UUID"
+                    f"Ambiguous short ID '{memory_id}' matches more than one memory, "
+                    f"including {matches}. Pass the full UUID of the one you mean."
                 )
             if result:
                 return Memory(**result[0])

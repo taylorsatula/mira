@@ -23,7 +23,11 @@ reissued to new content.
 
 One manager instance per user, cached process-wide under ``_manager_cache_lock``,
 each owning one persistent connection; ``clear_manager_cache`` closes it and
-runs when that user's segment collapses.
+runs when that user's segment collapses. Turns, agent threads, and pollers share
+that one connection, so every statement and its commit run under the manager's
+``lock`` — and so does any caller that drives ``connection`` itself across several
+statements (``utils/tool_config_store.py:save_tool_config_update``): a ``sqlite3.Connection`` driven from two threads at once raises
+``InterfaceError``/``SystemError`` and hands one thread's rows to another.
 
 `agent_memory` holds every sidebar agent's durable rows: `content` and
 `justification` under the `encrypted__` prefix, tagged by `agent_id`, with
@@ -197,16 +201,18 @@ class UserDataManager:
         self.fernet = self._create_fernet()
         self.db_path = self._get_user_db_path()
         self._conn: Optional[sqlite3.Connection] = None  # Lazy persistent connection
+        self.lock = threading.RLock()
         self._ensure_database()
 
     @property
     def connection(self) -> sqlite3.Connection:
         """
-        Lazy persistent connection (thread-safe for cross-thread reuse).
+        Lazy persistent connection, shared by every thread that holds this manager.
 
-        Connection is created on first access and reused for all subsequent operations.
-        Uses check_same_thread=False to allow reuse across ThreadPoolExecutor workers.
-        WAL mode enables concurrent reads/writes from multiple threads.
+        check_same_thread=False only lifts the creating-thread check; it does not
+        make concurrent use safe. Every use holds ``lock`` for the statement and its
+        commit, or for the whole transaction when a caller runs several. WAL serves concurrency between connections (other processes, the
+        export tooling), not between threads on this one.
         """
         if self._conn is None:
             self._conn = sqlite3.connect(
@@ -224,7 +230,9 @@ class UserDataManager:
 
     def close(self) -> None:
         """Close the persistent connection."""
-        if self._conn is not None:
+        with self.lock:
+            if self._conn is None:
+                return
             self._conn.close()
             self._conn = None
             logger.debug(f"Closed SQLite connection for user {self.user_id}")
@@ -487,15 +495,15 @@ class UserDataManager:
     
     def execute(self, query: str, params: Optional[Dict] = None) -> List[Dict]:
         """Execute SQL query and return results."""
-        cursor = self.connection.cursor()
-        cursor.execute(query, params or {})
+        with self.lock:
+            cursor = self.connection.cursor()
+            cursor.execute(query, params or {})
 
-        if cursor.description:
-            results = [dict(row) for row in cursor.fetchall()]
-            # Close any implicit read transaction to ensure fresh reads
-            self.connection.commit()
-            return results
-        else:
+            if cursor.description:
+                results = [dict(row) for row in cursor.fetchall()]
+                # Close any implicit read transaction to ensure fresh reads
+                self.connection.commit()
+                return results
             self.connection.commit()
             return []
 
@@ -511,9 +519,9 @@ class UserDataManager:
     def create_table(self, table_name: str, schema: str):
         """Create table with given schema."""
         query = f"CREATE TABLE IF NOT EXISTS {table_name} ({schema})"
-        cursor = self.connection.cursor()
-        cursor.execute(query)
-        self.connection.commit()
+        with self.lock:
+            self.connection.execute(query)
+            self.connection.commit()
 
     def insert(self, table_name: str, data: Dict[str, Any]) -> str:
         """Insert encrypted data and return row ID."""
@@ -522,10 +530,11 @@ class UserDataManager:
         placeholders = [f":{col}" for col in columns]
         query = f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES ({', '.join(placeholders)})"
 
-        cursor = self.connection.cursor()
-        cursor.execute(query, encrypted_data)
-        self.connection.commit()
-        return str(cursor.lastrowid)
+        with self.lock:
+            cursor = self.connection.cursor()
+            cursor.execute(query, encrypted_data)
+            self.connection.commit()
+            return str(cursor.lastrowid)
 
     def select(self, table_name: str, where: str = None, params: Optional[Dict] = None, order_by: str = None) -> List[Dict[str, Any]]:
         """Select and decrypt rows from table."""
@@ -547,18 +556,20 @@ class UserDataManager:
         if params:
             all_params.update(params)
 
-        cursor = self.connection.cursor()
-        cursor.execute(query, all_params)
-        self.connection.commit()
-        return cursor.rowcount
+        with self.lock:
+            cursor = self.connection.cursor()
+            cursor.execute(query, all_params)
+            self.connection.commit()
+            return cursor.rowcount
 
     def delete(self, table_name: str, where: str, params: Optional[Dict] = None) -> int:
         """Delete rows from table."""
         query = f"DELETE FROM {table_name} WHERE {where}"
-        cursor = self.connection.cursor()
-        cursor.execute(query, params or {})
-        self.connection.commit()
-        return cursor.rowcount
+        with self.lock:
+            cursor = self.connection.cursor()
+            cursor.execute(query, params or {})
+            self.connection.commit()
+            return cursor.rowcount
     
     def get_tool_data_dir(self, tool_name: str) -> Path:
         path = self.base_dir / "tools" / tool_name

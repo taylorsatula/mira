@@ -65,7 +65,7 @@ check_env_vars() {
         print_info "  MIRA_DB_PASSWORD          - Database password"
         print_info ""
         print_info "Or run with -it flag for interactive setup:"
-        print_info "  docker run -it -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -p 1993:1993 mira:latest"
+        print_info "  docker run -it -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -p 127.0.0.1:1993:1993 mira:latest"
         exit 1
     fi
 }

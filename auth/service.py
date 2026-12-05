@@ -349,10 +349,10 @@ class AuthService:
     def _send_magic_link_email(self, mailer: MailSender, email: str, token: str) -> None:
         """Compose and deliver one magic-link email.
 
-        The link target — `<app_url>/verify-magic-link` — is the path the
-        sign-in UI is expected to occupy; the API contract that consumes the
-        token is `POST /v1/auth/verify`. The token appears only in this
-        composed message, never in a log line.
+        The link target — `<app_url>/verify-magic-link` — is the browser
+        client's sign-in page, which spends the token through
+        `POST /v1/auth/verify` only when the user presses its button. The
+        token appears only in this composed message, never in a log line.
         """
         minutes = max(1, config.MAGIC_LINK_EXPIRY // 60)
         # APP_URL is canonical origin form (no trailing slash) by the time it
@@ -747,7 +747,7 @@ class AuthService:
         scheduler_service.register_job(
             job_id="auth_cleanup",
             func=self.cleanup_expired_tokens,
-            trigger=CronTrigger.from_crontab("15 * * * *"),
+            trigger=CronTrigger.from_crontab("15 * * * *", timezone="UTC"),
             component="auth",
             description="Clean up expired magic links from database"
         )

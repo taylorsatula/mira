@@ -1755,7 +1755,8 @@ class ContinuumOrchestrator:
                 seen_ids.add(memory_id)
                 assistant_added += 1
 
-        merged.sort(key=lambda m: m.get('similarity_score', 0), reverse=True)
+        # Hub-discovered memories carry similarity_score None (lt_memory/hub_discovery.py ranks by _hub_similarity).
+        merged.sort(key=lambda m: m.get('similarity_score') or 0.0, reverse=True)
 
         if assistant_added > 0:
             logger.info(f"Assistant memories added to surfacing: {assistant_added}")

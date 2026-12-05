@@ -369,6 +369,62 @@ resolve_valkey_unit() {
     fi
 }
 
+# Turn on Valkey's append-only file, persistently. A memory the user asks MIRA
+# to save lives only in Valkey until its segment collapses
+# (clients/valkey_client.py BOOT_FLUSH_PRESERVE_PREFIXES); with RDB snapshots
+# alone a crash loses every write since the last snapshot, with appendfsync
+# everysec about one second. Valkey must START with appendonly on, or a crash
+# restart loads the stale RDB and ignores the AOF, so the setting goes where
+# Valkey reads it at start:
+# - systemd hosts: a drop-in adding --appendonly/--appendfsync to the unit's
+#   own ExecStart. CONFIG REWRITE cannot serve here: Arch's unit runs with
+#   ProtectSystem=full (/etc read-only to Valkey). Valkey restarts to load it;
+#   callers run this while MIRA is stopped. A package that later changes its
+#   ExecStart keeps this drop-in's copy until the drop-in is removed.
+# - macOS (Homebrew, runs as the user): CONFIG SET, then CONFIG REWRITE into
+#   Valkey's own config file.
+# Idempotent. Returns 1 with a message on failure.
+enable_valkey_aof() {
+    if [ "$(uname)" = "Darwin" ]; then
+        local cmd out
+        for cmd in "CONFIG SET appendonly yes" "CONFIG SET appendfsync everysec" "CONFIG REWRITE"; do
+            # shellcheck disable=SC2086  # $cmd is the valkey-cli argument list
+            out="$(valkey-cli $cmd)"
+            if [ "$out" != "OK" ]; then
+                echo "valkey-cli ${cmd}: ${out}" >&2
+                return 1
+            fi
+        done
+        return 0
+    fi
+    local unit argv dropin_dir i
+    unit="$(resolve_valkey_unit)" || { echo "no Valkey systemd unit found" >&2; return 1; }
+    argv="$(systemctl show "$unit" -p ExecStart --value | sed -n 's/.*argv\[\]=\(.*\) ; ignore_errors=.*/\1/p')"
+    if [ -z "$argv" ]; then
+        echo "could not read ${unit}'s ExecStart" >&2
+        return 1
+    fi
+    case " $argv " in
+        *" --appendonly yes "*) ;;
+        *)
+            dropin_dir="/etc/systemd/system/${unit}.d"
+            sudo mkdir -p "$dropin_dir"
+            printf '[Service]\nExecStart=\nExecStart=%s --appendonly yes --appendfsync everysec\n' "$argv" \
+                | sudo tee "${dropin_dir}/mira-aof.conf" > /dev/null
+            sudo systemctl daemon-reload
+            sudo systemctl restart "$unit"
+            ;;
+    esac
+    for i in $(seq 1 60); do
+        [ "$(valkey-cli PING 2>/dev/null)" = "PONG" ] && break
+        sleep 0.5
+    done
+    if [ "$(valkey-cli CONFIG GET appendonly | sed -n 2p)" != "yes" ]; then
+        echo "${unit} is running without appendonly after the drop-in" >&2
+        return 1
+    fi
+}
+
 # Check if something exists with consistent pattern
 # Usage: check_exists TYPE TARGET [EXTRA]
 # Types: file, dir, command, package, db, db_user, service_systemctl, service_brew
