@@ -227,7 +227,7 @@ TOAST_REFRESHED="no"
 CODE_MOVED="no"
 OVERLAY_STARTED="no"
 RECONCILED_CONFIG="no"
-BIND_MOVED_TO_LOOPBACK="no"
+BIND_NOTICE=""
 BASELINE_SAVED="no"
 INDEX_SAVED="no"
 UPDATE_COMMITTED="no"
@@ -959,18 +959,22 @@ if [ -f "${APP_DIR}/config/config.py" ] && [ -f "${TREE}/config/config.py" ]; th
         RECONCILED_CONFIG="yes"
         # An install still on the old bind-all default moves to the loopback default
         # (operator-chosen binds carry forward); say so, since other devices lose direct access.
-        if "${OLD_VENV}/bin/python3" - "$OPERATOR_CONFIG" "$MERGED_CONFIG" "${TREE}/deploy/lib" <<'PY'
-import sys
+        # Without a baseline the merge cannot tell the old default from a choice, so a
+        # bind-all host is kept and the operator is told how to move it.
+        BIND_NOTICE="$("${OLD_VENV}/bin/python3" - "$OPERATOR_CONFIG" "$MERGED_CONFIG" "${TREE}/deploy/lib" "$CONFIG_BASELINE" <<'PY'
+import os, sys
 sys.path.insert(0, sys.argv[3])
 from config_reconcile import extract_defaults
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 def host(path):
     return extract_defaults(open(path, encoding="utf-8").read()).get(("ApiServerConfig", "host"), (None, None))[1]
-sys.exit(0 if host(sys.argv[1]) not in LOOPBACK and host(sys.argv[2]) in LOOPBACK else 1)
+ours, merged = host(sys.argv[1]), host(sys.argv[2])
+if ours not in LOOPBACK and merged in LOOPBACK:
+    print("moved")
+elif merged not in LOOPBACK and not os.path.exists(sys.argv[4]):
+    print("kept-without-baseline")
 PY
-        then
-            BIND_MOVED_TO_LOOPBACK="yes"
-        fi
+)" || BIND_NOTICE=""
     else
         print_error "config.py reconciliation failed (see above); no code was changed. Fix config/config.py and re-run mira update."
         exit 1
@@ -1084,8 +1088,11 @@ if [ "${NIGHTLY:-0}" = "1" ]; then
 fi
 
 print_success "MIRA updated: ${CUR_VERSION} → ${NEW_VERSION}"
-if [ "$BIND_MOVED_TO_LOOPBACK" = "yes" ]; then
+if [ "$BIND_NOTICE" = "moved" ]; then
     print_warning "MIRA now listens only on this machine (127.0.0.1:1993): other devices can no longer open it directly."
     print_info "To reach MIRA from a phone or another computer: enable the remote gate, restart MIRA, then serve it over Tailscale — ${APP_DIR}/docs/REMOTE_GATE.md has the steps. Gate first: tailscale serve without it gives every device on the tailnet a session."
+elif [ "$BIND_NOTICE" = "kept-without-baseline" ]; then
+    print_warning "MIRA still listens on every network interface: this install had no record of the earlier release's settings, so the update could not tell whether that was your choice. New installs listen only on this machine."
+    print_info "Unless you chose this on purpose, set host to \"127.0.0.1\" in ApiServerConfig in ${APP_DIR}/config/config.py and restart MIRA. To reach it from other devices afterwards, follow ${APP_DIR}/docs/REMOTE_GATE.md (remote gate first, then Tailscale)."
 fi
 exit 0
