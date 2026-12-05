@@ -136,7 +136,7 @@ class BaseDomainHandler(BaseHandler):
                     from uuid import UUID
                     try:
                         UUID(value)
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, AttributeError):
                         raise ValidationError(f"Field '{field}' must be a valid UUID")
                 elif not isinstance(value, expected_type):
                     raise ValidationError(
@@ -1101,12 +1101,12 @@ class DomainKnowledgeDomainHandler(BaseDomainHandler):
         "accept_share": {
             "required": ["share_id"],
             "optional": [],
-            "types": {"share_id": str}
+            "types": {"share_id": 'uuid'}
         },
         "reject_share": {
             "required": ["share_id"],
             "optional": [],
-            "types": {"share_id": str}
+            "types": {"share_id": 'uuid'}
         },
         "list_pending_shares": {
             "required": [],
