@@ -44,7 +44,11 @@ logger = logging.getLogger(__name__)
 # 'collapsing' claim exclusion window: past it the claim is presumed crashed
 # and re-claimable — a process death between claim and save must not strand
 # the segment.
-COLLAPSE_CLAIM_STALE_MINUTES = 10
+# ACCEPTED-RESIDUAL (operator, 2026-12-04): a live collapse that outruns this
+# window can be re-claimed and its summary/Persona work repeated; the window is
+# set well above a stalled collapse chain rather than heartbeating the claim or
+# ownership-checking the save, at the cost of a crashed claim waiting this long.
+COLLAPSE_CLAIM_STALE_MINUTES = 30
 
 # Only content-caused failures consume the abandon budget (infrastructure/LLM
 # outages do not); exhaustion writes a visible 'extraction_abandoned' marker.
