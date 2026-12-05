@@ -437,15 +437,17 @@ def create_local_session(
     elsewhere with the same 404 as `/signup`: one unauthenticated GET
     on a multi install would create a stray row alongside public signups.
 
-    `next` returns the browser to the page that sent it here; anything but
-    a browser page path lands on `/chat`, so the hop redirects nowhere else.
+    `next` returns the browser to the page that sent it here, query string
+    included; anything whose path is not a browser page path lands on
+    `/chat`, so the hop redirects nowhere else.
     """
     if auth_mode() != "single":
         raise HTTPException(status_code=404, detail="Not found")
 
     _, session_token = auth_service.create_local_session()
     cookie_settings = auth_service.get_cookie_settings()
-    response = RedirectResponse(next_page if next_page in _BROWSER_PAGE_PATHS else "/chat", status_code=303)
+    next_path = next_page.partition("?")[0]
+    response = RedirectResponse(next_page if next_path in _BROWSER_PAGE_PATHS else "/chat", status_code=303)
     response.set_cookie(
         key="session",
         value=session_token,
@@ -1137,7 +1139,7 @@ async def webauthn_list_credentials(
         return api_response.to_dict()
 
 
-def _page_auth_failure(page_path: str) -> HTTPException:
+def _page_auth_failure(request: Request) -> HTTPException:
     """Where an unauthenticated page request goes, by mode.
 
     mira-OSS ships no `/login/` page (the CRM web redesign is omitted).
@@ -1148,9 +1150,10 @@ def _page_auth_failure(page_path: str) -> HTTPException:
     operator's own sign-in surface is the entry point.
     """
     if auth_mode() == "single":
+        page = request.url.path + (f"?{request.url.query}" if request.url.query else "")
         return HTTPException(
             status_code=302,
-            headers={"Location": f"/v1/auth/local/session?next={quote(page_path, safe='/')}"},
+            headers={"Location": f"/v1/auth/local/session?next={quote(page, safe='/')}"},
         )
     return _auth_http_exception(AuthError("UNAUTHORIZED", "Authentication required"), 401)
 
@@ -1176,11 +1179,11 @@ def get_current_user_for_pages(
         token = request.cookies.get("session")
 
     if not token:
-        raise _page_auth_failure(request.url.path)
+        raise _page_auth_failure(request)
     try:
         session_data = auth_service.validate_session(token, True)
         if not session_data:
-            raise _page_auth_failure(request.url.path)
+            raise _page_auth_failure(request)
 
         set_current_user_id(session_data.user_id)
         set_current_user_data(session_data.model_dump())
@@ -1188,4 +1191,4 @@ def get_current_user_for_pages(
         return session_data
 
     except AuthError:
-        raise _page_auth_failure(request.url.path)
+        raise _page_auth_failure(request)
