@@ -49,8 +49,10 @@ def compress_image(image_bytes: bytes, original_media_type: str) -> CompressedIm
     Raises:
         ValueError: If image cannot be processed (malformed, unsupported format)
     """
+    # load() inside the try: open() parses only the header, so a truncated or corrupt body otherwise fails later as an unclassified OSError.
     try:
         img = Image.open(BytesIO(image_bytes))
+        img.load()
     except Exception as e:
         # The exception text is not interpolated: PIL's UnidentifiedImageError embeds a BytesIO repr, and this message reaches the client.
         raise ValueError(

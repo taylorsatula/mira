@@ -335,8 +335,8 @@ class ChatEndpoint(PropagatingHandler):
                 # Only server shutdown stops an HTTP turn (cancel_in_flight_turns); the
                 # commit above kept the message and any partial reply.
                 raise ServiceUnavailableError(
-                    "MIRA is shutting down and cut this reply off; your message and any "
-                    "partial reply were saved. Send again once MIRA is back."
+                    "MIRA shut down mid-reply. Your message and any partial reply were "
+                    "saved; send again once MIRA is back."
                 )
 
             cost_summary = None
