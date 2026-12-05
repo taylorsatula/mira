@@ -29,6 +29,7 @@ new ones.
 
 import copy
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import Dict, Any, Optional, List
@@ -86,6 +87,10 @@ class MemoryToolConfig(BaseModel):
 registry.register("memory_tool", MemoryToolConfig)
 
 
+# Hex only: a short ID becomes a SQL LIKE prefix, where `_` and `%` are wildcards.
+_SHORT_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8,32}")
+
+
 def _memory_id_form(memory_id: str) -> str:
     """Classify a memory reference for identity resolution.
 
@@ -105,11 +110,7 @@ def _memory_id_form(memory_id: str) -> str:
         UUID(clean)
         return "full"
     except ValueError:
-        try:
-            int(clean, 16)
-            return "short" if len(clean) >= 8 else "invalid"
-        except ValueError:
-            return "invalid"
+        return "short" if _SHORT_ID_PATTERN.fullmatch(clean) else "invalid"
 
 
 class MemoryTool(Tool):
@@ -882,9 +883,9 @@ class MemoryTool(Tool):
                 )
                 return Memory(**row) if row else None
 
-        clean_id = parse_memory_id(memory_id)
-        if not clean_id or len(clean_id) < 8:
+        if _memory_id_form(memory_id) != "short":
             return None
+        clean_id = parse_memory_id(memory_id)
 
         with self._memory_db.session_manager.get_session(self.user_id) as session:
             query = """
