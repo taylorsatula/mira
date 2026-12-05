@@ -15,15 +15,15 @@
 # sanctioned place without `ssh -n`.
 #
 # Environment overrides:
-#   MIRA_HOST   ssh target of the libvirt host (required; no default — export
-#               it or pass --host USER@HOST)
-#   MIRA_DOMAIN libvirt domain to resolve (default ubuntu_vm)
-#   MIRA_VM_IP  skip domifaddr resolution if you already know the IP
-#   MIRA_VM_USER ssh user inside the VM (default ubuntu)
+#   MIRA_LIBVIRT_HOST  ssh target of the libvirt host (required; no default —
+#                      export it or pass --host USER@HOST)
+#   MIRA_DOMAIN        libvirt domain to resolve (default ubuntu_vm)
+#   MIRA_VM_IP         skip domifaddr resolution if you already know the IP
+#   MIRA_VM_USER       ssh user inside the VM (default ubuntu)
 #
 # Options:
 #   -m, --message TEXT   the message to send (required)
-#       --host USER@HOST  override MIRA_HOST for this call
+#       --host USER@HOST  override MIRA_LIBVIRT_HOST for this call
 #       --raw             print the full JSON reply instead of just the text
 #   -h, --help           this help
 #
@@ -33,7 +33,7 @@
 
 set -euo pipefail
 
-HOST="${MIRA_HOST:-}"
+HOST="${MIRA_LIBVIRT_HOST:-}"
 DOMAIN="${MIRA_DOMAIN:-ubuntu_vm}"
 VM_IP="${MIRA_VM_IP:-}"
 VM_USER="${MIRA_VM_USER:-ubuntu}"
@@ -51,7 +51,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$HOST" ]]; then
-    echo "error: no libvirt host set — export MIRA_HOST=<user>@<libvirt-host> or pass --host <user>@<libvirt-host> (see --help)" >&2
+    echo "error: no libvirt host set — export MIRA_LIBVIRT_HOST=<user>@<libvirt-host> or pass --host <user>@<libvirt-host> (see --help)" >&2
     exit 2
 fi
 
