@@ -255,8 +255,10 @@ MIRA listens only on the machine it runs on (`127.0.0.1:1993`): on a
 single-user install, anyone who can reach the port gets your session, so other
 devices reach it through Tailscale, with the remote gate on
 ([docs/REMOTE_GATE.md](docs/REMOTE_GATE.md)), rather than over your LAN. The Docker image
-binds inside the container; publish it on the host's loopback
-(`-p 127.0.0.1:1993:1993`) as in the commands above.
+binds every interface inside the container; publish it on the host's loopback
+(`-p 127.0.0.1:1993:1993`) as in the commands above. Don't run it with
+`--network host`: the container then shares the host's interfaces, so MIRA
+listens on every one of them.
 
 To reach MIRA from your phone while you're away from home, answer yes to the
 installer's phone-access question (or set `tailscale: yes` in a `--config`

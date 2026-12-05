@@ -49,6 +49,7 @@ fi
 export MIRA_INJECTION_SCREEN_ENABLED="${MIRA_INJECTION_SCREEN_ENABLED:-0}"
 # A published port arrives on the container's own interface, so MIRA binds all
 # of them here; publish it on the host's loopback (-p 127.0.0.1:1993:1993).
+# Under --network host the container's interfaces are the host's (README warns).
 export MIRA_HOST=0.0.0.0
 cd /opt/mira/app
 exec s6-setuidgid mira /opt/mira/venv/bin/python3 main.py
