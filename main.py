@@ -397,7 +397,10 @@ def create_app() -> FastAPI:
         title="MIRA",
         description="A lil Brain-in-a-Box",
         version=(Path(__file__).resolve().parent / "VERSION").read_text().strip(),
-        lifespan=lifespan
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     
     @app.exception_handler(ValidationError)
