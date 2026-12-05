@@ -862,11 +862,11 @@ class MemoryTool(Tool):
 
         Accepts either identity form:
         - Full UUID (dashed or dash-less, optionally mem_-prefixed): exact
-          match against memories.id — the unambiguous identity, preferred.
+          match against memories.id.
         - Short id (mem_XXXXXXXX or raw 8+ hex): UUID-prefix match with a
           LIMIT 2 collision check; an ambiguous prefix raises instead of
-          guessing (short IDs are an irreversible prefix — the caller holding
-          the full UUID must pass it instead).
+          guessing, naming each match's full UUID and opening text so the
+          caller can pass the one it means.
 
         Args:
             memory_id: Full UUID or mem_XXXXXXXX short ID
@@ -896,8 +896,10 @@ class MemoryTool(Tool):
             result = session.execute_query(query, {'pattern': f"{clean_id.lower()}%"})
 
             if len(result) > 1:
+                matches = "; ".join(f"{row['id']} (\"{row['text'][:60]}\")" for row in result)
                 raise ValueError(
-                    f"Ambiguous short ID '{memory_id}' — matches multiple memories; use the full UUID"
+                    f"Ambiguous short ID '{memory_id}' matches more than one memory, "
+                    f"including {matches}. Pass the full UUID of the one you mean."
                 )
             if result:
                 return Memory(**result[0])
