@@ -1155,7 +1155,7 @@ class OpenAIChatBase(Dialect):
             # recovery depends on seeing it.
             raise
         except ProviderProtocolError as error:
-            invalid_reason = str(error)
+            invalid_reason = error.provider_message
             tool_input = {}
         return ToolCall(
             id=tool_id,
@@ -1192,7 +1192,7 @@ class OpenAIChatBase(Dialect):
                 # recovery depends on seeing it.
                 raise
             except ProviderProtocolError as error:
-                invalid_reason = str(error)
+                invalid_reason = error.provider_message
                 tool_input = {}
             calls.append(
                 ToolCall(
