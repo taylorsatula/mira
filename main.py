@@ -86,6 +86,7 @@ UI_BROWSER_FILES = (
     "memories/index.html",
     "domaindocs/index.html",
     "settings/index.html",
+    "verify-magic-link/index.html",
     "favicon.ico",
     "apple-touch-icon.png",
     "manifest.json",
@@ -599,6 +600,11 @@ def create_app() -> FastAPI:
     @app.get("/settings/", include_in_schema=False, dependencies=page_dependencies)
     async def serve_settings():
         return FileResponse(UI_BROWSER_DIR / "settings" / "index.html")
+
+    # Ungated: the multi-mode email sign-in lands here before any session exists.
+    @app.get("/verify-magic-link", include_in_schema=False)
+    async def serve_verify_magic_link():
+        return FileResponse(UI_BROWSER_DIR / "verify-magic-link" / "index.html")
 
     @app.get("/apple-touch-icon.png", include_in_schema=False)
     async def serve_apple_touch_icon():

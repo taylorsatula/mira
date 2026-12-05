@@ -3,7 +3,7 @@
  *
  * The one place the browser talks to the server. Every other module goes
  * through a MiraAPIClient instance; raw fetch/WebSocket use elsewhere is a
- * defect.
+ * defect, except verify-magic-link-page.js, which runs before any session exists.
  *
  * Server authority:
  * - WebSocket frames: cns/api/websocket_chat.py. The strict client twin is

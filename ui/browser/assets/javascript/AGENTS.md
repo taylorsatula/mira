@@ -16,6 +16,7 @@
 - `location.js` — the consent modal and the geolocation POST. Open it before changing consent state, the permission gate, or the location request.
 - `theme-boot.js` — the pre-paint half of the appearance preference, loaded synchronously first in every page's head so no page flashes the wrong theme. Open it with `theme.js`.
 - `memories-page.js`, `domaindocs-page.js`, `settings-page.js` — the three supporting pages' controllers, loaded last by their pages. Open one before changing that page's behaviour; `ui/browser/AGENTS.md` owns their pages.
+- `verify-magic-link-page.js` — the email sign-in page's controller, and the one module that calls `fetch` itself: it runs before any session exists, and `MiraAPIClient`'s constructor opens the chat socket while its CSRF mint needs a session. It spends the token only on the button press, because mail scanners open links. Open it before changing the magic-link sign-in.
 - `theme.js` — the runtime half of the appearance preference. Open it before changing how a theme mode is stored, resolved, or applied.
 - `collapse-animation.js` — the segment-collapse effect. Open it before changing the conversion or fall timing, or the CSS classes it needs.
 - `marked.min.js` — vendored marked v12.0.0, stock build; its own license header is its docstring, and it is never edited. Open it only to confirm the pinned version.
