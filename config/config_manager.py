@@ -137,11 +137,6 @@ def _load_system_string_overrides() -> dict[str, str]:
     return overrides
 
 
-# Deploy resolves the chosen chat model's context window from its endpoint's models list at
-# install time and writes both values into /opt/mira/systemone.env (EnvironmentFile for the
-# unit, sourced by the no-systemd launcher and the container), so the window and the live
-# compaction trigger are facts about the endpoint the operator chose rather than literals.
-# The app-side field defaults stay as the last-resort fallback for a non-deploy run.
 # The container launcher (deploy/docker/s6-rc.d/mira/run) sets MIRA_HOST=0.0.0.0: a
 # published port reaches the container on its own interface, never its loopback.
 API_SERVER_STRING_ENVIRONMENT_FIELDS: dict[str, str] = {
@@ -160,6 +155,11 @@ def _load_api_server_overrides() -> dict[str, str]:
     return overrides
 
 
+# Deploy resolves the chosen chat model's context window from its endpoint's models list at
+# install time and writes both values into /opt/mira/systemone.env (EnvironmentFile for the
+# unit, sourced by the no-systemd launcher and the container), so the window and the live
+# compaction trigger are facts about the endpoint the operator chose rather than literals.
+# The app-side field defaults stay as the last-resort fallback for a non-deploy run.
 API_INT_ENVIRONMENT_FIELDS: dict[str, str] = {
     "MIRA_CONTEXT_WINDOW_TOKENS": "context_window_tokens",
     "MIRA_COMPACTION_TRIGGER_TOKENS": "compaction_trigger_tokens",

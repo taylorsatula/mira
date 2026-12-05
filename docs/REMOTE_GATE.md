@@ -13,7 +13,8 @@ secret.
 When the gate is enabled, every request from a non-loopback peer — pages,
 assets, the API, and the WebSocket — must carry a `mira_gate` cookie derived
 from the shared secret. Browser navigations without it are redirected to
-`/remote-gate`, a self-contained page that asks for the secret; API clients
+`/remote-gate`, a page that asks for the secret (its script is served from
+`/remote-gate.js`, which the gate also exempts); API clients
 get a `401` with code `REMOTE_GATE_REQUIRED`. Loopback peers are never gated,
 so local tooling, the installer's health checks, and the Docker healthcheck
 are unaffected.
