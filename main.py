@@ -509,7 +509,7 @@ def create_app() -> FastAPI:
     # Middleware stack (order matters — applied in reverse registration order)
     from utils.perf import PerfMiddleware
     app.add_middleware(PerfMiddleware)
-    # CSP posture is governed by MIRA_CSP=off|strict, parsed strictly when
+    # CSP posture is governed by MIRA_CSP=strict|off (strict by default), parsed strictly when
     # this constructor runs (auth/security_middleware.py). It takes no
     # importmap hash: the browser client (ui/browser/) loads no import map.
     app.add_middleware(SecurityHeadersMiddleware)

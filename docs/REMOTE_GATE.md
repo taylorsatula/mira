@@ -84,7 +84,7 @@ Restart MIRA.
   is never parsed for the gate decision — its presence alone disqualifies the
   loopback exemption — so no header content can make a proxied request look
   local. The header is ignored from non-loopback peers.
-- `/remote-gate` and `/v1/auth/remote-gate` are the only exempt paths.
+- `/remote-gate`, its script `/remote-gate.js` and `/v1/auth/remote-gate` are the only exempt paths.
 - For HTTPS (recommended for a PWA over cellular), put `tailscale serve` in
   front: `tailscale serve --bg 1993` gives `https://<host>.<tailnet>.ts.net`
   with a valid certificate. The gate works over plain HTTP too — the tunnel

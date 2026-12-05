@@ -68,7 +68,7 @@ directory whose map is missing is a defect.
 | `tools/` | Tool framework: base class, repository, config registry |
 | `tools/implementations/` | All concrete LLM-callable tools |
 | `ui/` | The two chat clients: the rule that a server frame change updates both, and the cross-client twin code (reply display filter, backoff constants, history row grouping) |
-| `ui/browser/` | Browser client pages and assets: `main.py` serving contract and boot-time file check, single-user-mode auth, CSP-off reason, cache-bust tag, page controllers |
+| `ui/browser/` | Browser client pages and assets: `main.py` serving contract and boot-time file check, single-user-mode auth, the strict-CSP page rules, cache-bust tag, page controllers |
 | `ui/browser/assets/javascript/` | Browser client modules: the one HTTP path and CSRF retry, WS turn protocol (client side) with the frame-handling table, chat-page load order, listener ownership |
 | `ui/tui/` | Streaming WebSocket terminal chat client: twin of the WS frame protocol (client side), single-writer screen and single-consumer `ChatSession` invariants, message-in-one-place rule, display sanitizing, endpoint store, headless token bootstrap |
 | `utils/` | Cross-cutting infrastructure: identity, scheduling, storage, security, observability, power-on self-test |
