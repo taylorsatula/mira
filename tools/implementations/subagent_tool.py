@@ -22,7 +22,7 @@ and scratchpad SQLite tables sidebar_tool writes, through self.db (same
 per-user UserDataManager).
 
 Three operations manage that pool from the main conversation rather than from
-the agent that wrote it: `memory_inspect` (requires `agent_type`),
+the agent that wrote it: `memory_inspect` (requires `agent_type` or `agent_id`),
 `memory_update`, and `memory_deprecate` (one or more ids). Deprecation is the
 bound `agent_memory_max_count` alerts on, so this surface is how an agent's
 memory is compacted without a code change.
@@ -186,7 +186,13 @@ class SubagentTool(Tool):
             "  inspect (task_id?, interface_name?): list sidebar agent activity, "
             "or with task_id read one thread's details and scratchpad notes.\n"
             "  resolve (task_id): mark an activity thread resolved — "
-            "escalation-lifecycle closure, distinct from dismiss."
+            "escalation-lifecycle closure, distinct from dismiss.\n"
+            "  memory_inspect (agent_type, or agent_id): list one agent's memory "
+            "pool — the notes it carries between runs — with each row's integer id.\n"
+            "  memory_update (memory_id + at least one of content, justification, "
+            "status): rewrite one memory row by its integer id.\n"
+            "  memory_deprecate (memory_ids): retire one or more rows so they stop "
+            "loading into that agent's prompt."
         ),
         "input_schema": {
             "type": "object",
@@ -278,6 +284,34 @@ class SubagentTool(Tool):
                         "memory_deprecate only: one or more agent_memory ids "
                         "to mark deprecated."
                     ),
+                },
+                "agent_id": {
+                    "type": "string",
+                    "description": (
+                        "memory_inspect only, in place of agent_type: an agent "
+                        "whose pool agent_type cannot name — memory_curator, "
+                        "heartbeat, or an authored agent as 'agent:<name>'."
+                    ),
+                },
+                "memory_id": {
+                    "type": "integer",
+                    "description": (
+                        "memory_update only: the integer id memory_inspect "
+                        "returns for the row."
+                    ),
+                },
+                "content": {
+                    "type": "string",
+                    "description": "memory_update only: the replacement memory text.",
+                },
+                "justification": {
+                    "type": "string",
+                    "description": "memory_update only: the replacement justification.",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["active", "deprecated"],
+                    "description": "memory_update only: the row's new status.",
                 },
             },
             "required": ["operation"],
@@ -452,8 +486,30 @@ class SubagentTool(Tool):
 
     # dismiss
 
+    def _type_dismissable(self, agent_type: str | None) -> bool:
+        """Whether dismiss may target this agent_type's entries/results.
+
+        Built-in types read their SUBAGENT_SPECS row. Templated agents
+        ('agent:<name>') have no SUBAGENT_SPECS row — their spawn spec is
+        factory-built from the definition row, which is the policy source.
+        A ledger row whose definition is gone is still dismissable: an
+        orphan must stay archivable.
+        """
+        spec = SUBAGENT_SPECS.get(agent_type)
+        if spec is not None:
+            return spec.dismissable
+        if agent_type and agent_type.startswith("agent:"):
+            from agents.definitions import get_definition
+            from agents.implementations.templated_agent import definition_spec
+
+            definition = get_definition(self.db, agent_type.split(":", 1)[1])
+            if definition is None:
+                return True
+            return definition_spec(definition).dismissable
+        return False
+
     def _op_dismiss(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        from agents.specs import SUBAGENT_SPECS
+        from agents.results_store import unarchived_agent_for_task
         from agents.spawn import publish_result
 
         task_id = params.get("task_id")
@@ -462,10 +518,10 @@ class SubagentTool(Tool):
 
         entry = self._active_result(task_id)
         entry_dismissed = False
+        ledger_archived = False
         if entry is not None:
             agent_type = entry.get("data", {}).get("agent_type")
-            spec = SUBAGENT_SPECS.get(agent_type)
-            if spec is None or not spec.dismissable:
+            if not self._type_dismissable(agent_type):
                 return {
                     "success": False,
                     "task_id": task_id,
@@ -476,6 +532,23 @@ class SubagentTool(Tool):
                 }
             publish_result(self.event_bus, agent_type, task_id, "dismissed", {})
             entry_dismissed = True
+        else:
+            # Terminal results are popped from active_results; the ledger is
+            # the only surface that still knows the task. The trinket's
+            # 'dismissed' handler archives the newest ledger row by task_id.
+            agent_type = unarchived_agent_for_task(self.db, task_id)
+            if agent_type is not None:
+                if not self._type_dismissable(agent_type):
+                    return {
+                        "success": False,
+                        "task_id": task_id,
+                        "message": (
+                            f"Dismiss refused: {agent_type} results are not "
+                            "dismissable."
+                        ),
+                    }
+                publish_result(self.event_bus, agent_type, task_id, "dismissed", {})
+                ledger_archived = True
 
         rows_updated = self.db.update(
             'sidebar_activity',
@@ -485,19 +558,29 @@ class SubagentTool(Tool):
         )
         self._refresh_trinket()
 
-        if rows_updated == 0 and not entry_dismissed:
-            # The trinket removes only a present entry, so dismissing an
-            # absent/stale task_id must not report success.
+        if rows_updated == 0 and not entry_dismissed and not ledger_archived:
+            # Nothing — entry, ledger, or activity row — knew this task_id,
+            # so dismissing an absent/stale id must not report success.
             return {
                 "success": False,
                 "task_id": task_id,
                 "error": "not found",
             }
+        if ledger_archived:
+            # Truthful about scope: a persistent agent's task_id spans every
+            # run, and one dismiss archives one (the newest) result.
+            message = (
+                f"Archived the newest result from {agent_type} for task "
+                f"{task_id[:8]}; older results from this agent, if any, "
+                "remain in the feed."
+            )
+        else:
+            message = f"Result {task_id[:8]} dismissed."
         return {
             "success": True,
             "task_id": task_id,
             "action": "dismissed",
-            "message": f"Result {task_id[:8]} dismissed.",
+            "message": message,
         }
 
     # inspect

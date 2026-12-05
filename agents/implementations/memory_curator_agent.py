@@ -17,12 +17,12 @@ The context shapes are the TypedDicts in this module (`CandidateRef`,
 populate exactly those fields. `candidate_hints` is keyed by the new memory's
 full UUID string, and a mismatch renders "(none)" for every hint without
 raising. Two identity forms ride the shapes on purpose: a discovery-side
-`CandidateRef.memory_id` is a SHORT id (resolvable by memory_tool only while
-unambiguous), while `NewMemory`/`FloorMemory` memory_ids are FULL UUID strings,
-because `on_completion` stamps `last_tended_at` from them and a short id is an
-irreversible prefix. `_build_integration_message` and `_build_floor_message`
-render both per memory -- the short form as the display heading, the full form
-as the identity to hand memory_tool.
+`CandidateRef.memory_id` is a SHORT id, while `NewMemory`/`FloorMemory`
+memory_ids are FULL UUID strings, because `on_completion` stamps
+`last_tended_at` from them and a short id is an irreversible prefix.
+`_build_integration_message` and `_build_floor_message` show the model only
+the short form, the one memory_tool's results speak; memory_tool refuses a
+short id that matches more than one memory and names each match's full UUID.
 
 This agent types every link it writes: deterministic discovery hands it
 typeless candidate hints and leaves the classification to the judgment here.
@@ -58,10 +58,8 @@ logger = logging.getLogger(__name__)
 #
 # Full UUID strings are carried (not short IDs) because last_tended_at updates
 # need full UUIDs and short IDs are an irreversible prefix. build_initial_message
-# renders BOTH forms per memory: a mem_XXXXXXXX display heading plus the full
-# UUID as the actionable identity for tool calls — memory_tool resolves full
-# UUIDs exactly, while a short ID resolves only when unambiguous (an 8-hex
-# prefix collision would otherwise make the memory un-actionable).
+# renders only the mem_XXXXXXXX form: a model copying a 36-character UUID can
+# mis-copy its tail, and memory_tool resolves the short form unless it collides.
 
 class CandidateRef(TypedDict):
     """A pre-computed candidate relationship for the agent to judge.
@@ -71,7 +69,7 @@ class CandidateRef(TypedDict):
     see that two memories touch; it cannot classify HOW they relate -- that is
     the agent's job.
     """
-    memory_id: str               # SHORT id (mem_XXXXXXXX) — discovery-side pointer to an existing memory; resolvable by memory_tool when unambiguous (collision → search by text to recover the full UUID)
+    memory_id: str               # SHORT id (mem_XXXXXXXX) — discovery-side pointer to an existing memory
     bond: str
     discovery_signal: str
     similarity: float | None
@@ -79,7 +77,7 @@ class CandidateRef(TypedDict):
 
 class NewMemory(TypedDict):
     """A freshly extracted memory for the integration agent to tend."""
-    memory_id: str               # FULL UUID string — identity for tool calls AND on_completion's last_tended stamp
+    memory_id: str               # FULL UUID string — on_completion's last_tended stamp; the model sees only its short form
     text: str
 
 
@@ -93,7 +91,7 @@ class IntegrationContext(TypedDict):
 
 class FloorMemory(TypedDict):
     """A sampled low-value memory for the floor agent to triage."""
-    memory_id: str               # FULL UUID string — identity for tool calls AND on_completion's last_tended stamp
+    memory_id: str               # FULL UUID string — on_completion's last_tended stamp; the model sees only its short form
     text: str
     importance_score: float
 
@@ -172,16 +170,14 @@ class MemoryCuratorAgent(SidebarAgent):
             "decide: MERGE, LINK (with the exact link_type), or STAND ALONE. "
             "Decide every memory, then call sidebar_tool complete_task.",
             "",
-            "Each memory is listed with its full UUID — pass the full UUID to "
-            "memory_tool operations (short IDs resolve only when unambiguous).",
+            "Pass each memory's mem_XXXXXXXX id exactly as shown to "
+            "memory_tool operations.",
             "",
         ]
 
         for mem in new_memories:
             full_id = mem['memory_id']
-            short_id = _short(full_id)
-            lines.append(f"## {short_id}")
-            lines.append(f"Full UUID: {full_id}")
+            lines.append(f"## {_short(full_id)}")
             lines.append(mem['text'].strip())
             lines.append("")
 
@@ -217,16 +213,14 @@ class MemoryCuratorAgent(SidebarAgent):
             "the evidence supports it. Decide every memory, then call sidebar_tool "
             "complete_task.",
             "",
-            "Each memory is listed with its full UUID — pass the full UUID to "
-            "memory_tool operations (short IDs resolve only when unambiguous).",
+            "Pass each memory's mem_XXXXXXXX id exactly as shown to "
+            "memory_tool operations.",
             "",
         ]
 
         for mem in memories:
-            short_id = _short(mem['memory_id'])
             score = mem.get('importance_score', 0.0)
-            lines.append(f"## {short_id} (score {score:.2f})")
-            lines.append(f"Full UUID: {mem['memory_id']}")
+            lines.append(f"## {_short(mem['memory_id'])} (score {score:.2f})")
             lines.append(mem['text'].strip())
             lines.append("")
 

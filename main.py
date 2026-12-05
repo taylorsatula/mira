@@ -22,7 +22,7 @@ is registered last and therefore outermost), installs the handlers that map
 envelope, mounts the routers, and then mounts the browser client. Every name
 in `UI_BROWSER_FILES` is checked against `UI_BROWSER_DIR` at construction so a
 missing page fails the boot rather than the first request for it. The
-federation router and the MCP sub-app mount only under their config flags.
+MCP sub-app mounts only under its config flag.
 
 `main` parses `--firehose`, serves under Hypercorn with HTTP/2 preferred, runs
 the pre-server POST gate before the port binds, and after a graceful shutdown
@@ -34,6 +34,7 @@ import argparse
 import asyncio
 import logging
 import os
+import signal
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -60,7 +61,7 @@ from auth.remote_gate import RemoteGateMiddleware, router as remote_gate_router
 from auth.security_middleware import SecurityHeadersMiddleware
 from config.config_manager import config
 from config.announcement import load_announcement
-from cns.api import data, actions, health, websocket_chat, tool_config, trigger_rules, update, federation as federation_api
+from cns.api import data, actions, health, websocket_chat, tool_config, trigger_rules, update
 from cns.api import chat as chat_api
 from cns.api import files as files_api
 from cns.api import heartbeat_api
@@ -85,6 +86,7 @@ UI_BROWSER_FILES = (
     "memories/index.html",
     "domaindocs/index.html",
     "settings/index.html",
+    "verify-magic-link/index.html",
     "favicon.ico",
     "apple-touch-icon.png",
     "manifest.json",
@@ -186,6 +188,24 @@ async def lifespan(app: FastAPI):
         logger.critical(f"Failed to initialize lt_memory factory: {e}")
         raise RuntimeError(f"lt_memory initialization failed - cannot start MIRA: {e}") from e
 
+    # Global memory store: advisory. A configured store that fails leaves the
+    # instance serving with the local copy's last contents; nothing is shared
+    # until the next restart. KeyError/FileNotFoundError are the missing-token
+    # cases from Vault; a Vault policy failure (PermissionError) propagates.
+    from lt_memory.global_store import GlobalMemoryStoreMismatch, replace_global_memories_from_store
+    from clients.global_memory_store_client import GlobalMemoryStoreError
+    try:
+        store_result = replace_global_memories_from_store(lt_memory_factory.db, embeddings_provider)
+        if store_result.configured:
+            logger.info(f"Global memory store active: {store_result.memories_loaded} memories loaded into the local copy")
+    except (GlobalMemoryStoreError, GlobalMemoryStoreMismatch, KeyError, FileNotFoundError) as e:
+        logger.error(
+            f"Global memory store unavailable: {e}. "
+            "Shared memories are served from the last successful pull and nothing new is shared until restart."
+        )
+    except Exception as e:
+        raise RuntimeError(f"global_memory_store initialization failed - cannot start MIRA: {e}") from e
+
     logger.info("Initializing continuum orchestrator...")
     from cns.integration.factory import create_cns_orchestrator
     from cns.services.orchestrator import initialize_orchestrator
@@ -261,9 +281,10 @@ async def lifespan(app: FastAPI):
     asyncio.get_running_loop().run_in_executor(None, check_for_update)
 
     # Collapse any segments stale during downtime through the existing event pipeline.
-    # check_timeouts() publishes SegmentTimeoutEvent for stale segments, which the
-    # collapse handler processes (summary + extraction). The 6-hour extract_unprocessed_segments
-    # sweep catches any that fail.
+    # check_timeouts() publishes SegmentTimeoutEvent for stale segments; the bus is
+    # synchronous, so each collapse (summary + extraction) finishes here, before the
+    # server binds, and check_timeouts logs each one. The 6-hour
+    # extract_unprocessed_segments sweep catches any that fail.
     from cns.services.segment_timeout_service import get_timeout_service
     timeout_service = get_timeout_service(orchestrator.event_bus)
     try:
@@ -271,7 +292,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.critical(f"Startup stale-segment timeout check failed: {e}")
         raise RuntimeError(f"segment_timeout_check failed - cannot start MIRA: {e}") from e
-    logger.info("Startup timeout check complete (stale segments will collapse via event pipeline)")
+    logger.info("Startup timeout check complete")
 
     from clients.vault_client import test_vault_connection
     vault_status = test_vault_connection()
@@ -279,32 +300,20 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Vault connection issue: {vault_status['message']}")
 
     # Lattice federation is first-class but opt-in via config.lattice.enabled.
-    # When enabled it must work or the service aborts startup loudly; when
-    # disabled nothing is imported and the /v1/api/federation router stays unmounted.
+    # When enabled the node must be reachable and the mira service secret must
+    # authenticate before the process binds; when disabled nothing lattice is
+    # imported at all.
     if config.lattice.enabled:
-        logger.info("Initializing Lattice federation username resolver...")
+        logger.info("Initializing Lattice federation inbox poller...")
         try:
-            from lattice.username_resolver import set_username_resolver
-            from clients.postgres_client import PostgresClient
-            from typing import Optional
-
-            def mira_resolve_username(username: str) -> Optional[str]:
-                """Resolve username to user_id for Lattice federation."""
-                db = PostgresClient("mira_service")
-                result = db.execute_single(
-                    "SELECT user_id FROM global_usernames WHERE username = %(username)s AND active = true",
-                    {"username": username.lower()}
-                )
-                return str(result["user_id"]) if result else None
-
-            set_username_resolver(mira_resolve_username)
-        except ImportError as e:
-            logger.critical(f"Lattice package unavailable but federation is enabled: {e}")
-            raise RuntimeError(f"lattice initialization failed - cannot start MIRA: {e}") from e
+            from clients.lattice_client import get_lattice_client
+            node_id = get_lattice_client().node_id()
         except Exception as e:
-            logger.critical(f"Failed to register Lattice username resolver: {e}")
+            logger.critical(f"Lattice federation is enabled but unusable: {e}")
             raise RuntimeError(f"lattice initialization failed - cannot start MIRA: {e}") from e
-        logger.info("Lattice username resolver registered")
+        from cns.services.federation_poller import start_federation_inbox_poller
+        start_federation_inbox_poller()
+        logger.info(f"Lattice federation enabled (node {node_id.hex()[:16]}…), inbox poller started")
     else:
         logger.info("Lattice federation disabled (enable via config.lattice.enabled=true)")
 
@@ -333,11 +342,9 @@ async def lifespan(app: FastAPI):
     
     
     logger.info("Shutting down MIRA...")
+    from cns.services.federation_poller import stop_federation_inbox_poller
+    stop_federation_inbox_poller()
     scheduler_service.stop()
-
-    from cns.api.websocket_chat import close_all_connections
-    await close_all_connections()
-    logger.info("WebSocket connections closed")
     
     if orchestrator.event_bus:
         orchestrator.event_bus.shutdown()
@@ -370,6 +377,9 @@ async def lifespan(app: FastAPI):
     clear_manager_cache()
     logger.info("UserDataManager cache cleared (SQLite connections closed)")
 
+    from lt_memory.global_store import close_global_store
+    close_global_store()
+
     from clients.postgres_client import PostgresClient as ShutdownPostgresClient
     ShutdownPostgresClient.close_all_pools()
     logger.info("PostgreSQL connection pools closed")
@@ -389,7 +399,10 @@ def create_app() -> FastAPI:
         title="MIRA",
         description="A lil Brain-in-a-Box",
         version=(Path(__file__).resolve().parent / "VERSION").read_text().strip(),
-        lifespan=lifespan
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     
     @app.exception_handler(ValidationError)
@@ -501,7 +514,7 @@ def create_app() -> FastAPI:
     # Middleware stack (order matters — applied in reverse registration order)
     from utils.perf import PerfMiddleware
     app.add_middleware(PerfMiddleware)
-    # CSP posture is governed by MIRA_CSP=off|strict, parsed strictly when
+    # CSP posture is governed by MIRA_CSP=strict|off (strict by default), parsed strictly when
     # this constructor runs (auth/security_middleware.py). It takes no
     # importmap hash: the browser client (ui/browser/) loads no import map.
     app.add_middleware(SecurityHeadersMiddleware)
@@ -536,9 +549,6 @@ def create_app() -> FastAPI:
     app.include_router(location.router, prefix="/v1/api", tags=["location"])
     app.include_router(heartbeat_api.router, prefix="/v1/api", tags=["heartbeat"])
     app.include_router(websocket_chat.router, prefix="/v1", tags=["websocket"])  # /v1/ws/chat
-    if config.lattice.enabled:
-        app.include_router(federation_api.router, prefix="/v1/api", tags=["federation"])
-
     # MCP check-in endpoint (opt-in, config.system.mcp_enabled — default off).
     # Lazy import: disabled mode constructs nothing MCP-related at boot — no
     # SDK import, no app, no session manager. mount() parks the session
@@ -592,6 +602,11 @@ def create_app() -> FastAPI:
     async def serve_settings():
         return FileResponse(UI_BROWSER_DIR / "settings" / "index.html")
 
+    # Ungated: the multi-mode email sign-in lands here before any session exists.
+    @app.get("/verify-magic-link", include_in_schema=False)
+    async def serve_verify_magic_link():
+        return FileResponse(UI_BROWSER_DIR / "verify-magic-link" / "index.html")
+
     @app.get("/apple-touch-icon.png", include_in_schema=False)
     async def serve_apple_touch_icon():
         return FileResponse(UI_BROWSER_DIR / "apple-touch-icon.png")
@@ -609,6 +624,53 @@ def create_app() -> FastAPI:
     app.mount("/assets", StaticFiles(directory=UI_BROWSER_DIR / "assets"), name="assets")
 
     return app
+
+
+
+async def _serve(app: FastAPI, hypercorn_config) -> None:
+    """Serve under Hypercorn, stopping chat turns and closing chat WebSockets before Hypercorn waits on connections.
+
+    Hypercorn's shutdown awaits `Server.wait_closed()`, which returns only after
+    every open connection has ended, and runs the lifespan shutdown after that. A
+    chat socket ends only when this side closes it, so the close happens in the
+    shutdown trigger: left to the lifespan, one connected client keeps the process
+    alive and not listening — a supervisor stop ends in SIGKILL, and a
+    `restart_mira` restart never exits while a tab stays open. HTTP chat turns
+    in flight are stopped first for the same reason: their worker threads keep
+    the process alive until they finish. Passing a
+    shutdown_trigger turns off Hypercorn's own signal handlers, so SIGINT and
+    SIGTERM (the signal `utils/self_restart.py` sends) are installed here.
+    """
+    import hypercorn.asyncio
+    from cns.api.chat import cancel_in_flight_turns
+    from cns.api.websocket_chat import close_all_connections
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+
+    # ACCEPTED-RESIDUAL (2026-12-04): scheduled-job provider calls (follow-up, background-job
+    # notice, collapse/extraction) are not cancelled here; asyncio.run joins them at exit, so a
+    # stop waits up to the supervisor's stop timeout before SIGKILL. Those paths tolerate a crash.
+    async def shutdown_trigger() -> None:
+        await stop.wait()
+        stopped = cancel_in_flight_turns()
+        if stopped:
+            logger.warning("Shutdown stopped %d HTTP chat turn(s) in flight; each keeps its partial reply", stopped)
+        logger.info("Shutdown signal received; closing WebSocket connections")
+        try:
+            await close_all_connections()
+        except Exception:
+            logger.error(
+                "Closing WebSocket connections failed; shutdown continues, and a "
+                "client still connected holds the process until it disconnects",
+                exc_info=True,
+            )
+            return
+        logger.info("WebSocket connections closed")
+
+    await hypercorn.asyncio.serve(app, hypercorn_config, shutdown_trigger=shutdown_trigger)
 
 
 def main():
@@ -630,7 +692,6 @@ def main():
         logger.info(f"Starting MIRA on {config.api_server.host}:{config.api_server.port}")
         
         # HTTP/2 is required to prevent connection blocking during streaming
-        import hypercorn.asyncio
         from hypercorn import Config
         
         logger.info("Starting with Hypercorn (HTTP/2 enabled)")
@@ -654,7 +715,7 @@ def main():
         from utils.power_on_self_test import run_pre_server_post_gate
         run_pre_server_post_gate()
         
-        asyncio.run(hypercorn.asyncio.serve(create_app(), hypercorn_config))
+        asyncio.run(_serve(create_app(), hypercorn_config))
 
         # An in-process restart request (bash_tool restart_mira) SIGTERMed
         # this process at the requesting turn's end; hypercorn's graceful

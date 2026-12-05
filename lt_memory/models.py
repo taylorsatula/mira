@@ -38,6 +38,15 @@ RelationshipType = Literal[
     "precedes", "contextualizes", "exemplifies", "null"
 ]
 
+# Extraction scope: where a memory is stored. "personal" is the speaker's own
+# store; "global" is the shared store every instance reads.
+MEMORY_SCOPE_FIELD = "scope"
+MEMORY_SCOPE_PERSONAL = "personal"
+MEMORY_SCOPE_GLOBAL = "global"
+MemoryScope = Literal["personal", "global"]
+
+DEFAULT_IMPORTANCE_SCORE = 0.5  # Default importance for newly extracted memories
+
 
 # Shared TypedDicts — cross-file structures stored in JSONB or returned by
 # multiple modules. File-local types stay in their respective files.
@@ -50,8 +59,17 @@ class MemoryLinkEntry(TypedDict):
     extraction_bond: NotRequired[str]
 
 
-class EntityLinkEntry(TypedDict):
-    """Entry in Memory.entity_links JSONB array."""
+class GlobalMemoryRow(TypedDict):
+    """A row of the global_memories table, as copied from the store."""
+    id: UUID
+    text: str
+    embedding: List[float]
+    happens_at: Optional[datetime]
+    created_at: datetime
+
+
+class EntityLink(TypedDict):
+    """Link between a memory and an entity, as the gateway returns it."""
     uuid: str
     type: str
     name: str
@@ -144,7 +162,7 @@ class MemoryDict(TypedDict):
     expires_at: str | None
     inbound_links: list[MemoryLinkEntry]
     outbound_links: list[MemoryLinkEntry]
-    entity_links: list[EntityLinkEntry]
+    entity_links: list[EntityLink]
     annotations: list[AnnotationEntry]
     link_metadata: NotRequired[LinkMetadata]
     linked_memories: NotRequired[list['MemoryDict']]
@@ -171,7 +189,7 @@ class Memory(BaseModel):
     happens_at: Optional[datetime] = None
     inbound_links: List[MemoryLinkEntry] = Field(default_factory=list)
     outbound_links: List[MemoryLinkEntry] = Field(default_factory=list)
-    entity_links: List[EntityLinkEntry] = Field(default_factory=list)
+
     is_archived: bool = False
     archived_at: Optional[datetime] = None
 
@@ -236,6 +254,7 @@ class ExtractedMemory(BaseModel):
     importance_score: float = Field(ge=0.0, le=1.0, default=0.5)
     expires_at: Optional[datetime] = None
     happens_at: Optional[datetime] = None
+    scope: MemoryScope = MEMORY_SCOPE_PERSONAL
     related_memory_ids: List[ExtractionRef] = Field(default_factory=list)
     entities: List[Dict[str, str]] = Field(
         default_factory=list,

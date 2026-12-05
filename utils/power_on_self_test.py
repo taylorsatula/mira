@@ -215,7 +215,10 @@ def _wait_for_dependencies(deadline_seconds: float) -> list[str]:
 
     The vault_client logger is held at CRITICAL for the duration: every failed
     probe logs full tracebacks there, and a boot with Vault down would bury
-    the one CRITICAL line that names the missing dependency.
+    the one CRITICAL line that names the missing dependency. The not-ready,
+    still-waiting and late-ready lines are WARNING because the process runs
+    under a WARNING root filter (``main.py``); at INFO a sealed Vault reads as
+    a silent hang for the whole wait.
     """
     pending = dict(_DEPENDENCY_PROBES)
     started = time.monotonic()
@@ -242,10 +245,10 @@ def _wait_for_dependencies(deadline_seconds: float) -> list[str]:
                     last_errors[name] = exc
                     if name not in reported:
                         reported.add(name)
-                        logger.info("Dependency not ready yet: %s: %s", name, _short_error(exc))
+                        logger.warning("Dependency not ready yet: %s: %s", name, _short_error(exc))
                 else:
                     del pending[name]
-                    logger.info(
+                    (logger.warning if name in reported else logger.info)(
                         "Dependency ready: %s (after %.1fs)",
                         name,
                         time.monotonic() - started,
@@ -260,7 +263,7 @@ def _wait_for_dependencies(deadline_seconds: float) -> list[str]:
                 waiting = ", ".join(
                     f"{name} ({_short_error(last_errors[name])})" for name in sorted(pending)
                 )
-                logger.info(
+                logger.warning(
                     "Still waiting (%.0fs of %.0fs): %s",
                     now - started,
                     deadline_seconds,
@@ -486,6 +489,7 @@ def run_pre_server_post(
         CheckSpec("dependency_initialization", True, _check_dependency_initialization),
         CheckSpec("scheduler_registration", True, _check_scheduler_registration),
         CheckSpec("playwright_service", False, _check_playwright_service),
+        CheckSpec("global_memory_store", False, _check_global_memory_store),
     ]
     return _run_specs("pre-server", specs, deadline_seconds=deadline_seconds)
 
@@ -917,6 +921,7 @@ def _check_postgres_rls() -> dict[str, Any]:
         "messages",
         "memories",
         "entities",
+        "memory_entities",
         "user_activity_days",
         "domain_knowledge_blocks",
         "domain_knowledge_block_content",
@@ -944,6 +949,7 @@ def _check_postgres_rls() -> dict[str, Any]:
               'messages',
               'memories',
               'entities',
+              'memory_entities',
               'user_activity_days',
               'domain_knowledge_blocks',
               'domain_knowledge_block_content',
@@ -1491,6 +1497,47 @@ def _check_playwright_service() -> dict[str, Any]:
 
     instance = PlaywrightService.get_instance()
     return {"service": type(instance).__name__}
+
+
+def _check_global_memory_store() -> dict[str, Any]:
+    """Witness that the shared memory store answers and embeds like this instance.
+
+    Non-required: a configured-but-unreachable or mismatched store leaves the
+    instance serving with its local copy, so this check reports and never
+    blocks boot. Writes nothing; the local copy is replaced only by the
+    serving process at boot.
+    """
+    from clients.embeddings_provider import get_embeddings_provider
+    from clients.global_memory_store_client import GlobalMemoryStoreClient
+    from clients.vault_client import get_api_key
+    from config import config
+    from lt_memory.global_store import check_store_compatibility
+
+    url = config.system.global_memory_store_url.strip()
+    if not url:
+        return {"configured": False}
+
+    provider = get_embeddings_provider(cache_enabled=False)
+    # One 5s attempt, no retries: this check runs last inside the hard
+    # PRE_SERVER_POST_DEADLINE_SECONDS budget whose gate failure action is park,
+    # and the client default (3 attempts x 30s) would spend a third of that
+    # budget on a store host that is merely down. The lifespan boot step bounds
+    # its own compatibility probe the same way and keeps the retrying client for
+    # the paginated pull.
+    client = GlobalMemoryStoreClient(
+        url, get_api_key("global_memory_store"), timeout=5.0, max_retries=0
+    )
+    try:
+        identity, cosine = check_store_compatibility(client, provider)
+    finally:
+        client.close()
+    return {
+        "configured": True,
+        "model": identity.model,
+        "dimensions": identity.dimensions,
+        "memory_count": identity.memory_count,
+        "probe_cosine": round(cosine, 6),
+    }
 
 
 def _check_http_health(base_url: str) -> dict[str, Any]:

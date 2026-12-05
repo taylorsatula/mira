@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>MIRA — Sign in</title>
+    <script src="/assets/javascript/theme-boot.js?v=ui-20261204"></script>
+    <script src="/assets/javascript/theme.js?v=ui-20261204"></script>
+    <link rel="stylesheet" href="/assets/style.css?v=ui-20261204">
+    <link rel="icon" href="/favicon.ico?v=ui-20261204">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=ui-20261204">
+    <link rel="manifest" href="/manifest.json?v=ui-20261204">
+    <meta name="apple-mobile-web-app-title" content="MIRA">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="theme-color" content="#FFFEFA" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#201D18" media="(prefers-color-scheme: dark)">
+
+    <!-- Preload URLs match the @font-face src URLs in style.css exactly so the preloaded response is reused. -->
+    <link rel="preload" href="/assets/fonts/IBM_Plex_Mono.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/assets/fonts/Roboto.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/assets/fonts/Noto_Emoji.woff2" as="font" type="font/woff2" crossorigin>
+</head>
+<body class="app-shell" data-page="verify-magic-link">
+    <div class="ambient-grain" aria-hidden="true"></div>
+    <div class="ambient-grid" aria-hidden="true"></div>
+    <div class="ambient-vignette" aria-hidden="true"></div>
+
+    <div class="app">
+        <main id="main-content" class="page-main" tabindex="-1">
+            <header class="page-header">
+                <h1 class="page-title">Sign in to MIRA</h1>
+            </header>
+            <div class="page-content">
+                <p id="verify-status">Press the button to finish signing in. The link works once.</p>
+                <button id="verify-btn" class="btn btn-primary" type="button">Sign in</button>
+            </div>
+        </main>
+    </div>
+
+    <script src="/assets/javascript/verify-magic-link-page.js?v=ui-20261204"></script>
+</body>
+</html>

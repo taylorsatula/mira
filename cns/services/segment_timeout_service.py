@@ -95,30 +95,42 @@ class SegmentTimeoutService:
 
             timeouts_published = 0
             current_time = utc_now()
+            timed_out = [s for s in active_segments if self._is_timed_out(s, current_time)]
+            if timed_out:
+                # Each collapse runs on this thread (summary, extraction), which at
+                # startup is before MIRA binds: say so, or a slow boot reads as a hang.
+                logger.toast(
+                    f"Collapsing {len(timed_out)} idle conversation segment(s); each takes a few "
+                    f"minutes (summary and memory extraction), and at startup MIRA accepts "
+                    f"connections once they are done"
+                )
 
-            for segment in active_segments:
-                if self._is_timed_out(segment, current_time):
-                    # Held lock means a turn is in flight: turn persistence is
-                    # atomic, so an uncommitted turn is invisible to the
-                    # inactivity clock no matter how active it is. Skip this
-                    # segment for this cycle: no event, no attempt, no claim;
-                    # the next cycle re-evaluates, and the turn's final
-                    # committed message re-anchors the clock at turn end.
-                    # `is_locked` raises when Valkey is down; the raise
-                    # propagates through this job's log-and-reraise. An
-                    # unverifiable "no turn in flight" must never default
-                    # to collapsing.
-                    if _user_request_lock.is_locked(segment['user_id']):
-                        logger.debug(
-                            "Deferring timeout for segment %s of user %s: "
-                            "turn in flight (user request lock held)",
-                            segment['metadata'].get('segment_id'),
-                            segment['user_id'],
-                        )
-                        continue
+            for position, segment in enumerate(timed_out, start=1):
+                # Held lock means a turn is in flight: turn persistence is
+                # atomic, so an uncommitted turn is invisible to the
+                # inactivity clock no matter how active it is. Skip this
+                # segment for this cycle: no event, no attempt, no claim;
+                # the next cycle re-evaluates, and the turn's final
+                # committed message re-anchors the clock at turn end.
+                # `is_locked` raises when Valkey is down; the raise
+                # propagates through this job's log-and-reraise. An
+                # unverifiable "no turn in flight" must never default
+                # to collapsing.
+                if _user_request_lock.is_locked(segment['user_id']):
+                    logger.debug(
+                        "Deferring timeout for segment %s of user %s: "
+                        "turn in flight (user request lock held)",
+                        segment['metadata'].get('segment_id'),
+                        segment['user_id'],
+                    )
+                    continue
 
-                    self._publish_timeout_event(segment, current_time)
-                    timeouts_published += 1
+                logger.toast(
+                    f"Collapsing idle segment {position} of {len(timed_out)} "
+                    f"({segment['metadata'].get('segment_id')})"
+                )
+                self._publish_timeout_event(segment, current_time)
+                timeouts_published += 1
 
             logger.info(
                 f"Timeout check complete: {len(active_segments)} segments checked, "
@@ -378,7 +390,8 @@ def register_timeout_job(scheduler_service, event_bus: EventBus) -> None:
 
     timeout_service = get_timeout_service(event_bus)
 
-    # Keep the ceiling below the 5-minute interval to avoid overlapping runs.
+    # The ceiling sits above the whole collapse chain (config job_timeout_seconds), not below the
+    # interval: a fire landing mid-run is skipped by APScheduler, and the collapse claim prevents overlap.
     monitored_check_timeouts = ScheduledTaskMonitor.wrap_scheduled_job(
         job_id="segment_timeout_detection",
         func=timeout_service.check_timeouts,

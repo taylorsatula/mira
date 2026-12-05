@@ -169,7 +169,9 @@ class StatefulTrinket(EventAwareTrinket):
 
     Subclasses implement:
     - _expire_items(): Remove stale items each turn, return True if any removed
-    - _clear_all_state(): Reset all in-memory state (called by WorkingMemory on collapse)
+    - _clear_all_state(): Reset all renderable in-memory state (called by
+      WorkingMemory on collapse); a guard counter that detects post-flush
+      events may survive and increment instead (e.g. a flush epoch)
     """
 
     def __init__(self, event_bus: 'EventBus', working_memory: 'WorkingMemory'):
@@ -212,5 +214,9 @@ class StatefulTrinket(EventAwareTrinket):
 
     @abstractmethod
     def _clear_all_state(self) -> None:
-        """Clear all in-memory state for segment collapse."""
+        """Clear all renderable in-memory state for segment collapse.
+
+        A guard counter that detects post-flush events (a flush epoch) may
+        survive the clear and increment instead.
+        """
         ...

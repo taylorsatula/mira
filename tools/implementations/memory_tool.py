@@ -29,6 +29,7 @@ new ones.
 
 import copy
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from typing import Dict, Any, Optional, List
@@ -46,6 +47,7 @@ from lt_memory.models import Memory, MemoryLink, TraversalResult, VALID_RELATION
 from utils.database_session_manager import get_shared_session_manager
 from utils.timezone_utils import utc_now, format_utc_iso
 from utils.tag_parser import format_memory_id, parse_memory_id
+from utils.untrusted_content import wrap_untrusted
 from utils.user_context import get_current_segment_id
 
 
@@ -85,6 +87,10 @@ class MemoryToolConfig(BaseModel):
 registry.register("memory_tool", MemoryToolConfig)
 
 
+# Hex only: a short ID becomes a SQL LIKE prefix, where `_` and `%` are wildcards.
+_SHORT_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8,32}")
+
+
 def _memory_id_form(memory_id: str) -> str:
     """Classify a memory reference for identity resolution.
 
@@ -104,11 +110,7 @@ def _memory_id_form(memory_id: str) -> str:
         UUID(clean)
         return "full"
     except ValueError:
-        try:
-            int(clean, 16)
-            return "short" if len(clean) >= 8 else "invalid"
-        except ValueError:
-            return "invalid"
+        return "short" if _SHORT_ID_PATTERN.fullmatch(clean) else "invalid"
 
 
 class MemoryTool(Tool):
@@ -446,6 +448,11 @@ class MemoryTool(Tool):
             )
 
             for memory in paginated_results[:5]:
+                if getattr(memory, 'source', 'personal') == 'global':
+                    # Global rows live outside the per-user memories table; a
+                    # traversal finds nothing and would run remove_dead_links.
+                    memory.linked_memories = []
+                    continue
                 related: List[TraversalResult] = linking_service.traverse_related(memory.id, depth=traversal_depth)
                 memory.linked_memories = [r["memory"] for r in related]
                 for i, linked in enumerate(memory.linked_memories):
@@ -457,12 +464,20 @@ class MemoryTool(Tool):
                         "linked_from_id": related[i]["linked_from_id"]
                     }
 
+        page_ids = []
+        id_stack = list(paginated_results)
+        while id_stack:
+            mem = id_stack.pop()
+            page_ids.append(mem.id)
+            id_stack.extend(getattr(mem, 'linked_memories', None) or [])
+        links_by_id = self._memory_db.get_entity_links(page_ids)
+
         formatted_results = []
         for memory in paginated_results:
-            result = self._format_memory_for_output(memory)
+            result = self._format_memory_for_output(memory, links_by_id)
             if include_link_traversal and hasattr(memory, 'linked_memories') and memory.linked_memories:
                 result["related_memories"] = [
-                    self._format_memory_for_output(linked)
+                    self._format_memory_for_output(linked, links_by_id)
                     for linked in memory.linked_memories
                 ]
             formatted_results.append(result)
@@ -517,18 +532,27 @@ class MemoryTool(Tool):
         merged.sort(key=effective_score, reverse=True)
         return merged
 
-    def _format_memory_for_output(self, memory) -> Dict[str, Any]:
+    def _format_memory_for_output(self, memory, links_by_id=None) -> Dict[str, Any]:
         """Format a Memory model for API output."""
+        source = getattr(memory, 'source', 'personal')
+        text = (
+            wrap_untrusted(memory.text, 'global_memory_shared')
+            if source == 'global'
+            else memory.text
+        )
+        if links_by_id is None:
+            links_by_id = self._memory_db.get_entity_links([memory.id])
         result = {
             "memory_id": format_memory_id(str(memory.id)),
             "full_uuid": str(memory.id),
-            "text": memory.text,
+            "source": source,
+            "text": text,
             "importance_score": round(memory.importance_score, 3),
             "similarity_score": round(memory.similarity_score, 3) if memory.similarity_score else None,
             "created_at": format_utc_iso(memory.created_at),
             "happens_at": format_utc_iso(memory.happens_at) if memory.happens_at else None,
             "expires_at": format_utc_iso(memory.expires_at) if memory.expires_at else None,
-            "entity_links": memory.entity_links or [],
+            "entity_links": links_by_id.get(memory.id, []),
             "inbound_links_count": len(memory.inbound_links) if memory.inbound_links else 0,
             "outbound_links_count": len(memory.outbound_links) if memory.outbound_links else 0,
             "annotations": memory.annotations if hasattr(memory, 'annotations') and memory.annotations else [],
@@ -839,11 +863,11 @@ class MemoryTool(Tool):
 
         Accepts either identity form:
         - Full UUID (dashed or dash-less, optionally mem_-prefixed): exact
-          match against memories.id — the unambiguous identity, preferred.
+          match against memories.id.
         - Short id (mem_XXXXXXXX or raw 8+ hex): UUID-prefix match with a
           LIMIT 2 collision check; an ambiguous prefix raises instead of
-          guessing (short IDs are an irreversible prefix — the caller holding
-          the full UUID must pass it instead).
+          guessing, naming each match's full UUID and opening text so the
+          caller can pass the one it means.
 
         Args:
             memory_id: Full UUID or mem_XXXXXXXX short ID
@@ -859,9 +883,9 @@ class MemoryTool(Tool):
                 )
                 return Memory(**row) if row else None
 
-        clean_id = parse_memory_id(memory_id)
-        if not clean_id or len(clean_id) < 8:
+        if _memory_id_form(memory_id) != "short":
             return None
+        clean_id = parse_memory_id(memory_id)
 
         with self._memory_db.session_manager.get_session(self.user_id) as session:
             query = """
@@ -873,8 +897,10 @@ class MemoryTool(Tool):
             result = session.execute_query(query, {'pattern': f"{clean_id.lower()}%"})
 
             if len(result) > 1:
+                matches = "; ".join(f"{row['id']} (\"{row['text'][:60]}\")" for row in result)
                 raise ValueError(
-                    f"Ambiguous short ID '{memory_id}' — matches multiple memories; use the full UUID"
+                    f"Ambiguous short ID '{memory_id}' matches more than one memory, "
+                    f"including {matches}. Pass the full UUID of the one you mean."
                 )
             if result:
                 return Memory(**result[0])

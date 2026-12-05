@@ -153,6 +153,10 @@ class ValkeyClient:
         """
         return self._binary_client
 
+    def ping(self) -> None:
+        """One PING round trip on the shared pool; raises when Valkey is unreachable (5 s socket bound)."""
+        self._client.ping()
+
     def get(self, key: str) -> Optional[str]:
         """
         Get value by key.

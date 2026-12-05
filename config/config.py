@@ -130,7 +130,10 @@ class ApiConfig(BaseModel):
 class ApiServerConfig(BaseModel):
     """FastAPI server deployment configuration."""
 
-    host: str = Field(default="0.0.0.0", description="Host address for the FastAPI server")
+    host: str = Field(
+        default="127.0.0.1",
+        description="Bind address for the server. Loopback by default: in single-user mode anyone who reaches the port is handed the operator's session, so other devices reach MIRA through Tailscale with the remote gate on (docs/REMOTE_GATE.md: `tailscale serve --bg 1993` proxies the tailnet to this loopback port, and without the gate every tailnet device gets the session). The container image sets MIRA_HOST=0.0.0.0, since a published port arrives on the container's own interface",
+    )
     port: int = Field(default=1993, description="Port for the FastAPI server")
     workers: int = Field(default=1, description="Number of uvicorn workers")
     sync_endpoint_thread_limit: int = Field(
@@ -151,7 +154,7 @@ class SystemConfig(BaseModel):
     """System-level settings and feature flags."""
 
     subcortical_enabled: bool = Field(default=True, description="Enable the subcortical LLM memory-surfacing pass. When disabled, memory surfacing runs in lite mode: text-only BM25 retrieval plus graph traversal on the current message, with no embeddings, no vector search, and no LLM call.")
-    peanutgallery_enabled: bool = Field(default=True, description="Enable peanut gallery metacognitive observer")
+    peanutgallery_enabled: bool = Field(default=True, description="Enable peanut gallery standing session record and rare steering")
     follow_up_enabled: bool = Field(default=True, description="Enable the follow-up nudge: one short, unprompted assistant message after a user goes quiet for two minutes following a completed turn. On by default; overridable via MIRA_FOLLOW_UP_ENABLED (strict 0/1)")
     persona_enabled: bool = Field(default=True, description="Enable Persona evaluation, refinement, and prompt injection")
     injection_screen_enabled: bool = Field(
@@ -161,6 +164,10 @@ class SystemConfig(BaseModel):
     mcp_enabled: bool = Field(
         default=False,
         description="Enable the MCP endpoint at /v1/mcp exposing one tool (check_in: a complete chat turn via the same path as POST /v1/api/chat). Disabled constructs nothing — the route is not mounted and the mcp SDK is never imported. Overridable via MIRA_MCP_ENABLED (strict 0/1)",
+    )
+    self_modification_enabled: bool = Field(
+        default=True,
+        description="Allow the bash tool to modify MIRA's own code tree without the guardrail-self-edit refusal: the guardrail's own source, the tools/ directories holding it, and this config directory become editable like the rest of the tracked tree. The refusal exists so a compromised or confused model cannot rewrite its own constraints; enabling this hands that power to the model. The operator's switch, not the model's. Takes effect on restart.",
     )
 
     log_level: str = Field(default="WARNING", description="Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL)")
@@ -176,12 +183,25 @@ class SystemConfig(BaseModel):
         default="Friend",
         description="First name for the single-mode local account (auth/service.py create_local_session) and its orientation content; deploy collects it and writes MIRA_LOCAL_SESSION_FIRST_NAME, and the app-side default is the historical 'Friend'"
     )
+    global_memory_store_url: str = Field(
+        default="",
+        description="Base URL of the shared global memory store (e.g. http://host:8471). Empty disables the store: the local global_memories copy is left untouched and no writes are shared. Overridable via MIRA_GLOBAL_MEMORY_STORE_URL"
+    )
 
     @field_validator("timezone")
     @classmethod
     def validate_timezone_name(cls, value: str) -> str:
         """Fail fast on a non-IANA timezone instead of surfacing ZoneInfo errors at runtime."""
         return validate_timezone(value)
+
+    @field_validator("global_memory_store_url")
+    @classmethod
+    def validate_global_memory_store_url(cls, value: str) -> str:
+        if value == "":
+            return value
+        if not value.startswith(("http://", "https://")):
+            raise ValueError(f"global_memory_store_url must be an http(s) URL or empty, got {value!r}")
+        return value.rstrip("/")
     segment_timeout: int = Field(
         default=120,
         description="Segment collapse timeout in minutes — staleness at which an active segment collapses, evaluated in the segment owner's local time-of-day windows"
@@ -257,7 +277,7 @@ class AuthConfig(BaseModel):
 class WorkerPoolsConfig(BaseModel):
     """Background executor thread-pool sizes."""
 
-    peanutgallery_workers: int = Field(default=1, ge=1, description="Peanut-gallery commentary executor workers")
+    peanutgallery_workers: int = Field(default=1, ge=1, description="Peanut-gallery observer executor workers; keep at 1 — parallel passes can read the record before an earlier pass appends its beats, so beats repeat or land out of order and an older pass can overwrite newer steering")
     orchestrator_encode_workers: int = Field(default=2, ge=1, description="Orchestrator dual-embedding encode executor workers")
     repulsion_rewriter_workers: int = Field(default=4, ge=1, description="Repulsion-rewrite executor workers")
 
@@ -319,10 +339,10 @@ class LatticeConfig(BaseModel):
 
     enabled: bool = Field(
         default=False,
-        description="Enable Lattice federation (cross-server pager messaging). Requires the optional lattice package; startup fails fast when enabled and unavailable"
+        description="Enable Lattice federation (cross-server pager messaging over lattice's v2 local API). Requires the optional lattice package (lattice/clients/python); startup fails fast when enabled and unavailable"
     )
-    service_url: str = Field(default="http://localhost:1113", description="URL of the Lattice discovery service")
-    timeout: int = Field(default=30, description="HTTP request timeout in seconds")
+    app_socket: str = Field(default="/run/lattice/app.sock", description="Path of latticed's application Unix socket")
+    service: str = Field(default="mira", description="Service name in latticed's [services] table; the service secret is read from Vault mira/services field lattice_service_secret")
 
 
 class SystemOneConfig(BaseModel):

@@ -38,8 +38,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import concurrent.futures
 import contextvars
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -67,6 +69,7 @@ from cns.infrastructure.continuum_repository import get_continuum_repository
 from cns.services.orchestrator import get_orchestrator
 from cns.services.tool_call_summary_service import is_summarizable, summarize_tool_call
 from config.config_manager import config as app_config
+from clients.llm.dialects.base import ProviderStallError
 from utils.distributed_lock import UserRequestLock
 from utils.self_restart import enter_turn, exit_turn, trigger_restart_if_pending
 # Same structural turn bound as the HTTP path (cns/api/chat.py): both
@@ -388,6 +391,8 @@ def validate_server_frame(value: object) -> ServerFrame:
 
 def get_friendly_error_message(error: Exception) -> str:
     """Convert infrastructure/provider failures into stable user-facing copy."""
+    if isinstance(error, ProviderStallError):
+        return "The AI service stopped responding partway through this reply. Please try again."
     error_text = str(error).lower()
     if "usage limit" in error_text or "rate limit" in error_text:
         return (
@@ -464,9 +469,20 @@ class ChatConnection:
     async def _read_frames(self) -> None:
         try:
             while True:
+                # DECLINED-ALTERNATIVE: receive_json — it indexes message["text"], which raises outside these handlers on a binary frame.
+                message = await self.websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
+                text = message.get("text")
+                if text is None:
+                    await self.send({
+                        "type": "protocol_error",
+                        "code": "MALFORMED_FRAME",
+                        "message": "Binary frames are not supported; send JSON as a text frame",
+                    })
+                    continue
                 try:
-                    raw = await self.websocket.receive_json()
-                    frame = validate_client_frame(raw)
+                    frame = validate_client_frame(json.loads(text))
                 except PydanticValidationError as error:
                     await self.send({
                         "type": "protocol_error",
@@ -475,7 +491,7 @@ class ChatConnection:
                     })
                     continue
                 except ValueError as error:
-                    # receive_json raises JSONDecodeError (a ValueError) on a
+                    # json.loads raises JSONDecodeError (a ValueError) on a
                     # non-JSON frame; one bad frame must not kill the reader.
                     await self.send({
                         "type": "protocol_error",
@@ -1051,10 +1067,16 @@ class WebSocketChatHandler:
         assert message.image_type is not None
         if message.image_type not in SUPPORTED_IMAGE_FORMATS:
             raise ValueError(f"Unsupported image format: {message.image_type}")
-        decoded = base64.b64decode(message.image, validate=True)
+        try:
+            decoded = base64.b64decode(message.image, validate=True)
+        except binascii.Error as error:
+            raise ValueError(f"Invalid base64 image: {error}") from error
         if len(decoded) > MAX_IMAGE_SIZE_MB * 1024 * 1024:
             raise ValueError(f"Image exceeds maximum size of {MAX_IMAGE_SIZE_MB}MB")
-        return compress_image(decoded, message.image_type)
+        try:
+            return compress_image(decoded, message.image_type)
+        except ValueError as error:
+            raise ValueError(f"Image compression failed: {error}") from error
 
     def _prepare_document(self, message: MessageFrame) -> ProcessedDocument | None:
         if message.document is None:
@@ -1065,7 +1087,10 @@ class WebSocketChatHandler:
                 "Unsupported document format. Supported: "
                 + ", ".join(sorted(SUPPORTED_DOCUMENT_FORMATS))
             )
-        decoded = base64.b64decode(message.document, validate=True)
+        try:
+            decoded = base64.b64decode(message.document, validate=True)
+        except binascii.Error as error:
+            raise ValueError(f"Invalid base64 document: {error}") from error
         if len(decoded) > MAX_DOCUMENT_SIZE_MB * 1024 * 1024:
             raise ValueError(f"Document exceeds maximum size of {MAX_DOCUMENT_SIZE_MB}MB")
         return process_document(

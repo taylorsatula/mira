@@ -40,7 +40,8 @@ import html
 import json
 import logging
 import threading
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, field
 from typing import List, Optional, TYPE_CHECKING
 from uuid import UUID
 
@@ -292,6 +293,20 @@ def _extract_pending_entities(
     )
     response_text = llm.extract_text_content(response)
     return _parse_pending_entity_response(response_text, known)
+
+
+@dataclass
+class _CurationBatch:
+    """Memories one collapse stored, with their candidate hints, for one curator run."""
+    new_memories: list[dict] = field(default_factory=list)
+    candidate_hints: dict[str, list[dict]] = field(default_factory=dict)
+
+
+# Set by _trigger_downstream_processing for the length of one collapse's downstream
+# stage: the manual-memory drain and the extraction callback add to it instead of
+# spawning, so one curator run tends everything the collapse stored. Unset (the
+# extraction retry sweep, the tombstone path's drain), they spawn directly.
+_collapse_curation: ContextVar[Optional[_CurationBatch]] = ContextVar("collapse_curation", default=None)
 
 
 class SegmentCollapseHandler:
@@ -1032,7 +1047,28 @@ class SegmentCollapseHandler:
             RuntimeError: If memory extraction submission fails
         """
         user_id = get_current_user_id()
+        batch = _CurationBatch()
+        token = _collapse_curation.set(batch)
+        try:
+            self._drain_and_extract(user_id, segment_id, sentinel, messages)
+        finally:
+            _collapse_curation.reset(token)
+            self._spawn_integration_curator(
+                user_id, segment_id, batch.new_memories, batch.candidate_hints, source="collapse"
+            )
 
+    def _drain_and_extract(
+        self,
+        user_id: str,
+        segment_id: str,
+        sentinel: Message,
+        messages: List[Message],
+    ) -> None:
+        """Drain pending manual memories, extract the segment, drain again.
+
+        Raises:
+            RuntimeError: If memory extraction submission fails
+        """
         # Process pending manual memories (from memory_tool.create_memory)
         # FIRST and best-effort: the queue is the sole durable record of
         # user-confirmed memories, so an extraction submission
@@ -1466,9 +1502,7 @@ class SegmentCollapseHandler:
             {"memory_id": str(mid), "text": getattr(mem, "text", "")}
             for mid, mem in zip(memory_ids, memories)
         ]
-        self._spawn_integration_curator(
-            user_id, segment_id, new_memories, candidate_hints, source="extraction"
-        )
+        self._hand_to_curator(user_id, segment_id, new_memories, candidate_hints, source="extraction")
 
     def _tend_manual_memories(
         self,
@@ -1493,9 +1527,24 @@ class SegmentCollapseHandler:
             except Exception:
                 logger.warning("find_candidate_hints failed for manual memory %s", memory_id_str, exc_info=True)
         new_memories = [{"memory_id": mid, "text": text} for mid, text in stored_manual]
-        self._spawn_integration_curator(
-            user_id, segment_id, new_memories, candidate_hints, source="drain"
-        )
+        self._hand_to_curator(user_id, segment_id, new_memories, candidate_hints, source="drain")
+
+    def _hand_to_curator(
+        self,
+        user_id: str,
+        segment_id: Optional[str],
+        new_memories: list[dict],
+        candidate_hints: dict[str, list[dict]],
+        *,
+        source: str,
+    ) -> None:
+        """Add to the running collapse's curation batch, or spawn a run when none is open."""
+        batch = _collapse_curation.get()
+        if batch is not None:
+            batch.new_memories.extend(new_memories)
+            batch.candidate_hints.update(candidate_hints)
+            return
+        self._spawn_integration_curator(user_id, segment_id, new_memories, candidate_hints, source=source)
 
     def _spawn_integration_curator(
         self,
@@ -1513,10 +1562,11 @@ class SegmentCollapseHandler:
         bonds). Runs in a daemon thread with copied user context so the
         collapse chain doesn't block on curation.
 
-        ``source`` tags which path spawned ("extraction" or "drain") so the
-        two runs get distinct WorkItem identities and can coexist under the
-        identity contract (item_id + UNIQUE(interface_name, thread_id)) —
-        a dual-path collapse no longer races one shared UPSERT row.
+        ``source`` tags which path spawned: "collapse" for the one run that
+        tends everything a collapse stored, "extraction" (the retry sweep) or
+        "drain" (the tombstone path) outside a collapse. It is part of the
+        WorkItem identity (item_id + UNIQUE(interface_name, thread_id)), so a
+        sweep's run for an old segment never shares a row with a collapse's.
         """
         from config import config
 

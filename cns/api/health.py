@@ -4,8 +4,10 @@ Health probes: public liveness plus token-gated thread diagnostics.
 `GET /health` is unauthenticated, so its response carries status and component
 names only — detail goes to the log — and its database probe requires the core
 schema (`schema_migrations` and `users`) rather than a bare `SELECT 1`, which
-answers green on a database whose tables were emptied. An unreachable database
-or a missing core schema returns 503.
+answers green on a database whose tables were emptied. Valkey is probed with a
+PING because every turn takes its per-user lock there: with Valkey down no turn
+can be served. An unreachable database, a missing core schema, or an unreachable
+Valkey returns 503.
 
 `GET /health/threads` and `GET /health/thread-dump` require the Vault
 `diagnostics_token`; a token that is not configured returns 503 instead of
@@ -66,6 +68,15 @@ class HealthEndpoint(BaseHandler):
         except Exception as e:
             logger.error("Health check: database unreachable or core schema missing", exc_info=e)
             components["database"] = {"status": "unhealthy"}
+            overall_status = "unhealthy"
+
+        try:
+            from clients.valkey_client import get_valkey_client
+            get_valkey_client().ping()
+            components["valkey"] = {"status": "healthy"}
+        except Exception as e:
+            logger.error("Health check: Valkey unreachable", exc_info=e)
+            components["valkey"] = {"status": "unhealthy"}
             overall_status = "unhealthy"
 
         components["system"] = {

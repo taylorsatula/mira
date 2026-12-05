@@ -450,7 +450,6 @@ CREATE TABLE memories (
     happens_at TIMESTAMPTZ,
     inbound_links JSONB NOT NULL DEFAULT '[]'::jsonb,
     outbound_links JSONB NOT NULL DEFAULT '[]'::jsonb,
-    entity_links JSONB NOT NULL DEFAULT '[]'::jsonb,
     is_archived BOOLEAN NOT NULL DEFAULT FALSE,
     archived_at TIMESTAMPTZ,
     last_tended_at TIMESTAMPTZ,
@@ -476,10 +475,13 @@ CREATE TRIGGER memories_updated_at
 BEFORE UPDATE ON memories
 FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- Administrator-curated shared memory. Deliberately has no RLS: isolation is
--- enforced by the security-barrier view below, which is the only runtime read
--- path. Direct DML is revoked from the application role in the grants section,
--- so the shared table cannot be written from a request path.
+-- Local copy of the shared memory store (global_memory_store/). The serving
+-- instance replaces this table's contents at boot from the store, and adds a
+-- row at write time when extraction produces a global memory; both writes run
+-- under the admin role. Deliberately has no RLS: isolation is enforced by the
+-- security-barrier view below, which is the only runtime read path. Direct DML
+-- is revoked from the application role in the grants section, so the shared
+-- table cannot be written from a request path.
 CREATE TABLE global_memories (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     text TEXT COMPRESSION lz4 NOT NULL,
@@ -551,6 +553,18 @@ CREATE INDEX idx_entities_name_trgm ON entities USING gin(name gin_trgm_ops);
 CREATE TRIGGER entities_updated_at
 BEFORE UPDATE ON entities
 FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Memory ↔ entity links: one row per linked pair. link_count on entities
+-- counts non-archived memories through this table; only LTMemoryDB writes it.
+CREATE TABLE memory_entities (
+    memory_id UUID NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    entity_id UUID NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (memory_id, entity_id)
+);
+
+CREATE INDEX idx_memory_entities_entity ON memory_entities(entity_id, memory_id);
 
 -- ---------------------------------------------------------------------------
 -- Persona: immutable behavioral directives and evaluation evidence
@@ -677,11 +691,11 @@ CREATE TABLE feedback_synthesis_tracking (
 -- ---------------------------------------------------------------------------
 -- Lattice federation: global username registry
 -- ---------------------------------------------------------------------------
--- Maps federated usernames to user_ids so the Lattice discovery daemon can
--- resolve inbound `username@server` addresses to a local recipient.
+-- Maps federated usernames to user_ids so the federation inbox poller can
+-- resolve a delivery's mailbox to a local recipient.
 -- No RLS: this is a global routing/lookup table, queried contextlessly by
--- mira_resolve_username, which runs outside any user context. A trigger or
--- policy requiring matching user context would break the federation resolver.
+-- the poller, which runs outside any user context. A trigger or
+-- policy requiring matching user context would break the poller's lookup.
 -- Application logic in pager_tool._register_username only ever inserts the
 -- current user's own row, and the UNIQUE constraint prevents duplicate
 -- registrations.
@@ -780,6 +794,12 @@ CREATE POLICY entities_user_policy ON entities
     USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid)
     WITH CHECK (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
 
+ALTER TABLE memory_entities ENABLE ROW LEVEL SECURITY;
+CREATE POLICY memory_entities_user_policy ON memory_entities
+    FOR ALL TO mira_dbuser
+    USING (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid)
+    WITH CHECK (user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid);
+
 ALTER TABLE persona_revisions ENABLE ROW LEVEL SECURITY;
 CREATE POLICY persona_revisions_user_policy ON persona_revisions
     FOR ALL TO mira_dbuser
@@ -856,6 +876,7 @@ GRANT SELECT, UPDATE ON users TO mira_dbuser;
 GRANT SELECT, INSERT, UPDATE, DELETE ON magic_links, api_tokens TO mira_dbuser;
 GRANT SELECT, INSERT, UPDATE, DELETE ON user_activity_days TO mira_dbuser;
 GRANT SELECT, INSERT, UPDATE, DELETE ON continuums, messages, memories, entities TO mira_dbuser;
+GRANT SELECT, INSERT, UPDATE, DELETE ON memory_entities TO mira_dbuser;
 GRANT SELECT, INSERT, UPDATE, DELETE ON domain_knowledge_blocks, domain_knowledge_block_content TO mira_dbuser;
 GRANT SELECT ON global_memories_runtime TO mira_dbuser;
 GRANT SELECT, INSERT ON persona_revisions TO mira_dbuser;
@@ -872,10 +893,10 @@ GRANT EXECUTE ON FUNCTION can_read_global_memories() TO mira_dbuser;
 GRANT EXECUTE ON FUNCTION resolve_active_user_identity(text) TO mira_dbuser;
 GRANT EXECUTE ON FUNCTION active_user_identity(uuid) TO mira_dbuser;
 
--- The shared curated table is read through global_memories_runtime only, and is
--- curated out-of-band via psql as mira_admin. 1.x granted the runtime role full
--- DML here, which at N>1 lets any authenticated request path write every other
--- user's shared context.
+-- The shared table is read through global_memories_runtime only, and is written
+-- only by the admin role (the boot-time copy from the store and the extraction
+-- write path). 1.x granted the runtime role full DML here, which at N>1 lets
+-- any authenticated request path write every other user's shared context.
 REVOKE ALL ON global_memories FROM mira_dbuser;
 
 REVOKE EXECUTE ON FUNCTION set_updated_at() FROM PUBLIC;
@@ -913,7 +934,7 @@ COMMENT ON TABLE persona_state IS 'Current Persona pointer and automatic-refinem
 COMMENT ON TABLE persona_signals IS 'Evidence about MIRA behavior consumed by Persona revisions.';
 COMMENT ON TABLE feedback_signals IS 'Assessment signals for the user-model pipeline.';
 COMMENT ON TABLE feedback_synthesis_tracking IS 'User-model synthesis state; last_synthesis_output holds the user-model XML.';
-COMMENT ON TABLE global_memories IS 'Administrator-curated global memory; runtime reads go through global_memories_runtime.';
+COMMENT ON TABLE global_memories IS 'Local copy of the shared global memory store; runtime reads go through global_memories_runtime.';
 COMMENT ON TABLE domaindoc_shares IS 'Cross-user domaindoc sharing with consent flow (pending to accepted).';
 COMMENT ON TABLE user_feedback IS 'User-submitted friction signals captured proactively by Mira - developer queries this directly for rapid iteration.';
 COMMENT ON TABLE domain_knowledge_blocks IS 'Domain-specific knowledge blocks for the Letta agent memory system.';

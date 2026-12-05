@@ -44,7 +44,11 @@ logger = logging.getLogger(__name__)
 # 'collapsing' claim exclusion window: past it the claim is presumed crashed
 # and re-claimable — a process death between claim and save must not strand
 # the segment.
-COLLAPSE_CLAIM_STALE_MINUTES = 10
+# ACCEPTED-RESIDUAL (operator, 2026-12-04): a live collapse that outruns this
+# window can be re-claimed and its summary/Persona work repeated; the window is
+# set well above a stalled collapse chain rather than heartbeating the claim or
+# ownership-checking the save, at the cost of a crashed claim waiting this long.
+COLLAPSE_CLAIM_STALE_MINUTES = 30
 
 # Only content-caused failures consume the abandon budget (infrastructure/LLM
 # outages do not); exhaustion writes a visible 'extraction_abandoned' marker.
@@ -324,12 +328,18 @@ class ContinuumRepository:
         if not active_segments:
             # This ensures segment exists from turn 1, enabling proper turn counting
 
+            # A segment mid-collapse owns every message before its claim (the claim
+            # requires no turn in flight), so it ends at collapse_claimed_at; its
+            # segment_end_time is only written when the collapse saves.
             last_segment_query = """
-                SELECT metadata->>'segment_end_time' as segment_end_time
+                SELECT CASE metadata->>'status'
+                           WHEN 'collapsing' THEN metadata->>'collapse_claimed_at'
+                           ELSE metadata->>'segment_end_time'
+                       END as segment_end_time
                 FROM messages
                 WHERE continuum_id = %s
                     AND metadata->>'is_segment_boundary' = 'true'
-                    AND metadata->>'status' = 'collapsed'
+                    AND metadata->>'status' IN ('collapsed', 'collapsing')
                 ORDER BY created_at DESC
                 LIMIT 1
             """
@@ -1128,20 +1138,28 @@ class ContinuumRepository:
 
         Returns:
             List of messages in chronological order (excludes boundaries
-            and system notifications)
+            and system notifications), up to the next segment's sentinel —
+            a segment re-claimed after a crashed collapse is no longer the
+            newest one.
         """
         db = self.get_user_db_client(user_id)
 
         query = """
             SELECT * FROM messages
-            WHERE continuum_id = %s
-                AND created_at >= %s
+            WHERE continuum_id = %(continuum_id)s
+                AND created_at >= %(start)s
+                AND created_at < COALESCE((
+                    SELECT min(created_at) FROM messages
+                    WHERE continuum_id = %(continuum_id)s
+                        AND metadata->>'is_segment_boundary' = 'true'
+                        AND created_at > %(start)s
+                ), 'infinity'::timestamptz)
                 AND COALESCE(metadata->>'is_segment_boundary', 'false') = 'false'
                 AND COALESCE(metadata->>'system_notification', 'false') = 'false'
             ORDER BY created_at ASC
         """
 
-        rows = db.execute_query(query, (str(continuum_id), sentinel_time))
+        rows = db.execute_query(query, {'continuum_id': str(continuum_id), 'start': sentinel_time})
         return self._parse_message_rows(rows)
 
     def load_messages_for_live_compaction_range(

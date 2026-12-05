@@ -88,6 +88,7 @@ SYSTEM_FEATURE_FLAG_ENVIRONMENT_FIELDS: dict[str, str] = {
 SYSTEM_STRING_ENVIRONMENT_FIELDS: dict[str, str] = {
     "MIRA_TIMEZONE": "timezone",
     "MIRA_LOCAL_SESSION_FIRST_NAME": "local_session_first_name",
+    "MIRA_GLOBAL_MEMORY_STORE_URL": "global_memory_store_url",
 }
 
 # Deploy writes /opt/mira/systemone.env (EnvironmentFile for the unit, sourced by the
@@ -129,6 +130,24 @@ def _load_system_string_overrides() -> dict[str, str]:
     """
     overrides: dict[str, str] = {}
     for environment_name, field_name in SYSTEM_STRING_ENVIRONMENT_FIELDS.items():
+        raw_value = os.getenv(environment_name)
+        if raw_value is None or raw_value == "":
+            continue
+        overrides[field_name] = raw_value
+    return overrides
+
+
+# The container launcher (deploy/docker/s6-rc.d/mira/run) sets MIRA_HOST=0.0.0.0: a
+# published port reaches the container on its own interface, never its loopback.
+API_SERVER_STRING_ENVIRONMENT_FIELDS: dict[str, str] = {
+    "MIRA_HOST": "host",
+}
+
+
+def _load_api_server_overrides() -> dict[str, str]:
+    """Load string ApiServerConfig overrides from the process environment; unset or empty is omitted."""
+    overrides: dict[str, str] = {}
+    for environment_name, field_name in API_SERVER_STRING_ENVIRONMENT_FIELDS.items():
         raw_value = os.getenv(environment_name)
         if raw_value is None or raw_value == "":
             continue
@@ -228,6 +247,7 @@ class AppConfig(BaseModel):
         try:
             instance = cls(
                 api=ApiConfig(**_load_api_int_overrides()),
+                api_server=ApiServerConfig(**_load_api_server_overrides()),
                 system=SystemConfig(
                     **_load_system_feature_flag_overrides(),
                     **_load_system_string_overrides(),

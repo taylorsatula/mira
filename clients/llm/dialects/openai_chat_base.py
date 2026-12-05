@@ -233,11 +233,11 @@ class OpenAIChatBase(Dialect):
                 self.endpoint_url, 503, "non-streaming", f"Connection failed: {error}"
             ) from error
         except httpx.RequestError as error:
-            # Network-layer failures must not escape the dialect boundary raw;
-            # normalize to the provider hierarchy (anthropic.py's
-            # _call_with_overload_retry pattern).
-            raise ProviderProtocolError(
-                self.endpoint_url, "non-streaming", f"Transport error: {error}"
+            # A reset or broken stream (read/write error, TLS record failure) is
+            # transient: retryable, as anthropic.py maps anthropic.APIError, so
+            # the retry policy and the failover diverter both see it.
+            raise ProviderRetryableError(
+                self.endpoint_url, None, "non-streaming", f"Transport error: {error}"
             ) from error
         try:
             response.raise_for_status()
@@ -510,11 +510,11 @@ class OpenAIChatBase(Dialect):
                 self.endpoint_url, 503, "streaming", f"Connection failed: {error}"
             ) from error
         except httpx.RequestError as error:
-            # Network-layer failures must not escape the dialect boundary raw;
-            # normalize to the provider hierarchy (anthropic.py's
-            # _call_with_overload_retry pattern).
-            raise ProviderProtocolError(
-                self.endpoint_url, "streaming", f"Transport error: {error}"
+            # A reset or broken stream (read/write error, TLS record failure) is
+            # transient: retryable, as anthropic.py maps anthropic.APIError, so
+            # the retry policy and the failover diverter both see it.
+            raise ProviderRetryableError(
+                self.endpoint_url, None, "streaming", f"Transport error: {error}"
             ) from error
 
         self._active_response = None
@@ -1155,7 +1155,7 @@ class OpenAIChatBase(Dialect):
             # recovery depends on seeing it.
             raise
         except ProviderProtocolError as error:
-            invalid_reason = str(error)
+            invalid_reason = error.provider_message
             tool_input = {}
         return ToolCall(
             id=tool_id,
@@ -1192,7 +1192,7 @@ class OpenAIChatBase(Dialect):
                 # recovery depends on seeing it.
                 raise
             except ProviderProtocolError as error:
-                invalid_reason = str(error)
+                invalid_reason = error.provider_message
                 tool_input = {}
             calls.append(
                 ToolCall(

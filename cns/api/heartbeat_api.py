@@ -110,6 +110,9 @@ def cancel_brief(
     from tools.implementations.heartbeat_tool import HeartbeatTool
 
     tool = HeartbeatTool()
-    result = tool.run("cancel", brief_id=brief_id, note=body.note.strip())
+    try:
+        result = tool.run("cancel", brief_id=brief_id, note=body.note.strip())
+    except ValueError as error:
+        raise ValidationError(str(error)) from error
     return {"success": True, "data": result}
 

@@ -31,7 +31,7 @@ MIRA has two small systems that sit on opposite sides of the main response. Subc
 
 The subcortical layer is an information-retrieval pass that runs on every user turn. It reads the current message, the recent conversation, and the memories that were already in context. It resolves pronouns and fragmentary references into concrete search phrases, extracts named entities for graph lookup, and decides which old memories are still relevant enough to retain. The output is not shown to the user and it does not answer the question. It prepares what the primary model gets to think with. On installs without the power to run that pass (`MIRA_SUBCORTICAL_ENABLED=0`), turns still surface memories in lite mode: text-only BM25 retrieval plus graph traversal on the current message, with no embeddings, no vector search, and no LLM call. An analysis failure mid-turn degrades to the same lite retrieval rather than losing the turn.
 
-The Peanut Gallery is a metacognitive observer. Every five turns it asynchronously reads the recent conversation alongside a compact ledger of MIRA's commitments, tool calls, and tool results. Most of the time it says nothing. When the conversation has measurably gone off the rails, it can place a short-lived concern or coaching directive into MIRA's context window. It can also nudge MIRA to take one bounded initiative when the answer was technically correct but made the user carry too much of the conversational work. Standard guidance is repaired silently. Critical guidance can authorize MIRA to break the fourth wall, admit the slip, and correct itself directly. The guidance expires after two turns or when the segment collapses.
+The Peanut Gallery is a standing session record — a tophat at the top of MIRA's context window. Every five turns it asynchronously reads the new work since the last pass alongside a compact ledger of MIRA's commitments and tool activity, and it appends one or three beats to the record: what the user is trying to do, and the decisions, pivots, stuck points, and milestones along the way. The record is append-only, never expires, and is flushed on segment collapse. Most passes are record-only and say nothing else. When the session genuinely degrades — overreach, contradiction, implied tool results the evidence does not corroborate, looping, drift, capability bluffing — the pass can also carry one short steering directive. Standard steering is repaired silently; only critical steering — the user acting on a false claim, or a dropped commitment — authorizes MIRA to break the fourth wall and admit the slip directly.
 
 Subcortical is the reflex that gathers the right context before a response. Peanut Gallery is the second set of eyes that checks the work afterward.
 
@@ -64,6 +64,7 @@ MIRA ships with
 - InvokeOther
 - Maps
 - Pager
+- Persistent agents
 - Phone-a-friend
 - Punchclock
 - Reminder
@@ -230,10 +231,10 @@ Run interactively (setup wizard) or headless with environment variables:
 
 ```bash
 # Interactive setup
-docker run -it -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 1993:1993 mira:latest
+docker run -it -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 127.0.0.1:1993:1993 mira:latest
 
 # Headless (non-interactive)
-docker run -e MIRA_PROVIDER_KEY=lr_xxx -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 1993:1993 mira:latest
+docker run -e MIRA_PROVIDER_KEY=lr_xxx -v mira-data:/opt/vault -v mira-userdata:/opt/mira/app/data -v mira-pgdata:/var/lib/postgresql/17/main -v mira-valkey:/var/lib/valkey -v mira-backups:/opt/mira/backups -p 127.0.0.1:1993:1993 mira:latest
 ```
 
 Vault data persists in the `mira-data` volume. User data (uploaded and generated files, per-user tool data) persists in the `mira-userdata` volume, conversations in the `mira-pgdata` volume, Valkey state in the `mira-valkey` volume, and the backups MIRA takes before each database upgrade in the `mira-backups` volume. Always re-create the container with the same named volumes — without them, recreating the container attaches fresh empty volumes and loses those files and every conversation.
@@ -249,6 +250,22 @@ credentials, automations, and API tokens for other clients).
 The browser client works only in single-user mode. A multi-user install
 (`MIRA_AUTH_MODE=multi`) has no browser sign-in page; use the terminal client
 below.
+
+MIRA listens only on the machine it runs on (`127.0.0.1:1993`): on a
+single-user install, anyone who can reach the port gets your session, so other
+devices reach it through Tailscale, with the remote gate on
+([docs/REMOTE_GATE.md](docs/REMOTE_GATE.md)), rather than over your LAN. The Docker image
+binds every interface inside the container; publish it on the host's loopback
+(`-p 127.0.0.1:1993:1993`) as in the commands above. Don't run it with
+`--network host`: the container then shares the host's interfaces, so MIRA
+listens on every one of them.
+
+To reach MIRA from your phone while you're away from home, answer yes to the
+installer's phone-access question (or set `tailscale: yes` in a `--config`
+file). It installs Tailscale on the machine, signs it into your tailnet, and
+serves MIRA at `https://<machine>.<tailnet>.ts.net` behind the remote gate.
+Install the Tailscale app on the phone, sign in with the same account, open
+that URL, and enter the gate secret once. See `docs/REMOTE_GATE.md`.
 
 ## Chatting with MIRA in your terminal
 

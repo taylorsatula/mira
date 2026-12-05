@@ -154,10 +154,13 @@ class DataEndpoint(PropagatingHandler):
 
         start_dt = None
         end_dt = None
-        if start_date:
-            start_dt = parse_utc_time_string(start_date.replace('Z', '+00:00'))
-        if end_date:
-            end_dt = parse_utc_time_string(end_date.replace('Z', '+00:00'))
+        try:
+            if start_date:
+                start_dt = parse_utc_time_string(start_date.replace('Z', '+00:00'))
+            if end_date:
+                end_dt = parse_utc_time_string(end_date.replace('Z', '+00:00'))
+        except ValueError as error:
+            raise ValidationError(f"start_date and end_date must be ISO-8601 timestamps: {error}") from error
 
         history_data = repo.get_history(
             user_id=user_id,

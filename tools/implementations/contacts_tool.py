@@ -17,6 +17,7 @@ all raises `ContactNotFoundError`, a ValueError subclass, because a returned
 API maps that raise onto its 404 envelope.
 """
 
+import inspect
 import json
 import logging
 import uuid
@@ -210,22 +211,25 @@ class ContactsTool(Tool):
             if operation == "add_contact" and "contacts" in kwargs:
                 return self._batch_add_contacts(kwargs.get("contacts"))
 
-            if operation == "add_contact":
-                return self._add_contact(**kwargs)
-            elif operation == "get_contact":
-                return self._get_contact(**kwargs)
-            elif operation == "list_contacts":
-                return self._list_contacts(**kwargs)
-            elif operation == "delete_contact":
-                return self._delete_contact(**kwargs)
-            elif operation == "update_contact":
-                return self._update_contact(**kwargs)
-            else:
+            # The schema is shared across operations (additionalProperties: true), so a
+            # parameter meant for one operation is dropped before calling another.
+            operation_map = {
+                "add_contact": self._add_contact,
+                "get_contact": self._get_contact,
+                "list_contacts": self._list_contacts,
+                "delete_contact": self._delete_contact,
+                "update_contact": self._update_contact,
+            }
+            method = operation_map.get(operation)
+            if method is None:
                 self.logger.error(f"Unknown operation '{operation}' in contacts_tool")
                 raise ValueError(
                     f"Unknown operation: {operation}. Valid operations are: "
                     "add_contact, get_contact, list_contacts, delete_contact, update_contact"
                 )
+            accepted = set(inspect.signature(method).parameters)
+            filtered = {k: v for k, v in kwargs.items() if k in accepted}
+            return method(**filtered)
         except Exception as e:
             self.logger.error(f"Error executing contacts_tool operation '{operation}': {e}")
             raise

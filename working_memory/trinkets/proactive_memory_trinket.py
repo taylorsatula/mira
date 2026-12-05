@@ -16,6 +16,7 @@ import html
 import logging
 from typing import List, Dict, Any, TYPE_CHECKING
 
+from utils.untrusted_content import wrap_untrusted
 from utils.user_context import get_current_user_id
 from utils.tag_parser import format_memory_id
 from .base import EventAwareTrinket
@@ -107,8 +108,13 @@ class ProactiveMemoryTrinket(EventAwareTrinket):
 
         attrs = [f'id="{formatted_id}"']
 
+        # A global row was written by another user on another instance: at this
+        # user's boundary its text is external content, so it crosses the wrap
+        # (which escapes markup itself) instead of the bare escape.
+        is_global = memory.get('source') == 'global'
+
         # Mark global memories for clear identification — Mira must be able to recognize them as global.
-        if memory.get('source') == 'global':
+        if is_global:
             attrs.append('source="global"')
 
         similarity = memory.get('similarity_score')
@@ -116,7 +122,10 @@ class ProactiveMemoryTrinket(EventAwareTrinket):
             attrs.append(f'relevance="{int(similarity * 100)}"')
 
         parts = [f"<memory {' '.join(attrs)}>"]
-        parts.append(f"<text>{html.escape(text)}</text>")
+        rendered_text = (
+            wrap_untrusted(text, 'global_memory_shared') if is_global else html.escape(text)
+        )
+        parts.append(f"<text>{rendered_text}</text>")
 
         if memory.get('created_at'):
             created_dt = parse_time_string(memory['created_at'])
