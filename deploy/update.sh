@@ -227,6 +227,7 @@ TOAST_REFRESHED="no"
 CODE_MOVED="no"
 OVERLAY_STARTED="no"
 RECONCILED_CONFIG="no"
+BIND_MOVED_TO_LOOPBACK="no"
 BASELINE_SAVED="no"
 INDEX_SAVED="no"
 UPDATE_COMMITTED="no"
@@ -956,6 +957,20 @@ if [ -f "${APP_DIR}/config/config.py" ] && [ -f "${TREE}/config/config.py" ]; th
     if "${OLD_VENV}/bin/python3" "${TREE}/deploy/lib/config_reconcile.py" ${BASE_ARG[@]+"${BASE_ARG[@]}"} \
         --ours "$OPERATOR_CONFIG" --theirs "${TREE}/config/config.py" --out "$MERGED_CONFIG"; then
         RECONCILED_CONFIG="yes"
+        # An install still on the old bind-all default moves to the loopback default
+        # (operator-chosen binds carry forward); say so, since other devices lose direct access.
+        if "${OLD_VENV}/bin/python3" - "$OPERATOR_CONFIG" "$MERGED_CONFIG" "${TREE}/deploy/lib" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[3])
+from config_reconcile import extract_defaults
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+def host(path):
+    return extract_defaults(open(path, encoding="utf-8").read()).get(("ApiServerConfig", "host"), (None, None))[1]
+sys.exit(0 if host(sys.argv[1]) not in LOOPBACK and host(sys.argv[2]) in LOOPBACK else 1)
+PY
+        then
+            BIND_MOVED_TO_LOOPBACK="yes"
+        fi
     else
         print_error "config.py reconciliation failed (see above); no code was changed. Fix config/config.py and re-run mira update."
         exit 1
@@ -1069,4 +1084,8 @@ if [ "${NIGHTLY:-0}" = "1" ]; then
 fi
 
 print_success "MIRA updated: ${CUR_VERSION} → ${NEW_VERSION}"
+if [ "$BIND_MOVED_TO_LOOPBACK" = "yes" ]; then
+    print_warning "MIRA now listens only on this machine (127.0.0.1:1993): other devices can no longer open it directly."
+    print_info "To reach MIRA from a phone or another computer: enable the remote gate, restart MIRA, then serve it over Tailscale — ${APP_DIR}/docs/REMOTE_GATE.md has the steps. Gate first: tailscale serve without it gives every device on the tailnet a session."
+fi
 exit 0

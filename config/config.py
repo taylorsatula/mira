@@ -130,7 +130,10 @@ class ApiConfig(BaseModel):
 class ApiServerConfig(BaseModel):
     """FastAPI server deployment configuration."""
 
-    host: str = Field(default="0.0.0.0", description="Host address for the FastAPI server")
+    host: str = Field(
+        default="127.0.0.1",
+        description="Bind address for the server. Loopback by default: in single-user mode anyone who reaches the port is handed the operator's session, so other devices reach MIRA through Tailscale with the remote gate on (docs/REMOTE_GATE.md: `tailscale serve --bg 1993` proxies the tailnet to this loopback port, and without the gate every tailnet device gets the session). The container image sets MIRA_HOST=0.0.0.0, since a published port arrives on the container's own interface",
+    )
     port: int = Field(default=1993, description="Port for the FastAPI server")
     workers: int = Field(default=1, description="Number of uvicorn workers")
     sync_endpoint_thread_limit: int = Field(

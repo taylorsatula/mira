@@ -4,7 +4,7 @@
 #
 # Prerequisites: docker build -t mira-base:latest -f deploy/docker/Dockerfile.base .
 # Build:         docker build -t mira:latest -f deploy/docker/Dockerfile .
-# Run:           docker run -it -v mira-data:/opt/vault -p 1993:1993 mira:latest
+# Run:           docker run -it -v mira-data:/opt/vault -p 127.0.0.1:1993:1993 mira:latest
 
 ARG BASE_IMAGE=mira-base:latest
 FROM ${BASE_IMAGE}

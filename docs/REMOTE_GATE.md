@@ -2,7 +2,11 @@
 
 MIRA's single-user mode auto-provisions a browser session for anyone who can
 reach port 1993. That is the right default on loopback and the wrong one on a
-tailnet or LAN. The remote gate closes that gap with one shared secret.
+tailnet or LAN. MIRA therefore binds `127.0.0.1` by default
+(`api_server.host`) and is reached from other devices through
+`tailscale serve`, a loopback proxy the gate treats as remote. The remote gate
+closes the remaining gap — every device on the tailnet — with one shared
+secret.
 
 ## What it does
 
