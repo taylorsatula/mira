@@ -10,7 +10,7 @@ Usage:
 
 Requires (hosted instance): VAULT_ADDR, VAULT_ROLE_ID, VAULT_SECRET_ID env vars
 (the same AppRole the mira-app service runs with), PYTHONPATH pointing at the
-hosted app root, psycopg2 + cryptography in the venv.
+install's app root; run it with the install's venv (psycopg + cryptography).
 
 Bundle format (see AGENTS.md inside the zip for the import contract):
   messagesmemories.json - user profile, continuums, messages, memories,
@@ -28,22 +28,25 @@ process to exit. Nothing is written to the output path until every read has
 succeeded — the zip is the last step — so a bad environment, unknown email, or
 failed query leaves no partial bundle behind.
 
-``db_path`` is hardcoded to the deployed install root. On any other tree the
-SQLite half is skipped without a warning: the zip is still produced, with an
-empty ``tables`` map and a manifest whose ``sqlite_row_counts`` is empty, so
-receiving-side verification passes while the person's tool data is gone.
+``db_path`` is the per-user SQLite file of the app tree on PYTHONPATH, resolved
+from the same anchor ``utils/userdata_manager.py`` uses. A missing file stops the
+export: a bundle without it would pass the importer's manifest check with the
+person's tool data gone.
 """
 import sys, os, json, sqlite3, base64, hmac, hashlib, zipfile, datetime
-import psycopg2, psycopg2.extras
+from pathlib import Path
+import psycopg
+from psycopg.rows import dict_row
 from cryptography.fernet import Fernet
 from clients.vault_client import get_database_url, get_service_config
+import utils.userdata_manager
 
 EMAIL = sys.argv[1]
 OUT = sys.argv[2] if len(sys.argv) > 2 else "/tmp/%s.zip" % EMAIL
 EXPORTED_AT = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
-admin = psycopg2.connect(get_database_url("mira_service", admin=True))
-cur = admin.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+admin = psycopg.connect(get_database_url("mira_service", admin=True))
+cur = admin.cursor(row_factory=dict_row)
 
 # CROSS-FILE-COUPLING: this column list and the users table in
 # deploy/mira_service_schema.sql move together. A column added to the table and
@@ -90,36 +93,38 @@ master = get_service_config("userdata_encryption_key").encode()
 session_key = hmac.new(master, uid.encode(), hashlib.sha256).digest()
 f = Fernet(base64.urlsafe_b64encode(session_key[:32]))
 
-db_path = "/opt/mira/app/data/users/%s/userdata.db" % uid
+# CROSS-FILE-COUPLING: utils/userdata_manager.py:UserDataManager.base_dir anchors data/users on the app root.
+db_path = Path(utils.userdata_manager.__file__).resolve().parent.parent / "data/users" / uid / "userdata.db"
+if not db_path.exists():
+    raise SystemExit("no per-user SQLite at %s: is PYTHONPATH the install's app root? Not writing a bundle without the person's tool data." % db_path)
 ud = {"format_version": "1.0", "exported_at": EXPORTED_AT, "source_user_id": uid, "tables": {}}
-if os.path.exists(db_path):
-    c = sqlite3.connect(db_path)
-    c.row_factory = sqlite3.Row
-    for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence' ORDER BY name").fetchall():
-        out_rows = []
-        for r in c.execute('SELECT * FROM "%s"' % t).fetchall():
-            row = {}
-            for k in r.keys():
-                v = r[k]
-                if k.startswith("encrypted__"):
-                    # credential values are never exported, by policy
-                    if k == "encrypted__credential_value":
-                        row[k[len("encrypted__"):]] = None
-                        continue
-                    if v is None:
-                        row[k[len("encrypted__"):]] = None
-                    else:
-                        try:
-                            row[k[len("encrypted__"):]] = f.decrypt(v.encode()).decode()
-                        except Exception:
-                            row["UNDECRYPTABLE__" + k] = True
-                            row[k[len("encrypted__"):]] = None
+c = sqlite3.connect(db_path)
+c.row_factory = sqlite3.Row
+for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name != 'sqlite_sequence' ORDER BY name").fetchall():
+    out_rows = []
+    for r in c.execute('SELECT * FROM "%s"' % t).fetchall():
+        row = {}
+        for k in r.keys():
+            v = r[k]
+            if k.startswith("encrypted__"):
+                # credential values are never exported, by policy
+                if k == "encrypted__credential_value":
+                    row[k[len("encrypted__"):]] = None
+                    continue
+                if v is None:
+                    row[k[len("encrypted__"):]] = None
                 else:
-                    row[k] = v
-            out_rows.append(row)
-        ud["tables"][t] = out_rows
-        print("SQLITE %-22s %d rows" % (t, len(out_rows)))
-    c.close()
+                    try:
+                        row[k[len("encrypted__"):]] = f.decrypt(v.encode()).decode()
+                    except Exception:
+                        row["UNDECRYPTABLE__" + k] = True
+                        row[k[len("encrypted__"):]] = None
+            else:
+                row[k] = v
+        out_rows.append(row)
+    ud["tables"][t] = out_rows
+    print("SQLITE %-22s %d rows" % (t, len(out_rows)))
+c.close()
 
 TMP = "/tmp/bundle_%s" % uid.replace("-", "")
 os.makedirs(TMP, exist_ok=True)
