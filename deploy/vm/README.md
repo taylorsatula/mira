@@ -98,7 +98,7 @@ real orientation and regenerating the manifest.
 ## Talking to the deployed instance (validated commands — don't re-derive)
 
 ```bash
-# inside the VM: http://127.0.0.1:1993 — from the caller: http://<vm-ip>:1993
+# inside the VM only: MIRA listens on the VM's 127.0.0.1:1993 (talktomira.sh runs these there over ssh -J)
 JAR=$(mktemp)
 curl -s -c $JAR http://127.0.0.1:1993/v1/auth/local/session            # session cookie
 CSRF=$(curl -s -b $JAR -c $JAR -X POST http://127.0.0.1:1993/v1/auth/csrf \
