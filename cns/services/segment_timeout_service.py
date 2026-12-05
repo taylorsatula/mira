@@ -378,7 +378,8 @@ def register_timeout_job(scheduler_service, event_bus: EventBus) -> None:
 
     timeout_service = get_timeout_service(event_bus)
 
-    # Keep the ceiling below the 5-minute interval to avoid overlapping runs.
+    # The ceiling sits above the whole collapse chain (config job_timeout_seconds), not below the
+    # interval: a fire landing mid-run is skipped by APScheduler, and the collapse claim prevents overlap.
     monitored_check_timeouts = ScheduledTaskMonitor.wrap_scheduled_job(
         job_id="segment_timeout_detection",
         func=timeout_service.check_timeouts,

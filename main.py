@@ -640,6 +640,9 @@ async def _serve(app: FastAPI, hypercorn_config) -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
 
+    # ACCEPTED-RESIDUAL (2026-12-04): scheduled-job provider calls (follow-up, background-job
+    # notice, collapse/extraction) are not cancelled here; asyncio.run joins them at exit, so a
+    # stop waits up to the supervisor's stop timeout before SIGKILL. Those paths tolerate a crash.
     async def shutdown_trigger() -> None:
         await stop.wait()
         stopped = cancel_in_flight_turns()
