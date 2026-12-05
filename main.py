@@ -281,9 +281,10 @@ async def lifespan(app: FastAPI):
     asyncio.get_running_loop().run_in_executor(None, check_for_update)
 
     # Collapse any segments stale during downtime through the existing event pipeline.
-    # check_timeouts() publishes SegmentTimeoutEvent for stale segments, which the
-    # collapse handler processes (summary + extraction). The 6-hour extract_unprocessed_segments
-    # sweep catches any that fail.
+    # check_timeouts() publishes SegmentTimeoutEvent for stale segments; the bus is
+    # synchronous, so each collapse (summary + extraction) finishes here, before the
+    # server binds, and check_timeouts logs each one. The 6-hour
+    # extract_unprocessed_segments sweep catches any that fail.
     from cns.services.segment_timeout_service import get_timeout_service
     timeout_service = get_timeout_service(orchestrator.event_bus)
     try:
@@ -291,7 +292,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.critical(f"Startup stale-segment timeout check failed: {e}")
         raise RuntimeError(f"segment_timeout_check failed - cannot start MIRA: {e}") from e
-    logger.info("Startup timeout check complete (stale segments will collapse via event pipeline)")
+    logger.info("Startup timeout check complete")
 
     from clients.vault_client import test_vault_connection
     vault_status = test_vault_connection()
