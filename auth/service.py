@@ -747,7 +747,7 @@ class AuthService:
         scheduler_service.register_job(
             job_id="auth_cleanup",
             func=self.cleanup_expired_tokens,
-            trigger=CronTrigger.from_crontab("15 * * * *"),
+            trigger=CronTrigger.from_crontab("15 * * * *", timezone="UTC"),
             component="auth",
             description="Clean up expired magic links from database"
         )

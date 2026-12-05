@@ -164,7 +164,7 @@ def register_account_gc_job(scheduler_service) -> None:
     scheduler_service.register_job(
         job_id="account_garbage_collection",
         func=account_gc_service.cleanup_unactivated_accounts,
-        trigger=CronTrigger.from_crontab("0 3 * * *"),  # Run at 3:00 AM UTC daily
+        trigger=CronTrigger.from_crontab("0 3 * * *", timezone="UTC"),
         component="auth",
         description="Delete expired demos and unactivated accounts"
     )
