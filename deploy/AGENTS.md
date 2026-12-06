@@ -15,7 +15,7 @@
 - `mira_service_schema.sql` — the fresh-install database contract. Open it before adding a table, policy, grant, or seed row.
 - `bootstrap_adopt.sql` — hands object ownership to `mira_admin` and creates the step ledger. Open it before changing who owns database objects.
 - `mira_blog_schema.sql` — a separate blog schema no MIRA code reads. Open it only if an operator asks about `mira_blog`; do not build on it.
-- `prepopulate_new_user.sql` — operator psql tool seeding orientation messages and starter memories for an existing user; no in-repo caller. Open it when an operator wants a user's first conversation pre-seeded; it assumes the continuum already exists and fails loudly when it does not.
+- `prepopulate_new_user.sql` — operator psql tool seeding orientation messages and starter memories for an existing user; no in-repo caller. Open it when an operator wants a user's first conversation pre-seeded; it assumes the continuum already exists and fails loudly when it does not. Its starter memories stamp `activity_days_at_creation` and `activity_days_at_last_access` to zero, and must keep doing so: the scoring formula decays over those snapshots, and a NULL there scores a fresh account's memories as old as the account.
 - `_mira_log_levels.py` — the TOAST level, installed into site-packages behind a `.pth` auto-import. Open it before adding or moving a log level.
 - `GITHUB_REPO` — the repository spelling `owner/name`, one line and too thin to earn a header. Open it before changing a repository URL anywhere.
 - `.env.example` — the container first-boot env template. Open it before adding an env var a container install accepts.

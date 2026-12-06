@@ -311,7 +311,7 @@ class MemoryCuratorConfig(BaseModel):
         description="Enable the memory curator (integration spawn + floor trigger)"
     )
     floor_threshold: float = Field(
-        default=0.1,
+        default=0.12,
         ge=0.0,
         le=1.0,
         description="importance_score strictly below this value makes a memory floor-eligible"

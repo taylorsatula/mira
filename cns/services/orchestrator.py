@@ -1482,6 +1482,7 @@ class ContinuumOrchestrator:
         _, cited_ids = recent_turns_plain(continuum)
         pinned_ids = subcortical_result.pinned_memory_ids | cited_ids
         pinned_memories = self._apply_retention(previous_memories, pinned_ids)
+        self._record_pinned_uptake(pinned_memories)
 
         surfaced_memories = self._retrieve_fresh_and_merge(
             continuum, subcortical_result.query_expansion, pinned_memories,
@@ -1516,6 +1517,7 @@ class ContinuumOrchestrator:
         _, cited_ids = recent_turns_plain(continuum, max_pairs=CONTEXT_PAIRS)
         query_text = text_for_context
         pinned_memories = self._apply_retention(previous_memories, cited_ids)
+        self._record_pinned_uptake(pinned_memories)
 
         if mode == "lite":
             logger.debug("Memory surfacing: lite (text-only retrieval, subcortical flag off)")
@@ -1618,6 +1620,22 @@ class ContinuumOrchestrator:
             f"(cap {max_surfaced})"
         )
         return surfaced_memories
+
+    def _record_pinned_uptake(self, pinned_memories: list[MemoryDict]) -> None:
+        """
+        Tell the memory layer which of this turn's memories were used.
+
+        The retention union — the subcortical layer's own picks plus every ID
+        the recent conversation cites — is the system's evidence that a memory
+        did work, as distinct from merely being shown. Global memories are
+        skipped because their rows have no per-user decay state.
+        """
+        ids = [
+            UUID(memory['id']) for memory in pinned_memories
+            if memory.get('id') and memory.get('source', 'personal') != 'global'
+        ]
+        if ids:
+            self.memory_relevance_service.record_uptake(ids)
 
     def _apply_retention(
         self,

@@ -3,10 +3,12 @@ Candidate discovery for the Memory Curator, and link traversal for surfacing.
 
 `find_candidate_hints()` runs three axes — vector neighbours, entity
 co-occurrence above an embedding floor, and TF-IDF term overlap — and returns
-short IDs tagged with the axis that found them. It writes no links: the agent
-decides whether a candidate relates, and how; a link is a judgment, not a
-similarity score. `traverse_related()` walks outbound links to a bounded depth
-and removes the links whose target no longer loads.
+each candidate with its text inline, tagged with the axis that found it, so the
+curator reads a neighbourhood instead of searching for it. It writes no links:
+the agent decides whether a candidate relates, and how; a link is a judgment,
+not a similarity score. `traverse_related()` walks links in both directions
+(the relationship is recorded one way and holds both ways), carries each
+entry's bond and direction, and removes the links whose target no longer loads.
 
 The TF-IDF matrices live per user on this process-global service, keyed by
 active-memory count and the newest write stamp. The count alone misses churn
@@ -20,7 +22,7 @@ from datetime import datetime
 from typing import List, Optional
 from uuid import UUID
 
-from lt_memory.models import Memory, TraversalResult
+from lt_memory.models import LinkDirection, Memory, TraversalResult, extract_link_bond
 from lt_memory.vector_ops import VectorOps
 from lt_memory.db_access import LTMemoryDB
 from utils.tag_parser import format_memory_id
@@ -30,7 +32,6 @@ logger = logging.getLogger(__name__)
 
 SIMILARITY_THRESHOLD_FOR_LINKING = 0.75
 MAX_CANDIDATES_PER_MEMORY = 20
-MAX_LINK_TRAVERSAL_DEPTH = 3
 ENTITY_SIMILARITY_FLOOR = 0.55     # pg_trgm floor for entity co-occurrence candidates
 TFIDF_SIMILARITY_THRESHOLD = 0.20  # TF-IDF cosine floor for term-based discovery
 TFIDF_MAX_CANDIDATES = 10
@@ -90,15 +91,17 @@ class LinkingService:
 
     def find_candidate_hints(
         self,
-        memory_id: UUID
+        memory_id: UUID,
+        max_candidates: int = 8
     ) -> List[dict]:
         """
         Typeless candidate discovery for the MemoryCuratorAgent.
 
         Runs three discovery axes (vector similarity, entity co-occurrence,
-        TF-IDF term overlap) and returns CandidateRef-shaped dicts (short id + discovery_signal +
-        similarity) with NO typed relationship classification. The agent
-        decides how — or whether — each candidate relates.
+        TF-IDF term overlap), deduplicates across them in that priority order,
+        and returns CandidateRef-shaped dicts carrying the candidate's text.
+        No typed relationship classification: the agent decides how — or
+        whether — each candidate relates.
 
         This is the programmatic half of the curation delineation:
         deterministic code finds *that* memories touch; the agent classifies
@@ -106,9 +109,10 @@ class LinkingService:
 
         Args:
             memory_id: Source memory UUID
+            max_candidates: Cap on returned hints, bounding the curator's prompt
 
         Returns:
-            List of candidate dicts: {memory_id, bond, discovery_signal,
+            List of candidate dicts: {memory_id, text, bond, discovery_signal,
             similarity}. bond is always "" here (extraction bonds are merged
             in by the caller, not discovered by this service).
         """
@@ -132,6 +136,7 @@ class LinkingService:
                 seen_ids.add(mem.id)
                 hints.append({
                     "memory_id": format_memory_id(str(mem.id)),
+                    "text": mem.text,
                     "bond": "",
                     "discovery_signal": "vector",
                     "similarity": getattr(mem, "similarity_score", None),
@@ -141,6 +146,7 @@ class LinkingService:
                 seen_ids.add(mem.id)
                 hints.append({
                     "memory_id": format_memory_id(str(mem.id)),
+                    "text": mem.text,
                     "bond": "",
                     "discovery_signal": "entity",
                     "similarity": None,
@@ -150,10 +156,13 @@ class LinkingService:
                 seen_ids.add(mem.id)
                 hints.append({
                     "memory_id": format_memory_id(str(mem.id)),
+                    "text": mem.text,
                     "bond": "",
                     "discovery_signal": "tfidf",
                     "similarity": None,
                 })
+
+        hints = hints[:max_candidates]
 
         logger.debug(
             f"find_candidate_hints: {len(hints)} candidates for memory "
@@ -369,43 +378,38 @@ class LinkingService:
     def traverse_related(
         self,
         memory_id: UUID,
-        depth: Optional[int] = None
+        depth: int = 1
     ) -> List[TraversalResult]:
         """
         Traverse memory graph from starting memory with link metadata.
 
-        Follows outbound links up to specified depth, collecting related memories
-        with their link information (type, reasoning) and hierarchical
-        position preserved for display.
+        Follows both outbound and inbound links up to the requested depth.
+        A link is stored on both rows, but the stored direction says only which
+        memory named the relationship — not which one the other still matters
+        to. Reading one direction would hide a newer memory from the older one
+        it points at.
 
         Args:
             memory_id: Starting memory UUID
-            depth: Maximum traversal depth (uses config default if None)
+            depth: Hops to follow, defaulting to one
 
         Returns:
-            List of dicts with Memory object and link metadata:
-            [
-                {
-                    "memory": Memory,
-                    "link_type": str,
-                    "reasoning": str,
-                    "depth": int,
-                    "linked_from_id": UUID
-                },
-                ...
-            ]
+            List of TraversalResult dicts carrying the Memory object, its bond,
+            the direction it was reached from, its depth, and which memory
+            named it.
         """
-        if depth is None:
-            depth = MAX_LINK_TRAVERSAL_DEPTH
-
         if depth < 1:
             return []
 
         visited_ids = {memory_id}
-        current_level = [(memory_id, None, 0)]  # (uuid, link_metadata, depth)
-        all_related = []
+        current_level = [(memory_id, None, 0)]
+        all_related: List[TraversalResult] = []
 
-        for current_depth in range(1, depth + 1):
+        # The frontier is expanded one level per turn, and an entry is recorded
+        # on the turn that loads its row. One extra turn drains the last level:
+        # a requested depth of 1 must return the root's neighbours, not the
+        # frontier that was about to be read.
+        for _ in range(depth + 1):
             if not current_level:
                 break
 
@@ -432,17 +436,24 @@ class LinkingService:
                 if not memory:
                     continue
 
-                if uuid != memory_id:
+                if uuid != memory_id and link_meta is not None:
                     all_related.append({
                         "memory": memory,
-                        "link_type": link_meta.get("type") if link_meta else None,
-                        "reasoning": link_meta.get("reasoning") if link_meta else None,
-                        "bond": link_meta.get("bond") if link_meta else None,
+                        "bond": link_meta["bond"],
+                        "direction": link_meta["direction"],
                         "depth": depth_level,
-                        "linked_from_id": link_meta.get("source_id") if link_meta else None
+                        "linked_from_id": link_meta["linked_from_id"]
                     })
 
-                for link in memory.outbound_links:
+                if depth_level >= depth:
+                    continue
+
+                edges: List[tuple[dict, LinkDirection]] = [
+                    (link, "outbound") for link in memory.outbound_links
+                ]
+                edges.extend((link, "inbound") for link in memory.inbound_links)
+
+                for link, direction in edges:
                     target_uuid = UUID(link["uuid"])
 
                     if target_uuid not in visited_ids:
@@ -450,17 +461,69 @@ class LinkingService:
                         next_level.append((
                             target_uuid,
                             {
-                                "type": link.get("type"),
-                                "reasoning": link.get("reasoning"),
-                                "bond": link.get("extraction_bond"),
-                                "source_id": uuid
+                                "bond": extract_link_bond(link),
+                                "direction": direction,
+                                "linked_from_id": uuid
                             },
-                            current_depth
+                            depth_level + 1
                         ))
 
             current_level = next_level
 
         return all_related
+
+    def get_existing_link_summaries(
+        self,
+        memory_id: UUID
+    ) -> List[dict]:
+        """
+        Describe a memory's existing 1-hop links for the curator.
+
+        Reads both JSONB sides, batch-loads the counterparty texts, and returns
+        one entry per edge so the curator can judge a neighbourhood without a
+        search round trip. An entry whose counterparty no longer loads is
+        dropped rather than rendered as a bare id.
+
+        Args:
+            memory_id: Memory whose links to summarize
+
+        Returns:
+            List of {memory_id, bond, direction, text}
+        """
+        memory = self.db.get_memory(memory_id)
+        if not memory:
+            return []
+
+        edges: List[tuple[dict, LinkDirection]] = [
+            (link, "outbound") for link in memory.outbound_links
+        ]
+        edges.extend((link, "inbound") for link in memory.inbound_links)
+        if not edges:
+            return []
+
+        counterpart_ids = []
+        for link, _ in edges:
+            try:
+                counterpart_ids.append(UUID(link["uuid"]))
+            except (KeyError, ValueError):
+                logger.warning("Skipping malformed link entry on memory %s", memory_id)
+
+        counterparts = {
+            str(m.id): m for m in self.db.get_memories_by_ids(counterpart_ids)
+        }
+
+        summaries = []
+        for link, direction in edges:
+            counterpart = counterparts.get(link.get("uuid"))
+            if counterpart is None:
+                continue
+            summaries.append({
+                "memory_id": format_memory_id(str(counterpart.id)),
+                "bond": extract_link_bond(link),
+                "direction": direction,
+                "text": counterpart.text
+            })
+        return summaries
 
     def cleanup(self) -> None:
         """

@@ -10,8 +10,6 @@ every similarity quietly wrong. A caller handing over an embedding it computed
 elsewhere goes through `find_similar_by_embedding`, which raises when the
 vector's length is not the provider's `dimensions` rather than letting the
 cast fail at Postgres.
-
-`update_memory_embedding` has no caller in this repo.
 """
 import logging
 import numpy as np
@@ -46,22 +44,6 @@ class VectorOps:
         self.embeddings_provider = embeddings_provider
         self.db = db
         self.hybrid_searcher = HybridSearcher(db)
-
-    def generate_embedding(self, text: str) -> List[float]:
-        """
-        Generate document embedding for memory storage.
-
-        Args:
-            text: Text to embed
-
-        Returns:
-            Embedding vector as list of floats
-        """
-        embedding = self.embeddings_provider.encode_deep([text])[0]
-
-        if isinstance(embedding, np.ndarray):
-            return embedding.tolist()
-        return embedding
 
     def generate_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
         """
@@ -277,37 +259,6 @@ class VectorOps:
         )
 
         return [m for m in results if m.id != memory_id][:limit]
-
-    def update_memory_embedding(
-        self,
-        memory_id: UUID,
-        new_text: str
-    ) -> Memory:
-        """
-        Update memory text and regenerate embedding.
-
-        Args:
-            memory_id: Memory UUID
-            new_text: New text content
-
-        Returns:
-            Updated Memory model
-
-        Raises:
-            ValueError: If memory not found
-        """
-        new_embedding = self.generate_embedding(new_text)
-
-        updated_memory = self.db.update_memory(
-            memory_id,
-            updates={
-                'text': new_text,
-                'embedding': new_embedding
-            }
-        )
-
-        logger.info(f"Updated memory {memory_id} with new text and embedding")
-        return updated_memory
 
     def hybrid_search(
         self,

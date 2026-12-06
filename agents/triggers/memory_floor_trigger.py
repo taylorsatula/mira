@@ -25,11 +25,19 @@ trip), and FILTERABLE_FIELDS = ("mode",) — the only scalar string key, which
 is what the rules API validates a rule's `field` against and what rule_filter
 matches. `memories` is a list, so it is not matchable and stays undeclared.
 
-LTMemoryDB is constructed once in __init__ (the trigger instance lives for the
-process; a per-poll construct would rebuild the session manager every tick),
-while agent_class stays a lazy property so registering the trigger does not
+LTMemoryDB and the LinkingService are constructed once in __init__ (the trigger
+instance lives for the process; a per-poll construct would rebuild the session
+manager every tick). The LinkingService's VectorOps is built lazily on the first
+tick that actually has candidates, so an idle poll never touches the embeddings
+provider. agent_class stays a lazy property so registering the trigger does not
 pull MemoryCuratorAgent's tool chain — hybrid embeddings, Valkey — into
 utils/sidebar_jobs.py's import path.
+
+Every due activity day logs its candidate count, including zero. The floor had
+never run once in production: its threshold sat below the old formula's lowest
+possible score, so the trigger returned [] forever and said nothing. A line that
+prints the count against the threshold makes a dead gate visible on the first
+due day instead of on the day someone goes looking.
 """
 import logging
 
@@ -62,6 +70,18 @@ class MemoryFloorTrigger(SidebarTrigger):
         from utils.database_session_manager import get_shared_session_manager
         from lt_memory.db_access import LTMemoryDB
         self._db = LTMemoryDB(get_shared_session_manager())
+        self._linking = None
+
+    def _get_linking(self):
+        if self._linking is None:
+            from clients.embeddings_provider import get_embeddings_provider
+            from lt_memory.linking import LinkingService
+            from lt_memory.vector_ops import VectorOps
+            self._linking = LinkingService(
+                vector_ops=VectorOps(get_embeddings_provider(), self._db),
+                db=self._db,
+            )
+        return self._linking
 
     @property
     def agent_class(self) -> type:
@@ -91,6 +111,11 @@ class MemoryFloorTrigger(SidebarTrigger):
             sample_size=cfg.floor_sample_size,
             user_id=user_id,
         )
+        logger.info(
+            "MemoryFloorTrigger: %d floor candidates (threshold < %.3f, unseen %dd) "
+            "for user %s (activity day %d)",
+            len(uuids), cfg.floor_threshold, cfg.floor_unseen_days, user_id, activity_days,
+        )
         if not uuids:
             return []
 
@@ -100,14 +125,31 @@ class MemoryFloorTrigger(SidebarTrigger):
         if not memories:
             return []
 
-        floor_memories = [
-            {
+        # The floor decision is "does this knowledge belong somewhere alive?" —
+        # a question about the neighbourhood. Hand the curator the existing
+        # edges and the strongest nearby candidates with their texts inline, so
+        # walking out into the graph costs no search iterations.
+        linking = self._get_linking()
+        floor_memories = []
+        for m in memories:
+            try:
+                existing_links = linking.get_existing_link_summaries(m.id)
+                candidate_hints = linking.find_candidate_hints(m.id, max_candidates=6)
+            except Exception:
+                logger.warning(
+                    "Floor neighbourhood fetch failed for memory %s; the curator "
+                    "sees this silt memory with no links or neighbours and judges "
+                    "it on its text alone",
+                    m.id, exc_info=True,
+                )
+                existing_links, candidate_hints = [], []
+            floor_memories.append({
                 "memory_id": str(m.id),
                 "text": m.text,
                 "importance_score": m.importance_score,
-            }
-            for m in memories
-        ]
+                "existing_links": existing_links,
+                "candidate_hints": candidate_hints,
+            })
 
         # Stable per-cycle key: same activity day → same item_id → dispatcher
         # dedup prevents re-dispatch after the first successful run.

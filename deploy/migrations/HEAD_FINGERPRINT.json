@@ -1443,6 +1443,11 @@
       true,
       "gen_random_uuid"
      ],
+     "ignored_streak": [
+      "integer",
+      true,
+      "0"
+     ],
      "importance_score": [
       "numeric(5,3)",
       true,
@@ -1468,11 +1473,6 @@
       false,
       null
      ],
-     "mention_count": [
-      "integer",
-      true,
-      "0"
-     ],
      "outbound_links": [
       "jsonb",
       true,
@@ -1488,6 +1488,11 @@
       false,
       null
      ],
+     "superseded": [
+      "boolean",
+      true,
+      "false"
+     ],
      "text": [
       "text",
       true,
@@ -1497,6 +1502,11 @@
       "timestamp with time zone",
       false,
       null
+     ],
+     "uptake_count": [
+      "integer",
+      true,
+      "0"
      ],
      "user_id": [
       "uuid",
@@ -2015,5 +2025,5 @@
    "global_memories_runtime": "SELECTid,text,embedding,search_vector,importance_score,created_at,updated_at,happens_at,entity_links,inbound_links,outbound_links,is_archived,archived_atFROMglobal_memoriesWHEREcan_read_global_memories;"
   }
  },
- "fingerprint_sha256": "1702e83a3d9bd8e86c1906f57b989eb9bfed56b7ab1ea948594f654dda546e46"
+ "fingerprint_sha256": "9b510051d73060e575c34f70e939c146847996ab409139a900a44d301388884f"
 }

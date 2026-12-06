@@ -149,7 +149,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // Memory rows from GET /v1/api/data?type=memories carry inbound_links /
-    // outbound_links as arrays of {uuid, type, reasoning, created_at}.
+    // outbound_links as arrays of {uuid, bond, created_at}; rows written before
+    // the bond became the payload carry {uuid, type, ...} instead.
     function normalizeMemory(item) {
         return {
             ...item,
@@ -328,14 +329,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
                         const listElLinks = document.createElement('ul');
                         listElLinks.className = 'memory-links-list';
-                        group.items.forEach(({ uuid, type }) => {
+                        group.items.forEach(({ uuid, bond, extraction_bond, type }) => {
                             const itemEl = document.createElement('li');
                             const codeEl = document.createElement('code');
                             codeEl.textContent = uuid;
-                            const typeEl = document.createElement('span');
-                            typeEl.className = 'muted';
-                            typeEl.textContent = `(${type})`;
-                            itemEl.append(codeEl, ' ', typeEl);
+                            const bondEl = document.createElement('span');
+                            bondEl.className = 'muted';
+                            bondEl.textContent = `(${bond || extraction_bond || type || 'linked'})`;
+                            itemEl.append(codeEl, ' ', bondEl);
                             listElLinks.appendChild(itemEl);
                         });
                         groupEl.appendChild(listElLinks);

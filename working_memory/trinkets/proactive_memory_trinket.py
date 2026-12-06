@@ -18,6 +18,7 @@ from typing import List, Dict, Any, TYPE_CHECKING
 
 from utils.untrusted_content import wrap_untrusted
 from utils.user_context import get_current_user_id
+from lt_memory.models import extract_link_bond
 from utils.tag_parser import format_memory_id
 from .base import EventAwareTrinket
 
@@ -26,6 +27,17 @@ if TYPE_CHECKING:
     from working_memory.core import WorkingMemory
 
 logger = logging.getLogger(__name__)
+
+
+class _LinkRenderState:
+    """Per-render sets: who is a primary, what a passenger already showed, which pairs were printed."""
+
+    __slots__ = ("primary_ids", "seen_passenger_ids", "seen_primary_pairs")
+
+    def __init__(self, primary_ids: set[str]):
+        self.primary_ids = primary_ids
+        self.seen_passenger_ids: set[str] = set()
+        self.seen_primary_pairs: set[frozenset[str]] = set()
 
 
 class ProactiveMemoryTrinket(EventAwareTrinket):
@@ -80,16 +92,17 @@ class ProactiveMemoryTrinket(EventAwareTrinket):
         return memory_content
     
     def _format_memories_for_prompt(self, memories: List[Dict[str, Any]]) -> str:
-        """Format memories as XML with nested linked_memories elements."""
+        """Format memories as XML with their bonded neighbours."""
         if not memories:
             return ""
 
         parts = ["<surfaced_memories>"]
-        primary_ids = {memory.get('id', '') for memory in memories if memory.get('id')}
-        seen_linked_ids = set(primary_ids)
+        state = _LinkRenderState(
+            primary_ids={m.get('id', '') for m in memories if m.get('id')}
+        )
 
         for memory in memories:
-            parts.append(self._format_primary_memory_xml(memory, seen_linked_ids))
+            parts.append(self._format_primary_memory_xml(memory, state))
 
         parts.append("</surfaced_memories>")
         return "\n".join(parts)
@@ -97,7 +110,7 @@ class ProactiveMemoryTrinket(EventAwareTrinket):
     def _format_primary_memory_xml(
         self,
         memory: Dict[str, Any],
-        seen_linked_ids: set[str] | None = None,
+        state: '_LinkRenderState',
     ) -> str:
         """Format a primary memory as XML with nested linked_memories."""
         from utils.timezone_utils import format_relative_time, parse_time_string, format_datetime
@@ -161,7 +174,7 @@ class ProactiveMemoryTrinket(EventAwareTrinket):
 
         linked_memories = memory.get('linked_memories', [])
         if linked_memories:
-            linked_context = self._format_linked_context(linked_memories, seen_linked_ids)
+            linked_context = self._format_linked_context(raw_id, linked_memories, state)
             if linked_context:
                 parts.append(linked_context)
 
@@ -170,42 +183,63 @@ class ProactiveMemoryTrinket(EventAwareTrinket):
 
     def _format_linked_context(
         self,
+        primary_id: str,
         linked_memories: List[Dict[str, Any]],
-        seen_linked_ids: set[str] | None = None,
+        state: '_LinkRenderState',
     ) -> str:
         """
-        Format linked memories as compact inline context annotations.
+        Format a primary's bonded neighbours as compact lines.
 
-        Deduplicates by target ID across the full surfaced-memory block. Primary
-        memory IDs are pre-seeded into seen_linked_ids, so a memory already shown
-        as a primary is not repeated as linked context under another primary.
-        Renders ~80 chars per line instead of ~200+ chars per full XML block.
+        Two shapes, because the bond is a relation between two visible things:
+
+        - The neighbour is another surfaced primary. Both texts are already on
+          the page, so the line carries only the reference and the bond. It is
+          also exempt from the passenger cap — it holds its own place in the
+          list — and rendered once per pair, under whichever primary comes first.
+        - The neighbour is second-hand context. It gets its text, because
+          nothing else on the page shows it, and its text is never repeated
+          under a later primary.
+
+        A pre-v2 edge carries its words under `type`; the bond read falls back
+        to it so an old link renders with what it knows instead of an empty
+        parenthesis.
         """
         if not linked_memories:
             return ""
 
-        if seen_linked_ids is None:
-            seen_linked_ids = set()
-
-        # Dedup by target ID — keep first occurrence per target across primaries
-        seen_ids: dict = {}
+        lines = []
         for linked in linked_memories:
             target_id = linked.get('id', '')
-            if not target_id or target_id in seen_linked_ids:
+            if not target_id:
                 continue
-            seen_ids[target_id] = linked
-            seen_linked_ids.add(target_id)
 
-        lines = []
-        for linked in seen_ids.values():
-            raw_id = linked.get('id', '')
-            formatted_id = format_memory_id(raw_id) if raw_id else ''
-            text = linked.get('text', '')
-            link_meta = linked.get('link_metadata', {})
-            link_type = link_meta.get('link_type', '')
-            bond = link_meta.get('bond', '')
-            id_suffix = f", {formatted_id}" if formatted_id else ""
-            bond_suffix = f" — {bond}" if bond else ""
-            lines.append(f"Also: {html.escape(text)} ({link_type}{id_suffix}{bond_suffix})")
+            link_meta = linked.get('link_metadata') or {}
+            bond = extract_link_bond(link_meta)
+            arrow = '\u2190' if link_meta.get('direction') == 'inbound' else '\u2192'
+            label = f"{arrow} {html.escape(bond)}" if bond else ""
+            formatted_id = format_memory_id(target_id)
 
-        return "<context>\n" + "\n".join(lines) + "\n</context>"
+            if target_id in state.primary_ids:
+                if target_id == primary_id:
+                    continue
+                pair = frozenset((primary_id, target_id))
+                if pair in state.seen_primary_pairs:
+                    continue
+                state.seen_primary_pairs.add(pair)
+                lines.append(
+                    f"Related: {formatted_id} ({label})" if label
+                    else f"Related: {formatted_id}"
+                )
+                continue
+
+            if target_id in state.seen_passenger_ids:
+                continue
+            state.seen_passenger_ids.add(target_id)
+
+            text = html.escape(linked.get('text', ''))
+            if label:
+                lines.append(f"Also: {text} ({label}, {formatted_id})")
+            else:
+                lines.append(f"Also: {text} ({formatted_id})")
+
+        return "<context>\n" + "\n".join(lines) + "\n</context>" if lines else ""

@@ -18,6 +18,7 @@ memory outage must not look like "no relevant memories".
 """
 import logging
 from typing import Optional
+from uuid import UUID
 import numpy as np
 
 from lt_memory.models import MemoryDict
@@ -99,6 +100,23 @@ class MemoryRelevanceService:
             logger.debug("No relevant memories found")
 
         return memories
+
+    def record_uptake(self, memory_ids: list[UUID]) -> None:
+        """
+        Record that the turn actually used these memories.
+
+        Called with the memories the subcortical layer pinned and the ones the
+        recent conversation cited. Failure is logged and swallowed: uptake
+        sharpens the ranking, and a dead write must not fail the chat turn that
+        the memories were already retrieved for.
+        """
+        if not memory_ids:
+            return
+        try:
+            updated = self.proactive.db.record_uptake(memory_ids)
+            logger.debug("Recorded uptake on %d memories", updated)
+        except Exception as error:
+            logger.warning("Failed to record memory uptake: %s", error)
 
     def get_relevant_memories_text(
         self,

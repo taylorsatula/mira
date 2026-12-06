@@ -205,7 +205,8 @@ class HybridSearcher:
             (
                 SELECT m.id, m.user_id, m.text, NULL::jsonb AS embedding, m.importance_score,
                        m.created_at, m.updated_at, m.expires_at, m.access_count,
-                       m.mention_count, m.last_accessed, m.happens_at,
+                       m.uptake_count, m.ignored_streak, m.superseded,
+                       m.last_accessed, m.happens_at,
                        m.inbound_links, m.outbound_links,
                        m.is_archived, m.archived_at,
                        m.activity_days_at_creation, m.activity_days_at_last_access,
@@ -222,7 +223,8 @@ class HybridSearcher:
             (
                 SELECT gm.id, NULL::uuid as user_id, gm.text, NULL::jsonb AS embedding, gm.importance_score,
                        gm.created_at, gm.updated_at, NULL::timestamptz as expires_at, 0 as access_count,
-                       0 as mention_count, NULL::timestamptz as last_accessed, gm.happens_at,
+                       0 as uptake_count, 0 as ignored_streak, FALSE as superseded,
+                       NULL::timestamptz as last_accessed, gm.happens_at,
                        gm.inbound_links, gm.outbound_links,
                        gm.is_archived, gm.archived_at,
                        NULL::int as activity_days_at_creation, NULL::int as activity_days_at_last_access,

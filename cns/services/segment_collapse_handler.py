@@ -1155,7 +1155,7 @@ class SegmentCollapseHandler:
         import json
         import psycopg.errors
         from pydantic import ValidationError
-        from lt_memory.models import PendingManualMemory, ExtractedMemory, MemoryLink
+        from lt_memory.models import PendingManualMemory, ExtractedMemory
         from lt_memory.db_access import LTMemoryDB
         from lt_memory.processing.execution_strategy import persist_llm_entities
         from clients.embeddings_provider import get_embeddings_provider
@@ -1341,15 +1341,10 @@ class SegmentCollapseHandler:
                 for short_id in mem.supersedes_memory_ids:
                     target = self._find_memory_by_short_id(short_id, db)
                     if target:
-                        link = MemoryLink(
-                            source_id=memory_id,
-                            target_id=target.id,
-                            link_type="supersedes",
-                            reasoning="Manual supersedes link",
-                            created_at=utc_now()
+                        db.mark_superseded([target.id])
+                        logger.debug(
+                            "Marked superseded by %s: %s", memory_id, target.id
                         )
-                        db.create_links([link])
-                        logger.debug(f"Created supersedes link: {memory_id} -> {target.id}")
 
                 # Durable consumption record. This drain already holds the
                 # claim (SET NX above), so overwriting the transient
@@ -1361,6 +1356,21 @@ class SegmentCollapseHandler:
                 # boundary marker.
                 valkey.setex(done_key, PENDING_DONE_MARKER_TTL_SECONDS, "1")
                 valkey.delete(attempts_key)
+
+                # An explicitly requested memory starts with standing and grace
+                # already earned: the user asked for it, which is the strongest
+                # uptake there is. Tolerated — the memory is stored and
+                # consumed by this point, so a failed counter write costs this
+                # memory its head start and nothing else.
+                if mem.user_requested:
+                    try:
+                        db.record_uptake([memory_id], increment=2)
+                    except Exception:
+                        logger.warning(
+                            "Could not record requested-memory uptake for %s; "
+                            "the memory is stored but starts at baseline standing",
+                            memory_id, exc_info=True,
+                        )
 
                 logger.info(
                     f"Processed manual memory {memory_id} "

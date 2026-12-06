@@ -352,10 +352,11 @@ class ExtractionOrchestrator:
         user_id: str
     ) -> MemoryContextSnapshot:
         """
-        Build memory context from referenced and pinned memories.
+        Build memory context from referenced memories.
 
-        Loads memory texts from database for all referenced memory IDs.
-        Also collects pinned memory IDs (8-char) for importance boosting.
+        Loads memory texts from database for all referenced memory IDs. Uptake
+        for the memories a turn actually pinned is recorded at surfacing time
+        (cns/services/orchestrator.py), not here.
 
         Args:
             messages: Chunk messages
@@ -366,10 +367,8 @@ class ExtractionOrchestrator:
             - memory_ids: Full UUIDs of referenced memories
             - referenced_memory_ids: Sorted full UUIDs (for extraction context)
             - memory_texts: Dict of {uuid: text}
-            - pinned_short_ids: Deduplicated 8-char IDs for importance boost
         """
         referenced_ids = set()
-        pinned_short_ids = set()
 
         for msg in messages:
             metadata = getattr(msg, "metadata", {}) or {}
@@ -378,11 +377,6 @@ class ExtractionOrchestrator:
                 for ref in metadata["referenced_memories"]:
                     if isinstance(ref, str):
                         referenced_ids.add(ref)
-
-            if isinstance(metadata.get("pinned_memory_ids"), list):
-                for pin_id in metadata["pinned_memory_ids"]:
-                    if isinstance(pin_id, str) and pin_id:
-                        pinned_short_ids.add(pin_id.lower())
 
         memory_texts = {}
         if referenced_ids:
@@ -393,14 +387,10 @@ class ExtractionOrchestrator:
 
             logger.debug(f"Loaded {len(memories)} referenced memories for context")
 
-        if pinned_short_ids:
-            logger.debug(f"Collected {len(pinned_short_ids)} unique pinned memory IDs")
-
         return {
             "memory_ids": list(referenced_ids),
             "referenced_memory_ids": sorted(referenced_ids),
             "memory_texts": memory_texts,
-            "pinned_short_ids": sorted(pinned_short_ids),
         }
 
     @staticmethod

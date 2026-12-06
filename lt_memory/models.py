@@ -7,12 +7,10 @@ A JSONB shape written by one module and read by another is declared here as a
 TypedDict, because nothing validates JSONB at runtime — two local spellings of
 one entry shape drift without either side raising.
 
-`VALID_RELATIONSHIP_TYPES` is the single set of link kinds, and the one callers
-subtract from (`memory_tool` drops `null` before it validates a link);
-`RelationshipType` is the same set spelled as the literal that types
-`MemoryLink.link_type`. A kind added to the set alone passes the tool's check
-and then fails model validation on construction, while a kind added to the
-literal alone is a value nothing validates against.
+A link carries one payload: a `bond`, about three words saying why the two
+memories belong together. There is no kind vocabulary — the words sprawl on
+purpose — so `extract_link_bond` is the single read across the canonical key and
+the two keys a pre-v2 entry may carry it under.
 
 `Memory._coerce_embedding` is the pgvector boundary: a raw row carries
 `pgvector.types.Vector`, which is neither iterable nor a list subclass, so
@@ -22,21 +20,10 @@ Pydantic validation.
 import logging
 from pydantic import BaseModel, Field, field_validator
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Literal, NotRequired, Optional, TypedDict
+from typing import List, Dict, Any, Literal, Mapping, NotRequired, Optional, TypedDict
 from uuid import UUID
 
 logger = logging.getLogger(__name__)
-
-# Used across extraction, linking, and processing modules
-VALID_RELATIONSHIP_TYPES = frozenset({
-    "corroborates", "conflicts", "supersedes", "refines",
-    "precedes", "contextualizes", "exemplifies", "null"
-})
-
-RelationshipType = Literal[
-    "corroborates", "conflicts", "supersedes", "refines",
-    "precedes", "contextualizes", "exemplifies", "null"
-]
 
 # Extraction scope: where a memory is stored. "personal" is the speaker's own
 # store; "global" is the shared store every instance reads.
@@ -51,12 +38,23 @@ DEFAULT_IMPORTANCE_SCORE = 0.5  # Default importance for newly extracted memorie
 # Shared TypedDicts — cross-file structures stored in JSONB or returned by
 # multiple modules. File-local types stay in their respective files.
 class MemoryLinkEntry(TypedDict):
-    """Entry in Memory.inbound_links / outbound_links JSONB arrays."""
+    """Entry in Memory.inbound_links / outbound_links JSONB arrays.
+
+    `bond` is absent on rows written before it became the payload; the migration
+    backfills the superseded flag, not link text, so a reader must go through
+    `extract_link_bond`.
+    """
     uuid: str
-    type: str
-    reasoning: str
     created_at: str
+    bond: NotRequired[str]
+    # Legacy read-only keys `extract_link_bond` falls back to on pre-v2 rows:
+    type: NotRequired[str]
     extraction_bond: NotRequired[str]
+
+
+def extract_link_bond(entry: Mapping[str, Any]) -> str:
+    """Canonical bond read across new (`bond`) and legacy (`extraction_bond`, `type`) link entries."""
+    return str(entry.get("bond") or entry.get("extraction_bond") or entry.get("type") or "").strip()
 
 
 class GlobalMemoryRow(TypedDict):
@@ -84,10 +82,13 @@ class AnnotationEntry(TypedDict):
     source_segment_ids: NotRequired[list[str]]  # Segment provenance preserved during consolidation
 
 
+LinkDirection = Literal["outbound", "inbound"]
+
+
 class LinkMetadata(TypedDict):
     """Transient link context attached during proactive traversal."""
-    link_type: str
-    reasoning: str
+    bond: str
+    direction: LinkDirection
     depth: int
     linked_from_id: UUID
 
@@ -95,8 +96,8 @@ class LinkMetadata(TypedDict):
 class TraversalResult(TypedDict):
     """Single entry returned by LinkingService.traverse_related()."""
     memory: 'Memory'
-    link_type: str | None
-    reasoning: str | None
+    bond: str
+    direction: LinkDirection | None
     depth: int
     linked_from_id: UUID | None
 
@@ -132,7 +133,6 @@ class MemoryContextSnapshot(TypedDict):
     memory_ids: list[str]
     referenced_memory_ids: list[str]
     memory_texts: dict[str, str]
-    pinned_short_ids: list[str]
 
 
 class EntityPairRow(TypedDict):
@@ -184,7 +184,9 @@ class Memory(BaseModel):
     updated_at: Optional[datetime] = None
     expires_at: Optional[datetime] = None
     access_count: int = 0
-    mention_count: int = 0  # Explicit LLM references (strongest importance signal)
+    uptake_count: int = 0
+    ignored_streak: int = 0
+    superseded: bool = False
     last_accessed: Optional[datetime] = None
     happens_at: Optional[datetime] = None
     inbound_links: List[MemoryLinkEntry] = Field(default_factory=list)
@@ -316,9 +318,7 @@ class MemoryLink(BaseModel):
     """
     source_id: UUID
     target_id: UUID
-    link_type: RelationshipType
-    reasoning: str
-    extraction_bond: str = ""  # 3-word relationship descriptor carried from extraction
+    bond: str
     created_at: datetime
 
 
