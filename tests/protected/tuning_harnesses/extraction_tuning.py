@@ -57,15 +57,15 @@ A result is untrustworthy when: the model returned empty content with
 `degenerate` (production would leave the segment unextracted and retry, so
 this run says nothing about the prompt); the segment carries raw
 `content_type = "json"` message text, which inflates and derails the transcript
-the model reads; or `--temperature` differs from the row's sampling, since the
+the model reads; or `--temperature` differs from the install's configured sampling, since the
 scores are then not comparable across runs.
 
 Read-only. Run from the repository root as a script:
 
-    python scripts/tuning_harnesses/extraction_tuning_test.py --seed 1
-    python scripts/tuning_harnesses/extraction_tuning_test.py --seed 1 --long
-    python scripts/tuning_harnesses/extraction_tuning_test.py --seed 5 --short --temperature 0.5
-    python scripts/tuning_harnesses/extraction_tuning_test.py --seed 1 --route primary --save
+    python tests/protected/tuning_harnesses/extraction_tuning.py --seed 1
+    python tests/protected/tuning_harnesses/extraction_tuning.py --seed 1 --long
+    python tests/protected/tuning_harnesses/extraction_tuning.py --seed 5 --short --temperature 0.5
+    python tests/protected/tuning_harnesses/extraction_tuning.py --seed 1 --route primary --save
 
 Output (with --save or --out):
     - data/tuning_test_results/extraction/YYYY-MM-DD/md/extraction_HHMMSS_<model>.md
@@ -595,15 +595,15 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python scripts/tuning_harnesses/extraction_tuning_test.py --seed 1
-  python scripts/tuning_harnesses/extraction_tuning_test.py --seed 1 --long
-  python scripts/tuning_harnesses/extraction_tuning_test.py --seed 5 --short --temperature 0.5
-  python scripts/tuning_harnesses/extraction_tuning_test.py --seed 1 --route primary --save
+  python tests/protected/tuning_harnesses/extraction_tuning.py --seed 1
+  python tests/protected/tuning_harnesses/extraction_tuning.py --seed 1 --long
+  python tests/protected/tuning_harnesses/extraction_tuning.py --seed 5 --short --temperature 0.5
+  python tests/protected/tuning_harnesses/extraction_tuning.py --seed 1 --route primary --save
         """,
     )
-    # Production extraction runs on the `batch` route; a bare run measures that.
-    add_llm_args(parser, default_route="batch", default_temperature=1.0,
-                 default_max_tokens=16000)
+    # Production extraction runs on the `batch` route, and `execute_extraction`
+    # passes neither temperature nor a token ceiling, so both come from the row.
+    add_llm_args(parser, default_route="batch")
     add_output_args(parser)
     parser.add_argument("--seed", type=int, default=1,
                         help="Random seed for deterministic segment selection (default: 1)")
@@ -617,7 +617,7 @@ Examples:
                         help="Filter: 21+ turns (deep sessions)")
 
     args = parser.parse_args()
-    call = resolve_call(args, default_max_tokens=16000)
+    call = resolve_call(args)
 
     print("=" * 70)
     print("MEMORY EXTRACTION TUNING HARNESS")

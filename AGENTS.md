@@ -62,7 +62,7 @@ directory whose map is missing is a defect.
 | `lt_memory/processing/` | Extraction pipeline and consolidation |
 | `mcp/` | Agent-facing check-in clients: the pi `talkto_mira` extension, its TUI-store twin contract, and the shared check-in mapping rows |
 | `scripts/` | Operational CLI entry points run against a deployed service |
-| `scripts/tuning_harnesses/` | Prompt-tuning harnesses: the shared substrate contract, the read-only rule, and where each harness crosses into production code |
+| `tests/protected/tuning_harnesses/` | Prompt-tuning harnesses: the shared substrate contract, the enforced read-only rule, and where each harness crosses into production code |
 | `tests/` | The verification doctrine (NO MOCKS, probe-surface membership, the realtime verification loop) plus the probe-artifact homes: shared real-infra fixtures, admission-gated batteries — not a suite |
 | `tests/fixtures/` | Reusable probe scaffolding: real-infrastructure setup/teardown, claim-free, no simulation |
 | `tests/protected/` | Admission-gated permanent verification batteries; the exact-phrase authorization rule and the no-mock, no-drift, cannot-execute requirements |

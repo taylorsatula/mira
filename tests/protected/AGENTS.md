@@ -1,9 +1,10 @@
-# tests/protected/ — permanent batteries for the bash guardrail and the untrusted-content boundary, the sole exception to the no-test-files rule
+# tests/protected/ — the permanent instruments admitted by the exact phrase: two boundary batteries and the prompt tuning harnesses, together the sole exception to the no-test-files rule
 
 ## Files
 
 - `bash_guardrail_probe.py` — the destructive-command guardrail's witness: the real `_validate_command` driven over the default, skip-mode, operator-blocklist, both-modes, and self_modification_enabled (`allow_self_edit=True`) case tables. Open it before changing a guardrail pattern, `_analyze_command`, `_compile_blocklist`, or a `_validate_command` parameter.
 - `injection_defense_probe.py` — the untrusted-content boundary's witness: `_reveal_hidden`, `wrap_untrusted`, and tier-1 `InjectionScreen.assess()` over labeled attack and benign corpora. Open it before rewording a screen question, moving a band edge, or changing either wrapper function.
+- `tuning_harnesses/` — the read-only instruments that measure one production prompt against real data; its own map owns the substrate, the read-enforcement, and the per-harness coupling. Open it before tuning any LLM prompt in this tree.
 
 ## Wiring
 
@@ -16,6 +17,7 @@
 ## Rules
 
 - Admission is the user typing the exact phrase `AUTHORIZE PROTECTED TEST SAVE`, per file and per save. No other act admits a file — not an agent's judgement that a probe is too valuable to lose, not a paraphrase, not an earlier authorization for a different file. An agent that believes a probe earned permanence asks and waits; until the phrase appears the work stays in `/tmp`. A battery saved here without the phrase is an unauthorized permanent test file — the thing the no-test-files rule forbids.
+- `tuning_harnesses/` was admitted by one phrase covering all of its files for the session that created them; that scope is spent. A file added there later is admitted only by its own save. The two batteries' structural rules above stay theirs: a tuning harness reaches the install's Vault, Postgres and model endpoint by design, so it takes no audit hook and is held to the read-enforcement its own map states instead.
 - Nothing in this directory removes a battery but the user — the never-autodelete policy `tests/AGENTS.md` places inside this directory.
 - A change to the guardrail runs `bash_guardrail_probe.py`; a change to the screen runs `injection_defense_probe.py`; the run lands in the same commit as the change. The battery is the only witness that the guardrail still refuses what it claims and still allows what it should — a pattern edit committed without a green run has verified nothing, and the next bypass reaches the host unrefused.
 - A battery here must be structurally unable to reach what it is not testing: each installs an audit hook before its first project import, and that hook refuses the blocked event names — process spawn, a named filesystem-mutation set, and every undeclared socket event — not the categories as such. `os.chown`, `os.link`, and `os.utime` are on neither list, so the hook is a CPython-event barrier, not a sandbox. An accidental call into a real transport then aborts the interpreter at the hook instead of touching the host. One recorded user-directed exception, scoped in its own file: `injection_defense_probe.py`'s live half reaches the configured System One endpoint and nothing else.

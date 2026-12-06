@@ -44,10 +44,10 @@ Modes:
     --critic-only   Run the gates once against the stored model
 
 Usage:
-    python scripts/tuning_harnesses/user_model_synthesis_tuning_test.py
-    python scripts/tuning_harnesses/user_model_synthesis_tuning_test.py --fresh
-    python scripts/tuning_harnesses/user_model_synthesis_tuning_test.py --all --limit 30
-    python scripts/tuning_harnesses/user_model_synthesis_tuning_test.py --critic-only
+    python tests/protected/tuning_harnesses/user_model_synthesis_tuning.py
+    python tests/protected/tuning_harnesses/user_model_synthesis_tuning.py --fresh
+    python tests/protected/tuning_harnesses/user_model_synthesis_tuning.py --all --limit 30
+    python tests/protected/tuning_harnesses/user_model_synthesis_tuning.py --critic-only
 
 Output (with --save):
     - data/tuning_test_results/user_model_synthesis/YYYY-MM-DD/json/*.json
@@ -324,7 +324,7 @@ def resolve_critic_call(args, synthesis_call: LLMCall) -> LLMCall:
     critic_args = argparse.Namespace(**vars(args))
     critic_args.route = args.critic_route or args.route
     critic_args.model = args.critic_model
-    return resolve_call(critic_args, default_temperature=None)
+    return resolve_call(critic_args)
 
 
 def call_synthesis(
@@ -415,7 +415,7 @@ def run(args) -> SynthesisRunResult:
     synthesizer = prompt_wired_synthesizer()
     section_list = synthesizer._section_list
 
-    synthesis_call = resolve_call(args, default_temperature=None)
+    synthesis_call = resolve_call(args)
     critic_call = resolve_critic_call(args, synthesis_call)
 
     section_count = len(get_assessable_sections(config.system_prompt))
@@ -668,7 +668,7 @@ def main():
                         help="Model ID for the critic (default: the critic route's model)")
 
     # Production runs both calls with the `batch` route and no temperature.
-    add_llm_args(parser, default_route="batch", default_temperature=None, default_max_tokens=None)
+    add_llm_args(parser, default_route="batch")
     add_output_args(parser)
 
     args = parser.parse_args()

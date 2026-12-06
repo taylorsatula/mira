@@ -51,8 +51,10 @@ from the template it loaded), `ContinuumRepository._parse_message_rows`, and
 `cns.services.subcortical._extract_text_content`. A rename on any of them breaks
 this instrument loudly at start-up rather than by measuring the wrong prompt.
   - Surfacing. Only the similarity arm of `ProactiveService` runs: `hybrid_search`
-    at `PROACTIVE_SIMILARITY_THRESHOLD`, `MIN_IMPORTANCE_SCORE`, and
-    `PROACTIVE_MAX_MEMORIES`. Hub discovery, graph expansion, and link rerank are
+    at `PROACTIVE_SIMILARITY_THRESHOLD` and `MIN_IMPORTANCE_SCORE`, capped the way
+    `Orchestrator._retrieve_fresh_and_merge` caps it (`MAX_SURFACED_MEMORIES`
+    through a `SEARCH_OVERSAMPLE_FACTOR` search). Hub discovery, graph expansion,
+    and link rerank are
     omitted, and access tracking is omitted because it writes to the database and
     this instrument is read-only. A sample therefore surfaces a thinner set than a
     live turn would; the memories are input to the measurement, not its subject.
@@ -87,8 +89,8 @@ and reads memories through the application's own query paths. No write path is
 invoked.
 
 Usage:
-    python scripts/tuning_harnesses/subcortical_tuning_test.py --seed 1 --limit 5
-    python scripts/tuning_harnesses/subcortical_tuning_test.py --model <id> --endpoint <url>
+    python tests/protected/tuning_harnesses/subcortical_tuning.py --seed 1 --limit 5
+    python tests/protected/tuning_harnesses/subcortical_tuning.py --model <id> --endpoint <url>
 
 Output (with --save or --out):
     - data/tuning_test_results/subcortical/YYYY-MM-DD/md/subcortical_HHMMSS.md
@@ -120,7 +122,9 @@ from clients.llm_provider import LLMProvider
 from lt_memory.db_access import LTMemoryDB
 from lt_memory.proactive import (
     MIN_IMPORTANCE_SCORE,
-    PROACTIVE_MAX_MEMORIES,
+    MIN_FRESH_MEMORIES,
+    MAX_SURFACED_MEMORIES,
+    SEARCH_OVERSAMPLE_FACTOR,
     PROACTIVE_SIMILARITY_THRESHOLD,
 )
 from lt_memory.vector_ops import VectorOps
@@ -301,6 +305,12 @@ def build_layer(
         effort=effort,
     )
     layer = SubcorticalLayer(provider, prefill_warmup_enabled=False)
+    # `generate()` calls `_save_output`, which appends a prompt/response pair to
+    # data/users/<id>/subcortical_debuglogs/<date>.jsonl for fine-tuning
+    # curation. That is a write outside the artifact root, so the instrument
+    # silences it for the life of this layer; the pairs it would have written
+    # are the ones the report already carries.
+    layer._save_output = lambda **_kwargs: None
     if system_prompt is not None or user_template is not None:
         if system_prompt is not None:
             layer.system_prompt = system_prompt
@@ -416,24 +426,35 @@ def surface_memories(
     embeddings: Any,
     vector_ops: VectorOps,
 ) -> List[SurfacedMemory]:
-    """Retrieve the user's memories for one expansion.
+    """Retrieve the user's memories for one expansion, capped as a turn caps them.
 
-    Mirrors the similarity arm of `ProactiveService.search_with_embedding`: the
-    expansion is embedded with the query encoder (`encode_realtime` — `encode_deep`
-    compares against a different vector space) and searched with the module's own
-    thresholds. Returned rows are the layer's own `SurfacedMemory` shape, so
-    `_format_previous_memories` truncates, escapes, and wraps them exactly as it
-    does a live turn's.
+    Mirrors two production sites: the similarity arm of
+    `ProactiveService.search_with_embedding` (the expansion is embedded with the
+    query encoder — `encode_realtime`, since `encode_deep` compares against a
+    different vector space — and searched with the module's own thresholds and
+    oversample factor), and the cap arithmetic of
+    `Orchestrator._retrieve_fresh_and_merge`, which searches
+    `fresh_limit * SEARCH_OVERSAMPLE_FACTOR` and then hard-caps what reaches the
+    layer at `MAX_SURFACED_MEMORIES`. With no pinned memories the fresh budget is
+    the surfaced cap, so the search runs at twice it and the slice lands on it.
+
+    Both numbers matter to what this instrument measures: the layer's
+    pressure block counts against `MAX_SURFACED_MEMORIES`, so offering more
+    memories than a turn ever shows puts every sample in a truncation regime
+    production never reaches. Returned rows are the layer's own `SurfacedMemory`
+    shape, so `_format_previous_memories` truncates, escapes, and wraps them
+    exactly as it does a live turn's.
     """
+    fresh_limit = max(MIN_FRESH_MEMORIES, MAX_SURFACED_MEMORIES)
     query_embedding = embeddings.encode_realtime(expansion)
     memories = vector_ops.hybrid_search(
         query_text=expansion,
         query_embedding=query_embedding,
         search_intent="general",
-        limit=PROACTIVE_MAX_MEMORIES,
+        limit=fresh_limit * SEARCH_OVERSAMPLE_FACTOR,
         similarity_threshold=PROACTIVE_SIMILARITY_THRESHOLD,
         min_importance=MIN_IMPORTANCE_SCORE,
-    )
+    )[:MAX_SURFACED_MEMORIES]
     return [
         SurfacedMemory(
             id=str(memory.id),
@@ -685,9 +706,9 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python scripts/tuning_harnesses/subcortical_tuning_test.py --seed 1 --limit 5
-  python scripts/tuning_harnesses/subcortical_tuning_test.py --seed 3 --model <id> --endpoint <url>
-  python scripts/tuning_harnesses/subcortical_tuning_test.py --seed 1 --save
+  python tests/protected/tuning_harnesses/subcortical_tuning.py --seed 1 --limit 5
+  python tests/protected/tuning_harnesses/subcortical_tuning.py --seed 3 --model <id> --endpoint <url>
+  python tests/protected/tuning_harnesses/subcortical_tuning.py --seed 1 --save
         """,
     )
     add_llm_args(

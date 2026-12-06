@@ -52,9 +52,9 @@ What makes a result untrustworthy:
   not name the same segment across days.
 
 Usage:
-    python scripts/tuning_harnesses/assessment_extraction_tuning_test.py --seed 1
-    python scripts/tuning_harnesses/assessment_extraction_tuning_test.py --seed 1 --without-user-model
-    python scripts/tuning_harnesses/assessment_extraction_tuning_test.py --seed 1 --length long
+    python tests/protected/tuning_harnesses/assessment_extraction_tuning.py --seed 1
+    python tests/protected/tuning_harnesses/assessment_extraction_tuning.py --seed 1 --without-user-model
+    python tests/protected/tuning_harnesses/assessment_extraction_tuning.py --seed 1 --length long
 
 Output (with --save):
     data/tuning_test_results/assessment_extraction/YYYY-MM-DD/json/*.json
@@ -79,6 +79,7 @@ from cns.services.assessment_extractor import AssessmentExtractor, AssessmentSig
 from harness_substrate import (
     LLMResult,
     add_llm_args,
+    app_session_manager,
     add_output_args,
     call_llm,
     get_rls_connection,
@@ -243,6 +244,9 @@ def get_collapsed_segment(conn, seed: int, length_filter: Optional[str] = None) 
     next_boundary_at = next_boundary[0]["created_at"] if next_boundary else None
 
     rows = load_segment_rows(conn, continuum_id, sentinel_created_at, next_boundary_at)
+    # Constructing the repository opens the app's connection pools; the
+    # substrate's manager registers their close at exit.
+    app_session_manager()
     messages = ContinuumRepository()._parse_message_rows(rows)
 
     summary = selected["content"]
@@ -327,7 +331,7 @@ def run_assessment(args) -> ExtractionResult:
     print(f"\nPrompt sizes: system={len(system_prompt):,} chars, user={len(user_prompt):,} chars"
           f" (session-prompt block {len(extractor._anonymized_prompt):,} chars)")
 
-    call = resolve_call(args, default_temperature=1.0)
+    call = resolve_call(args)
     print(
         f"Calling {call.model} on route '{args.route}' "
         f"(temp={call.temperature}, effort={call.effort}, max_tokens={call.max_tokens})..."
@@ -452,7 +456,7 @@ def main():
     parser.add_argument("--without-user-model", action="store_true",
                         help="Omit the user model, which production always supplies when one exists")
 
-    add_llm_args(parser, default_route="assessment", default_temperature=1.0)
+    add_llm_args(parser, default_route="assessment")
     add_output_args(parser)
 
     args = parser.parse_args()

@@ -1,14 +1,16 @@
 """
 Portrait blind comparison: run one portrait prompt across several models, numbered.
 
-Fetches the same corpus `portrait_synthesis_test.py` fetches, builds the same
+Fetches the same corpus `portrait_synthesis.py` fetches, builds the same
 user message, and sends it once per model in `--models` to the endpoint,
 credential, and effort of the `model_configs` route named by `--route`. Writes
 one text file whose blocks are labeled PORTRAIT 1..N with no model identity in
 them, so a grader can rank the blocks without knowing which model produced
-which. The grading key — block number to model — is printed to the terminal and
-written to a separate JSON artifact, after the blind file exists. Read-only: the
-SELECTs of the shared fetch plus one POST per model.
+which. The grading key — block number to model — goes to the terminal and to a
+separate JSON artifact, so grading the text file cannot reveal an identity; the
+artifact's write order is `save_output`'s, which emits JSON before markdown, so
+the key exists on disk before the blocks do. Read-only: the SELECTs of the
+shared fetch plus one POST per model.
 
 ## What it measures
 
@@ -50,7 +52,7 @@ summaries, as a ranking signal for the prompt and the model, not the pipeline.
 
 ## Usage
 
-    python scripts/tuning_harnesses/portrait_blind_run.py \\
+    python tests/protected/tuning_harnesses/portrait_blind_run.py \\
       --models inkling-2-small,muse-spark-open --limit 20 --out /tmp/harness-smoke
 
 Without `--save` or `--out` the blocks print to the terminal and nothing is
@@ -67,7 +69,7 @@ from harness_substrate import (
     resolve_call,
     save_output,
 )
-from portrait_synthesis_test import (
+from portrait_synthesis import (
     PRODUCTION_ROUTE,
     SYSTEM_PROMPT_PATH,
     USER_TEMPLATE,
@@ -100,11 +102,11 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python scripts/tuning_harnesses/portrait_blind_run.py --models inkling-2-small,muse-spark-open
-  python scripts/tuning_harnesses/portrait_blind_run.py --route primary --models glm-5.3-flash,inkling-2-small --limit 40 --save
+  python tests/protected/tuning_harnesses/portrait_blind_run.py --models inkling-2-small,muse-spark-open
+  python tests/protected/tuning_harnesses/portrait_blind_run.py --route primary --models glm-5.3-flash,inkling-2-small --limit 40 --save
         """,
     )
-    add_llm_args(parser, default_route=PRODUCTION_ROUTE, default_temperature=1.0)
+    add_llm_args(parser, default_route=PRODUCTION_ROUTE)
     add_output_args(parser)
     parser.add_argument("--models", type=str, default=None,
                         help="Comma-separated model ids to compare (default: the route's model)")

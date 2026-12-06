@@ -13,7 +13,7 @@ It is a development tool. It imports from the application; the application
 never imports from it, and nothing here writes to the database.
 
 Run every harness from the repository root, as a script
-(`python scripts/tuning_harnesses/<name>.py`), because prompt paths, the
+(`python tests/protected/tuning_harnesses/<name>.py`), because prompt paths, the
 output directory, and the `sys.path` entry that makes `clients.*` importable
 are all relative to the current directory.
 """
@@ -36,6 +36,11 @@ DEFAULT_ROUTE = "fast"
 # route into a ReadTimeout the application would never raise, and the harness
 # then reports an outage that does not exist.
 LLM_TIMEOUT_SECONDS = float(config.api.timeout)
+
+# What the wire carries when a caller passes no temperature: `LLMProvider`
+# substitutes `config.api.temperature` for a `None` temperature, so a harness
+# that omitted the field would measure a request production never sends.
+LLM_TEMPERATURE = float(config.api.temperature)
 
 
 # ============================================================================
@@ -171,9 +176,11 @@ def _conninfo(url: str) -> str:
 def resolve_user_id(user_id: str | None = None) -> str:
     """Return the user a harness reads as, from an explicit id or the install.
 
-    A single-operator install has exactly one row in `users`, so an omitted id
-    is unambiguous there. An install carrying several users requires
-    `--user-id`: guessing would quietly measure the wrong person's history.
+    A single-operator install has exactly one live row in `users`, so an omitted
+    id is unambiguous there. Soft-deleted rows are excluded: they are retained
+    history, not candidates to read as. An install carrying several live users
+    requires `--user-id`, because guessing would quietly measure the wrong
+    person's history.
     """
     import psycopg
     from psycopg.rows import dict_row
@@ -184,7 +191,9 @@ def resolve_user_id(user_id: str | None = None) -> str:
     conn = psycopg.connect(_admin_conninfo(), autocommit=True)
     try:
         with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("SELECT id, email FROM users ORDER BY created_at")
+            cur.execute(
+                "SELECT id, email FROM users WHERE soft_deleted_at IS NULL ORDER BY created_at"
+            )
             rows = cur.fetchall()
     finally:
         conn.close()
@@ -200,12 +209,22 @@ def resolve_user_id(user_id: str | None = None) -> str:
 
 
 def get_rls_connection(user_id: str | None = None) -> tuple:
-    """Open a read-only psycopg3 connection with RLS bound to one user.
+    """Open a read-enforced psycopg3 connection with RLS bound to one user.
 
     Returns `(connection, user_id)`. The connection runs with autocommit and
     `app.current_user_id` set through `set_config`, which is what the RLS
-    policies on every user-scoped table read. Harnesses never write through
-    this connection.
+    policies on every user-scoped table read.
+
+    The session runs `default_transaction_read_only = on`, so PostgreSQL
+    refuses any write issued through this connection with
+    `ReadOnlySqlTransaction` — an UPDATE, a DELETE, and DDL alike — rather than
+    trusting the caller's discipline. SELECTs and `set_config` still run. The
+    state is asserted before the connection is returned: psycopg's
+    `Connection.read_only` property does not reach an autocommit connection
+    (`read_only=True` only flavours the next `BEGIN`), so a harness that
+    believed that property would hold an unrestricted session. This is the
+    enforcement behind the directory's read-only rule, and a pooled connection
+    opened by an app service (see `app_session_manager`) is outside it.
     """
     import psycopg
 
@@ -213,6 +232,14 @@ def get_rls_connection(user_id: str | None = None) -> tuple:
     conn = psycopg.connect(_service_conninfo())
     conn.autocommit = True
     with conn.cursor() as cur:
+        cur.execute("SET default_transaction_read_only = on")
+        cur.execute("SHOW transaction_read_only")
+        if cur.fetchone()[0] != "on":
+            conn.close()
+            raise RuntimeError(
+                "Refusing to hand out a writable connection: "
+                "default_transaction_read_only did not take effect"
+            )
         cur.execute("SELECT set_config('app.current_user_id', %s, false)", (resolved,))
     return conn, resolved
 
@@ -337,7 +364,7 @@ def add_llm_args(
     parser: argparse.ArgumentParser,
     *,
     default_route: str = DEFAULT_ROUTE,
-    default_temperature: float = 1.0,
+    default_temperature: float | None = LLM_TEMPERATURE,
     default_max_tokens: int | None = None,
 ) -> None:
     """Add the standard endpoint, model, credential, and sampling arguments.
@@ -368,7 +395,7 @@ def add_llm_args(
         help="Send no Authorization header; for a local server that takes none")
     group.add_argument(
         "--effort", type=str, default=None,
-        choices=["none", "minimal", "low", "medium", "high", "xhigh"],
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
         help="reasoning_effort on the wire (default: the route's effort)")
     group.add_argument(
         "--temperature", type=float, default=default_temperature,
@@ -408,12 +435,14 @@ def resolve_call(
     args: argparse.Namespace,
     *,
     default_max_tokens: int | None = None,
-    default_temperature: float | None = 1.0,
+    default_temperature: float | None = LLM_TEMPERATURE,
 ) -> LLMCall:
     """Fold `--route` and its per-field overrides into one call specification."""
     route = load_route(getattr(args, "route", DEFAULT_ROUTE))
     max_tokens = args.max_tokens or default_max_tokens or route.max_tokens
     temperature = getattr(args, "temperature", default_temperature)
+    if temperature is None:
+        temperature = LLM_TEMPERATURE
     return LLMCall(
         model=args.model or route.model,
         endpoint=args.endpoint or route.endpoint,

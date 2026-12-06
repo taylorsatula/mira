@@ -107,29 +107,29 @@ What makes a result untrustworthy
 Usage
 -----
     # Auto mode: production range selection for one live continuum
-    python scripts/tuning_harnesses/live_context_compaction_tuning_test.py --continuum-id <uuid>
+    python tests/protected/tuning_harnesses/live_context_compaction_tuning.py --continuum-id <uuid>
 
     # Auto mode: three continuums from a shuffled sample of live segments
-    python scripts/tuning_harnesses/live_context_compaction_tuning_test.py --seed 1 --limit 3
+    python tests/protected/tuning_harnesses/live_context_compaction_tuning.py --seed 1 --limit 3
 
     # Window mode: a collapsed segment's own interval boundaries
-    python scripts/tuning_harnesses/live_context_compaction_tuning_test.py \
+    python tests/protected/tuning_harnesses/live_context_compaction_tuning.py \
         --continuum-id <uuid> --window-start 2026-12-05T23:27:05Z --window-end 2026-12-06T07:55:56Z
 
     # Rolling compaction: resume the live artifact, keep the updated one
-    python scripts/tuning_harnesses/live_context_compaction_tuning_test.py \
+    python tests/protected/tuning_harnesses/live_context_compaction_tuning.py \
         --continuum-id <uuid> --repeat --prior-brief-from-store --brief-output-path /tmp/brief.json
 
     # Rolling compaction: resume the saved artifact instead
-    python scripts/tuning_harnesses/live_context_compaction_tuning_test.py \
+    python tests/protected/tuning_harnesses/live_context_compaction_tuning.py \
         --continuum-id <uuid> --repeat --prior-brief-path /tmp/brief.json
 
     # A local OpenAI-compatible model with no API key
-    python scripts/tuning_harnesses/live_context_compaction_tuning_test.py --continuum-id <uuid> \
+    python tests/protected/tuning_harnesses/live_context_compaction_tuning.py --continuum-id <uuid> \
         --endpoint http://localhost:11434/v1/chat/completions --model qwen3:1.7b --no-api-key
 
     # A prompt variant outside config/prompts/
-    python scripts/tuning_harnesses/live_context_compaction_tuning_test.py --continuum-id <uuid> \
+    python tests/protected/tuning_harnesses/live_context_compaction_tuning.py --continuum-id <uuid> \
         --system-prompt config/prompts/variants/live_context_compaction_system_v2.txt
 
 Artifacts (`--save`, or `--out <dir>` to place them elsewhere) carry the
@@ -149,6 +149,7 @@ from typing import Optional
 from psycopg.rows import dict_row
 
 from harness_substrate import (
+    app_session_manager,
     add_llm_args,
     add_output_args,
     call_llm,
@@ -876,11 +877,11 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python scripts/tuning_harnesses/live_context_compaction_tuning_test.py --continuum-id <uuid>
-  python scripts/tuning_harnesses/live_context_compaction_tuning_test.py --seed 1 --limit 3
-  python scripts/tuning_harnesses/live_context_compaction_tuning_test.py --continuum-id <uuid> \\
+  python tests/protected/tuning_harnesses/live_context_compaction_tuning.py --continuum-id <uuid>
+  python tests/protected/tuning_harnesses/live_context_compaction_tuning.py --seed 1 --limit 3
+  python tests/protected/tuning_harnesses/live_context_compaction_tuning.py --continuum-id <uuid> \\
       --window-start 2026-12-05T23:27:05Z --window-end 2026-12-06T07:55:56Z
-  python scripts/tuning_harnesses/live_context_compaction_tuning_test.py --continuum-id <uuid> \\
+  python tests/protected/tuning_harnesses/live_context_compaction_tuning.py --continuum-id <uuid> \\
       --repeat --prior-brief-from-store --brief-output-path /tmp/brief.json
 """,
     )
@@ -1015,6 +1016,9 @@ Examples:
           + (f"segment {prior_artifact.segment_id[:8]}..., count {prior_artifact.compaction_count}"
              if prior_artifact is not None else "none (first compaction)"))
 
+    # Constructing the repository opens the app's connection pools; the
+    # substrate's manager registers their close at exit.
+    app_session_manager()
     repo = ContinuumRepository()
     conn, user_id = get_rls_connection(user_id)
     selections: list[Selection] = []

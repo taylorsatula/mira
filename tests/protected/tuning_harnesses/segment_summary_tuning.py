@@ -93,14 +93,14 @@ so a prompt or model change can be judged against a known-good row.
 
 Usage:
     # One segment, default route (batch)
-    python scripts/tuning_harnesses/segment_summary_tuning_test.py --seed 1
+    python tests/protected/tuning_harnesses/segment_summary_tuning.py --seed 1
 
-    # Three short segments on a candidate model
-    python scripts/tuning_harnesses/segment_summary_tuning_test.py --seed 1 \
-      --limit 3 --short --model anthropic/claude-opus-4-6
+    # Three short segments on a candidate model on another configured route
+    python tests/protected/tuning_harnesses/segment_summary_tuning.py --seed 1 \
+      --limit 3 --short --route other
 
     # Custom system prompt (variant testing)
-    python scripts/tuning_harnesses/segment_summary_tuning_test.py --seed 1 \
+    python tests/protected/tuning_harnesses/segment_summary_tuning.py --seed 1 \
       --system-prompt config/prompts/variants/segment_summary_v2.txt
 
 Output (with --save, or --out to pick the directory):
@@ -115,6 +115,7 @@ import sys
 from typing import Optional
 
 from harness_substrate import (
+    app_session_manager,
     add_llm_args,
     add_output_args,
     call_llm,
@@ -127,6 +128,7 @@ from harness_substrate import (
 
 from cns.infrastructure.continuum_repository import ContinuumRepository
 from cns.services.summary_generator import SummaryGenerator, SummaryType
+from config import config
 
 
 DEFAULT_SYSTEM_PROMPT = "config/prompts/segment_summary_system.txt"
@@ -205,6 +207,42 @@ def load_segment_messages(
     return repo._parse_message_rows([dict(row) for row in rows])
 
 
+def load_previous_traces(
+    repo: ContinuumRepository,
+    user_id: str,
+    continuum_id: str,
+    sentinel,
+) -> list:
+    """The collapsed sentinels that existed when this segment collapsed.
+
+    `SegmentCollapseHandler._generate_summary` reads
+    `find_collapsed_segments(continuum_id, user_id, limit=5)`, which takes the
+    five newest collapsed sentinels with no lower bound. That is exact during a
+    live collapse, where the sentinel being summarized is among the newest. A
+    replay runs with every sentinel already collapsed, so the same call returns
+    segments that came after the one being replayed and the five that preceded
+    it are dropped — silently, because an empty list renders the same
+    `{previous_summaries}` placeholder block production fills. The bound below
+    restores the five traces that preceded this sentinel, parsed by the
+    repository's own row parser.
+    """
+    rows = repo.get_user_db_client(user_id).execute_query(
+        """
+        SELECT * FROM messages
+        WHERE continuum_id = %s
+            AND metadata->>'is_segment_boundary' = 'true'
+            AND metadata->>'status' = 'collapsed'
+            AND created_at < %s
+        ORDER BY created_at DESC
+        LIMIT 5
+        """,
+        (str(continuum_id), sentinel.created_at),
+    )
+    if rows:
+        rows.reverse()
+    return repo._parse_message_rows(rows)
+
+
 def select_segments(
     repo: ContinuumRepository,
     user_id: str,
@@ -263,14 +301,13 @@ def select_segments(
             )
             continue
 
-        # `find_collapsed_segments` returns the five most recent collapsed
-        # sentinels with no lower bound, which is correct only during a live
-        # collapse. In a replay every sentinel is already collapsed, so the
-        # traces that existed when this one collapsed are the earlier ones.
-        previous_summaries = [
-            prev for prev in repo.find_collapsed_segments(continuum_id, user_id, 5)
-            if prev.created_at < sentinel.created_at
-        ]
+        previous_summaries = load_previous_traces(repo, user_id, continuum_id, sentinel)
+        if not previous_summaries:
+            print(
+                f"  {sentinel.id}: no earlier collapsed sentinel in this continuum; "
+                "the {previous_summaries} block renders its empty placeholder",
+                file=sys.stderr,
+            )
 
         results.append({
             "sentinel": sentinel,
@@ -513,13 +550,13 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python scripts/tuning_harnesses/segment_summary_tuning_test.py --seed 1
-  python scripts/tuning_harnesses/segment_summary_tuning_test.py --seed 1 --limit 3
-  python scripts/tuning_harnesses/segment_summary_tuning_test.py --seed 1 --model anthropic/claude-opus-4-6
-  python scripts/tuning_harnesses/segment_summary_tuning_test.py --seed 1 --long
+  python tests/protected/tuning_harnesses/segment_summary_tuning.py --seed 1
+  python tests/protected/tuning_harnesses/segment_summary_tuning.py --seed 1 --limit 3
+  python tests/protected/tuning_harnesses/segment_summary_tuning.py --seed 1 --route other
+  python tests/protected/tuning_harnesses/segment_summary_tuning.py --seed 1 --long
         """,
     )
-    add_llm_args(parser, default_route=DEFAULT_ROUTE, default_temperature=1.0)
+    add_llm_args(parser, default_route=DEFAULT_ROUTE)
     add_output_args(parser)
     parser.add_argument("--system-prompt", type=str, default=None,
                         help=f"Path to system prompt (default: {DEFAULT_SYSTEM_PROMPT})")
@@ -539,9 +576,12 @@ Examples:
                         help="Suppress per-segment detail; print only the roll-up")
     args = parser.parse_args()
 
-    call = resolve_call(args, default_temperature=1.0)
+    call = resolve_call(args)
 
     user_id = setup_app_user_context()
+    # Constructing the repository opens the app's connection pools; the
+    # substrate's manager registers their close at exit.
+    app_session_manager()
     repo = ContinuumRepository()
     generator = SummaryGenerator(repository=repo)
 

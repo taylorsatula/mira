@@ -68,10 +68,10 @@ default keeps the shipped configuration. CROSS-FILE-COUPLING: a change to
 ## Usage
 
     # Shipped prompt, shipped route
-    python scripts/tuning_harnesses/portrait_synthesis_test.py
+    python tests/protected/tuning_harnesses/portrait_synthesis.py
 
     # A candidate route or model, and a revised template
-    python scripts/tuning_harnesses/portrait_synthesis_test.py \\
+    python tests/protected/tuning_harnesses/portrait_synthesis.py \\
       --route primary --limit 20 --system-prompt /tmp/portrait_system_v2.txt
 
 Output (with --save):
@@ -293,12 +293,12 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python scripts/tuning_harnesses/portrait_synthesis_test.py
-  python scripts/tuning_harnesses/portrait_synthesis_test.py --route primary --limit 40
-  python scripts/tuning_harnesses/portrait_synthesis_test.py --system-prompt /tmp/portrait_system_v2.txt
+  python tests/protected/tuning_harnesses/portrait_synthesis.py
+  python tests/protected/tuning_harnesses/portrait_synthesis.py --route primary --limit 40
+  python tests/protected/tuning_harnesses/portrait_synthesis.py --system-prompt /tmp/portrait_system_v2.txt
         """,
     )
-    add_llm_args(parser, default_route=PRODUCTION_ROUTE, default_temperature=1.0)
+    add_llm_args(parser, default_route=PRODUCTION_ROUTE)
     add_output_args(parser)
     parser.add_argument("--system-prompt", type=str, default=None,
                         help=f"System template path (default: {SYSTEM_PROMPT_PATH})")

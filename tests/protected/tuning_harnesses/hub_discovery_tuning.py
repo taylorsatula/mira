@@ -50,7 +50,7 @@ Read this before trusting a row:
   ends the run with the provider's error instead of printing empty tables.
 
 Usage:
-    python scripts/tuning_harnesses/hub_discovery_tuning.py [--save] [--out DIR] [--user-id ID]
+    python tests/protected/tuning_harnesses/hub_discovery_tuning.py [--save] [--out DIR] [--user-id ID]
 """
 import sys
 sys.path.insert(0, '.')

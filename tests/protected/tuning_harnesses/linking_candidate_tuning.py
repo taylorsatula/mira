@@ -60,7 +60,7 @@ Read this before trusting a row:
   production any more; the sweep varies the floor instead.
 
 Usage:
-    python scripts/tuning_harnesses/linking_candidate_tuning.py [--sample N] [--save] [--out DIR] [--user-id ID]
+    python tests/protected/tuning_harnesses/linking_candidate_tuning.py [--sample N] [--save] [--out DIR] [--user-id ID]
 """
 import sys
 sys.path.insert(0, '.')
