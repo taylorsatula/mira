@@ -127,12 +127,22 @@ def persist_llm_entities(
     return total_links
 
 
+MAX_CANDIDATE_HINTS = 8
+
+
 def _build_candidate_hints(
     memories: list[ExtractedMemory],
     memory_ids: list[UUID],
     linking: LinkingService,
 ) -> dict[str, list[dict]]:
-    """Combine deterministic and extraction-provided relationship hints."""
+    """Combine extraction-provided and deterministic candidate hints.
+
+    Extraction hints come first: those memories were named by the model that
+    read the conversation, which is the strongest signal available about
+    relevance. Deterministic discovery fills the remaining slots. Every hint
+    carries the candidate's text, so the curator reads the neighbourhood
+    instead of spending iterations searching for it.
+    """
     from utils.tag_parser import format_memory_id
 
     if len(memories) != len(memory_ids):
@@ -140,20 +150,41 @@ def _build_candidate_hints(
             f"Candidate-hints length mismatch: {len(memories)} vs {len(memory_ids)}"
         )
 
+    referenced_ids = [
+        UUID(related["id"])
+        for memory in memories
+        for related in memory.related_memory_ids
+    ]
+    referenced_texts = {
+        str(memory.id): memory.text
+        for memory in linking.db.get_memories_by_ids(referenced_ids)
+    } if referenced_ids else {}
+
     hints: dict[str, list[dict]] = {}
     for memory, memory_id in zip(memories, memory_ids):
-        refs = list(linking.find_candidate_hints(memory_id))
+        refs: list[dict] = []
+        seen: set[str] = set()
         for related in memory.related_memory_ids:
+            short_id = format_memory_id(related["id"])
+            if short_id in seen:
+                continue
+            seen.add(short_id)
             refs.append(
                 {
-                    "memory_id": format_memory_id(related["id"]),
+                    "memory_id": short_id,
+                    "text": referenced_texts.get(related["id"], ""),
                     "bond": related.get("bond", ""),
                     "discovery_signal": "extraction",
                     "similarity": None,
                 }
             )
+        for hint in linking.find_candidate_hints(memory_id):
+            if hint["memory_id"] in seen:
+                continue
+            seen.add(hint["memory_id"])
+            refs.append(hint)
         if refs:
-            hints[str(memory_id)] = refs
+            hints[str(memory_id)] = refs[:MAX_CANDIDATE_HINTS]
     return hints
 
 

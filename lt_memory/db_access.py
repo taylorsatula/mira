@@ -19,15 +19,12 @@ variadic jsonb function here carries an explicit cast, because Postgres cannot
 infer one and fails the statement at parse time.
 
 `_SCORING_FORMULA_SQL` is read from `scoring_formula.sql` once at import and
-interpolated into `_recalculate_importance_scores()`.
-
-`apply_pin_boost`, `get_memories_by_segment_id`, and the `transaction()`
-context manager have no caller in this repo; re-activating one needs a real
-consumer, not just a signature that looks useful.
+interpolated into `_recalculate_importance_scores()`, which every write path
+calls inside its own transaction so a stored score is never stale after a
+change to the facts it is computed from.
 """
 import logging
 import json
-from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from uuid import UUID
@@ -51,7 +48,6 @@ from lt_memory.models import (
 
 from utils.timezone_utils import utc_now, format_utc_iso
 from utils.user_context import get_current_user_id
-from utils.tag_parser import parse_memory_id
 from utils.database_session_manager import LTMemorySessionManager, LTMemorySession
 
 from config import config
@@ -125,28 +121,6 @@ class LTMemoryDB:
                 "No user_id provided and no ambient user context available. "
                 "Scheduled tasks must pass explicit user_id."
             )
-
-    @contextmanager
-    def transaction(self, user_id: Optional[str] = None):
-        """
-        Provide transaction context for multi-step operations.
-
-        Usage:
-            with db.transaction(user_id) as session:
-                # Multiple operations in single transaction
-                pass
-
-        Args:
-            user_id: User ID for session context
-
-        Yields:
-            Database session with active transaction
-        """
-        resolved_user_id = self._resolve_user_id(user_id)
-        with self.session_manager.get_session(resolved_user_id) as session:
-            with session.transaction():
-                yield session
-
 
     def store_memories(
         self,
@@ -290,33 +264,6 @@ class LTMemoryDB:
                 list(memory_ids),
             ))
 
-            return [Memory(**row) for row in results]
-
-    def get_memories_by_segment_id(
-        self,
-        segment_id: UUID,
-        user_id: Optional[str] = None
-    ) -> List[Memory]:
-        """
-        Fetch all memories extracted from a specific segment.
-
-        Args:
-            segment_id: Source segment UUID (message ID of segment boundary)
-            user_id: User ID (uses ambient context if None)
-
-        Returns:
-            List of Memory models ordered by creation time
-        """
-        resolved_user_id = self._resolve_user_id(user_id)
-
-        with self.session_manager.get_session(resolved_user_id) as session:
-            query = """
-            SELECT * FROM memories
-            WHERE source_segment_id = %(segment_id)s
-            ORDER BY created_at ASC
-            """
-
-            results = session.execute_query(query, {'segment_id': segment_id})
             return [Memory(**row) for row in results]
 
     def update_memory(
@@ -517,7 +464,8 @@ class LTMemoryDB:
             (
                 SELECT m.id, m.user_id, m.text, m.embedding, m.importance_score,
                        m.created_at, m.updated_at, m.expires_at, m.access_count,
-                       m.mention_count, m.last_accessed, m.happens_at,
+                       m.uptake_count, m.ignored_streak, m.superseded,
+                       m.last_accessed, m.happens_at,
                        m.inbound_links, m.outbound_links,
                        m.is_archived, m.archived_at,
                        m.activity_days_at_creation, m.activity_days_at_last_access,
@@ -535,7 +483,8 @@ class LTMemoryDB:
             (
                 SELECT gm.id, NULL::uuid as user_id, gm.text, gm.embedding, gm.importance_score,
                        gm.created_at, gm.updated_at, NULL::timestamptz as expires_at, 0 as access_count,
-                       0 as mention_count, NULL::timestamptz as last_accessed, gm.happens_at,
+                       0 as uptake_count, 0 as ignored_streak, FALSE as superseded,
+                       NULL::timestamptz as last_accessed, gm.happens_at,
                        gm.inbound_links, gm.outbound_links,
                        gm.is_archived, gm.archived_at,
                        NULL::int as activity_days_at_creation, NULL::int as activity_days_at_last_access,
@@ -727,7 +676,12 @@ class LTMemoryDB:
         user_id: Optional[str] = None
     ) -> Memory:
         """
-        Record memory access and recalculate importance score.
+        Record that a memory was surfaced (shown, whether or not it was used).
+
+        Exposure is the weak signal: it raises the access counter and the
+        ignored streak but leaves activity_days_at_last_access alone, so a
+        memory that keeps being shown and never used decays faster than one
+        never shown at all. Use goes through record_uptake.
 
         Args:
             memory_id: Memory UUID
@@ -744,15 +698,13 @@ class LTMemoryDB:
         with self.session_manager.get_session(resolved_user_id) as session:
             with session.transaction():
                 access_update = """
-                UPDATE memories m
+                UPDATE memories
                 SET
                     access_count = access_count + 1,
-                    last_accessed = NOW(),
-                    activity_days_at_last_access = u.cumulative_activity_days
-                FROM users u
-                WHERE m.id = %(memory_id)s
-                  AND m.user_id = u.id
-                RETURNING m.id
+                    ignored_streak = ignored_streak + 1,
+                    last_accessed = NOW()
+                WHERE id = %(memory_id)s
+                RETURNING id
                 """
 
                 result = session.execute_single(access_update, {
@@ -777,51 +729,28 @@ class LTMemoryDB:
                     )
                 return Memory(**result)
 
-    def apply_pin_boost(
+    def record_uptake(
         self,
-        short_ids: List[str],
+        memory_ids: List[UUID],
+        increment: int = 1,
         user_id: Optional[str] = None
     ) -> int:
-        if not short_ids:
-            return 0
+        """
+        Record that memories were actually used, not merely shown.
 
-        resolved_user_id = self._resolve_user_id(user_id)
+        Uptake is the only signal that resets the decay clock: it raises the
+        counter that drives both standing and earned lifetime, clears the
+        ignored streak, and stamps the activity day the memory was last alive.
+        Mere surfacing goes through update_access_stats instead.
 
-        with self.session_manager.get_session(resolved_user_id) as session:
-            with session.transaction():
-                like_patterns = [f"{parse_memory_id(sid).lower()}%" for sid in short_ids]
+        Args:
+            memory_ids: Memories that were used
+            increment: Weight of this uptake (2 for an explicitly requested memory)
+            user_id: User ID (uses ambient context if None)
 
-                update_query = """
-                UPDATE memories m
-                SET
-                    access_count = access_count + 1,
-                    last_accessed = NOW(),
-                    activity_days_at_last_access = u.cumulative_activity_days
-                FROM users u
-                WHERE m.user_id = u.id
-                  AND (""" + " OR ".join([
-                    f"REPLACE(m.id::text, '-', '') LIKE %(pattern_{i})s"
-                    for i in range(len(like_patterns))
-                ]) + """)
-                RETURNING m.id
-                """
-
-                params = {f'pattern_{i}': p for i, p in enumerate(like_patterns)}
-                result = session.execute_query(update_query, params)
-                updated_count = len(result)
-
-                if updated_count > 0:
-                    memory_ids = [row['id'] for row in result]
-                    self._recalculate_importance_scores(memory_ids, session)
-                    logger.info(f"Applied pin boost to {updated_count} memories")
-
-                return updated_count
-
-    def apply_mention_boost(
-        self,
-        memory_ids: List[str],
-        user_id: Optional[str] = None
-    ) -> int:
+        Returns:
+            Number of memories updated
+        """
         if not memory_ids:
             return 0
 
@@ -829,24 +758,71 @@ class LTMemoryDB:
 
         with self.session_manager.get_session(resolved_user_id) as session:
             with session.transaction():
-                update_query = """
-                UPDATE memories
-                SET mention_count = mention_count + 1
-                WHERE id = ANY(%(memory_ids)s::uuid[])
-                RETURNING id
-                """
-
-                result = session.execute_query(update_query, {
-                    'memory_ids': memory_ids
+                result = session.execute_query("""
+                    UPDATE memories m
+                    SET
+                        uptake_count = uptake_count + %(increment)s,
+                        ignored_streak = 0,
+                        last_accessed = NOW(),
+                        activity_days_at_last_access = u.cumulative_activity_days
+                    FROM users u
+                    WHERE m.id = ANY(%(memory_ids)s::uuid[])
+                      AND m.user_id = u.id
+                      AND m.is_archived = FALSE
+                    RETURNING m.id
+                """, {
+                    'memory_ids': [str(m) for m in memory_ids],
+                    'increment': increment
                 })
-                updated_count = len(result)
 
-                if updated_count > 0:
-                    updated_ids = [row['id'] for row in result]
+                updated_ids = [row['id'] for row in result]
+                if updated_ids:
                     self._recalculate_importance_scores(updated_ids, session)
-                    logger.info(f"Applied mention boost to {updated_count} memories")
+                    logger.info(f"Recorded uptake on {len(updated_ids)} memories")
 
-                return updated_count
+                return len(updated_ids)
+
+    def mark_superseded(
+        self,
+        memory_ids: List[UUID],
+        user_id: Optional[str] = None
+    ) -> int:
+        """
+        Flag memories as replaced by a newer one.
+
+        The flag is read in exactly one place, inside the scoring formula, where
+        it caps the score below both the surfacing floor and the silt floor so
+        the memory stops surfacing and reaches the curator for folding or
+        archiving.
+
+        Args:
+            memory_ids: Memories that a newer memory replaced
+            user_id: User ID (uses ambient context if None)
+
+        Returns:
+            Number of memories flagged
+        """
+        if not memory_ids:
+            return 0
+
+        resolved_user_id = self._resolve_user_id(user_id)
+
+        with self.session_manager.get_session(resolved_user_id) as session:
+            with session.transaction():
+                result = session.execute_query("""
+                    UPDATE memories
+                    SET superseded = TRUE, updated_at = NOW()
+                    WHERE id = ANY(%(memory_ids)s::uuid[])
+                      AND is_archived = FALSE
+                    RETURNING id
+                """, {'memory_ids': [str(m) for m in memory_ids]})
+
+                updated_ids = [row['id'] for row in result]
+                if updated_ids:
+                    self._recalculate_importance_scores(updated_ids, session)
+                    logger.info(f"Marked {len(updated_ids)} memories superseded")
+
+                return len(updated_ids)
 
     def bulk_recalculate_scores(
         self,
@@ -856,8 +832,11 @@ class LTMemoryDB:
         """
         Recalculate importance scores for stale memories.
 
-        Used for periodic maintenance - recalculates scores for memories
-        that haven't been accessed in 7+ days using the shared scoring formula.
+        The periodic sweep only brings stored scores up to date; it never
+        archives anything. A memory that has decayed to the bottom of the range
+        waits there for the floor trigger to bring it to the curator, who either
+        folds its knowledge into a living memory or archives it. Only a declared
+        expires_at deadline retires a memory without judgment.
 
         Args:
             user_id: User ID (uses ambient context if None)
@@ -872,7 +851,6 @@ class LTMemoryDB:
             stale_query = """
             SELECT id FROM memories
             WHERE (last_accessed < NOW() - INTERVAL '7 days' OR last_accessed IS NULL)
-              AND importance_score > 0.001
               AND is_archived = FALSE
             LIMIT %(batch_size)s
             """
@@ -886,34 +864,7 @@ class LTMemoryDB:
 
             updated_count = self._recalculate_importance_scores(stale_ids, session)
 
-            # Use positional param %s with tuple for PostgreSQL array type
-            archive_query = """
-            UPDATE memories
-            SET is_archived = TRUE,
-                archived_at = NOW()
-            WHERE id = ANY(%s::uuid[])
-              AND importance_score <= 0.001
-              AND is_archived = FALSE
-            RETURNING id
-            """
-
-            archived = session.execute_query(archive_query, (
-                list(stale_ids),
-            ))
-            archived_count = len(archived)
-            archived_ids = [row['id'] for row in archived]
-
-            if archived_ids:
-                # Mirror archive_memory: link_count tracks non-archived links only
-                self._recount_entity_link_counts(archived_ids, session)
-
-        # Mirror archive_memory: remove_dead_links outside our transaction (opens its own session)
-        if archived_ids:
-            self.remove_dead_links(archived_ids, user_id=resolved_user_id)
-
-        logger.info(
-            f"Bulk recalculated {updated_count} memories, archived {archived_count}"
-        )
+        logger.info(f"Bulk recalculated {updated_count} memories")
 
         return updated_count
 
@@ -964,12 +915,15 @@ class LTMemoryDB:
 
             updated_count = self._recalculate_importance_scores(temporal_ids, session)
 
-            # Use positional param %s with tuple for PostgreSQL array type
+            # Only an expired deadline retires a memory automatically; decay
+            # alone leaves the score low but the row in place for the curator.
             archive_query = """
             UPDATE memories
             SET is_archived = TRUE,
                 archived_at = NOW()
             WHERE id = ANY(%s::uuid[])
+              AND expires_at IS NOT NULL
+              AND expires_at < NOW() - INTERVAL '5 days'
               AND importance_score <= 0.001
               AND is_archived = FALSE
             RETURNING id
@@ -1005,12 +959,21 @@ class LTMemoryDB:
         """
         Create bidirectional links between memories.
 
-        Links are stored in JSONB arrays (inbound_links, outbound_links)
-        on each memory for efficient hub score calculation.
+        Links are stored in JSONB arrays (inbound_links, outbound_links) on each
+        memory, one entry per counterparty, carrying the bond that says why the
+        two belong together.
+
+        Both writes must land. A link written on one side only is a fact the
+        graph reports in one direction and denies in the other, so a missing or
+        archived endpoint raises inside the transaction and rolls both sides
+        back rather than leaving a half-link behind.
 
         Args:
             links: List of MemoryLink objects
             user_id: User ID (uses ambient context if None)
+
+        Raises:
+            ValueError: If either endpoint is missing or archived
         """
         if not links:
             return
@@ -1022,24 +985,17 @@ class LTMemoryDB:
                 for link in links:
                     outbound_obj = {
                         'uuid': str(link.target_id),
-                        'type': link.link_type,
-                        'reasoning': link.reasoning,
+                        'bond': link.bond,
                         'created_at': format_utc_iso(link.created_at)
                     }
-                    if link.extraction_bond:
-                        outbound_obj['extraction_bond'] = link.extraction_bond
-
                     inbound_obj = {
                         'uuid': str(link.source_id),
-                        'type': link.link_type,
-                        'reasoning': link.reasoning,
+                        'bond': link.bond,
                         'created_at': format_utc_iso(link.created_at)
                     }
-                    if link.extraction_bond:
-                        inbound_obj['extraction_bond'] = link.extraction_bond
 
-                    # Add or replace outbound link to source (one link per target UUID)
-                    session.execute_update("""
+                    # Add or replace outbound link on the source (one link per target UUID)
+                    source_rows = session.execute_update("""
                         UPDATE memories
                         SET outbound_links = (
                             SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb)
@@ -1055,8 +1011,8 @@ class LTMemoryDB:
                         'outbound_obj': json.dumps(outbound_obj)
                     })
 
-                    # Add or replace inbound link on target (one link per source UUID)
-                    session.execute_update("""
+                    # Add or replace inbound link on the target (one link per source UUID)
+                    target_rows = session.execute_update("""
                         UPDATE memories
                         SET inbound_links = (
                             SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb)
@@ -1071,6 +1027,12 @@ class LTMemoryDB:
                         'source_id': str(link.source_id),
                         'inbound_obj': json.dumps(inbound_obj)
                     })
+
+                    if source_rows != 1 or target_rows != 1:
+                        raise ValueError(
+                            f"Cannot create link {link.source_id} -> {link.target_id}: "
+                            f"source or target missing or archived"
+                        )
 
                 logger.info(f"Created {len(links)} bidirectional links")
 
@@ -1426,27 +1388,6 @@ class LTMemoryDB:
                 EntityLink(uuid=str(row['entity_id']), name=row['name'], type=row['entity_type'])
             )
         return links
-
-    def get_entity_link_counts(
-        self,
-        memory_ids: List[UUID],
-        user_id: Optional[str] = None
-    ) -> Dict[UUID, int]:
-        """Bulk-fetch the entity-link count per memory in one statement."""
-        if not memory_ids:
-            return {}
-
-        resolved_user_id = self._resolve_user_id(user_id)
-
-        with self.session_manager.get_session(resolved_user_id) as session:
-            rows = session.execute_query("""
-                SELECT memory_id, COUNT(*) AS link_count
-                FROM memory_entities
-                WHERE memory_id = ANY(%(memory_ids)s::uuid[])
-                GROUP BY memory_id
-            """, {'memory_ids': list(memory_ids)})
-
-        return {row['memory_id']: row['link_count'] for row in rows}
 
     def copy_entity_links(
         self,

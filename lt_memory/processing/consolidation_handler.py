@@ -4,10 +4,10 @@ Consolidation: fold several memories into one without losing their links.
 ``execute_consolidation`` loads every source first and raises if any is missing,
 before a single write, so a partial merge never persists. The new memory carries
 the median importance of its sources, keeps the earliest source segment for the
-provenance column, and sums access and mention counts while taking the most
-conservative decay position — the latest ``last_accessed`` and the smallest
-activity-day count. The full source-id and source-segment sets are recorded in
-the consolidation annotation only when ``merge_note`` is supplied; without it,
+provenance column, and sums exposure and uptake while taking one uptake of its
+own — the fold is the curator using the knowledge, and the survivor is alive at
+that moment. The full source-id and source-segment sets are recorded in the
+consolidation annotation only when ``merge_note`` is supplied; without it,
 provenance is the single earliest ``source_segment_id``.
 
 The mechanism that makes the merge lossless is link transfer in two directions:
@@ -23,7 +23,7 @@ import statistics
 from typing import List, Dict, Any
 from uuid import UUID
 
-from lt_memory.models import ExtractedMemory
+from lt_memory.models import ExtractedMemory, extract_link_bond
 from lt_memory.vector_ops import VectorOps
 from lt_memory.db_access import LTMemoryDB
 from utils.timezone_utils import utc_now
@@ -109,6 +109,13 @@ class ConsolidationHandler:
 
         old_memory_id_strs = {str(mid) for mid in old_memory_ids}
 
+        # ACCEPTED-RESIDUAL (2026-12-06): consolidation copies bond strings
+        # verbatim onto the merged memory id, recency-dedupes colliding external
+        # edges, and drops internal edges between merged sources without
+        # re-evaluating each bond against consolidated_text. FALSIFICATION-HOOK:
+        # revisit once routine floor-mode folding produces stale or false bonds
+        # on rollups; the curator may re-author any changed edge via
+        # link_memories immediately after merge_memories.
         unique_inbound = {}
         for link in all_inbound_links:
             uuid = link['uuid']
@@ -135,6 +142,12 @@ class ConsolidationHandler:
             f"Collected link bundles: {len(unique_inbound)} inbound, "
             f"{len(unique_outbound)} outbound"
         )
+
+        # A pre-v2 entry carries its bond under `extraction_bond` or `type`;
+        # stamp the canonical key so the survivor's edges read the same way as
+        # ones the curator authors.
+        for entry in (*unique_inbound.values(), *unique_outbound.values()):
+            entry['bond'] = extract_link_bond(entry)
 
         # Pick earliest source segment for primary tracing column;
         # full set is recorded in the consolidation annotation.
@@ -184,22 +197,17 @@ class ConsolidationHandler:
             f"{copied_entity_links} entities"
         )
 
-        # Min activity-days is the most conservative decay position
-        last_accessed = max(
-            (m.last_accessed for m in old_memories if m.last_accessed),
-            default=None
-        )
-        activity_days = min(
-            (m.activity_days_at_last_access for m in old_memories
-             if m.activity_days_at_last_access is not None),
-            default=None
-        )
+        # The survivor inherits every source's exposure and use, plus one
+        # uptake of its own: folding several memories into one is the curator
+        # using the knowledge, and the survivor is alive right now by
+        # definition. record_uptake then stamps the current activity day and
+        # recalculates the score from the merged counters.
         self.db.update_memory(new_memory_id, {
             'access_count': sum(m.access_count for m in old_memories),
-            'mention_count': sum(m.mention_count for m in old_memories),
-            'last_accessed': last_accessed,
-            'activity_days_at_last_access': activity_days,
+            'uptake_count': sum(m.uptake_count for m in old_memories),
+            'last_accessed': utc_now(),
         }, user_id=user_id)
+        self.db.record_uptake([new_memory_id], user_id=user_id)
 
         if merge_note:
             source_uuids = [str(mid) for mid in old_memory_ids]

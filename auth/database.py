@@ -115,8 +115,11 @@ class AuthDatabase:
             ]
             for memory in memories:
                 session.execute_update("""
-                    INSERT INTO memories (user_id, text, importance_score)
-                    VALUES (%(user_id)s, %(text)s, %(importance)s)
+                    INSERT INTO memories (
+                        user_id, text, importance_score,
+                        activity_days_at_creation, activity_days_at_last_access
+                    )
+                    VALUES (%(user_id)s, %(text)s, %(importance)s, 0, 0)
                 """, {
                     'user_id': user_id,
                     'text': memory['text'],

@@ -4,9 +4,10 @@ expansion embedding and the entities the subcortical layer extracted.
 
 Two pools are fetched concurrently on a pool whose worker contexts are copied
 — hybrid similarity search, and entity-driven hub discovery — then merged,
-debut-boosted for memories too new to have entity links, penalized when
-something supersedes them, extended with their linked memories, and reranked
-by link type. Everything before the merge ranks; nothing before it persists.
+extended with each primary's one-hop neighbours in both directions, and
+reranked. Everything here ranks; nothing here persists. Nothing here re-ranks
+on link kind either: a link carries only its bond, so a neighbour is ordered by
+its own score and by the score of the primary that lives beside it.
 
 The importance caps near the top of this file are imported by the orchestrator
 and the subcortical layer rather than restated there, so the three agree on one
@@ -46,7 +47,6 @@ def _collect_linked_ids(memories: List[Memory]) -> List[UUID]:
 
 
 PROACTIVE_SIMILARITY_THRESHOLD = 0.42
-PROACTIVE_MAX_LINK_TRAVERSAL_DEPTH = 3
 PROACTIVE_MAX_MEMORIES = 10
 MIN_IMPORTANCE_SCORE = 0.1
 SEARCH_OVERSAMPLE_FACTOR = 2
@@ -73,27 +73,10 @@ NUM_ASSISTANT_MESSAGES = 2
 ASSISTANT_SIMILARITY_THRESHOLD = 0.75
 MAX_ASSISTANT_MEMORIES = 3
 
-# Debut boost: temporary ranking boost for new memories before they build hub connections
-DEBUT_FULL_BOOST_DAYS = 7    # Full boost for days 0-6 (activity days, not calendar)
-DEBUT_END_DAYS = 10           # Boost trails off completely by this day
-DEBUT_BOOST_AMOUNT = 0.15
-HUB_CONNECTION_THRESHOLD = 2  # Entity link count at which debut boost no longer applies
-
-# Supersedes penalty for soft demotion of superseded memories
-SUPERSEDES_PENALTY_MULTIPLIER = 0.3  # 0.3 = 70% reduction
-
-# Link type weights for reranking (higher = more important)
-LINK_WEIGHT_CONFLICTS = 1.0
-LINK_WEIGHT_CORROBORATES = 0.9
-LINK_WEIGHT_SUPERSEDES = 0.9
-LINK_WEIGHT_REFINES = 0.8
-LINK_WEIGHT_PRECEDES = 0.7
-LINK_WEIGHT_CONTEXTUALIZES = 0.7
-LINK_WEIGHT_EXEMPLIFIES = 0.75
-LINK_WEIGHT_SHARES_ENTITY = 0.4
-LINK_WEIGHT_DEFAULT = 0.5
-# Importance inheritance: (linked * weight) + (primary * (1 - weight))
-LINK_IMPORTANCE_INHERITANCE_WEIGHT = 0.7
+# A non-primary neighbour is ranked by how strong it is on its own and how
+# strong the primary it hangs from is: (linked * weight) + (primary * 1-weight).
+# Neighbours that are themselves primaries are never dropped by the cap.
+PASSENGER_LINKED_WEIGHT = 0.7
 
 
 class ProactiveService:
@@ -265,27 +248,20 @@ class ProactiveService:
         hub_pool: List[Memory]
     ) -> List[Memory]:
         """
-        Merge similarity and hub-derived pools with debut boost for new memories.
+        Merge similarity and hub-derived pools into one ranked list.
 
-        New memories (< 10 activity days old) with few entity links receive a
-        ranking boost to help them surface before building hub connections.
-        Boost is full for days 0-6, then trails off linearly days 7-10.
+        Ordering is the stored importance score alone. Newness grace and the
+        superseded cap both live inside the scoring formula, so a second
+        adjustment here would either double-count the grace or re-implement the
+        cap in a place the next reader would not look.
 
         Args:
             similarity_pool: Memories from hybrid search
             hub_pool: Memories from hub discovery
 
         Returns:
-            Merged, deduplicated list of Memory objects sorted by effective score
+            Merged, deduplicated list of Memory objects sorted by importance score
         """
-        debut_full_boost_days = DEBUT_FULL_BOOST_DAYS
-        debut_end_days = DEBUT_END_DAYS
-        debut_boost = DEBUT_BOOST_AMOUNT
-        hub_connection_threshold = HUB_CONNECTION_THRESHOLD
-
-        from utils.user_context import get_user_cumulative_activity_days
-        current_activity_days = get_user_cumulative_activity_days()
-
         merged = list(similarity_pool)
         seen_ids = {m.id for m in similarity_pool}
 
@@ -294,41 +270,7 @@ class ProactiveService:
                 merged.append(memory)
                 seen_ids.add(memory.id)
 
-        personal_ids = [m.id for m in merged
-                        if getattr(m, 'source', 'personal') != 'global']
-        link_counts = self.db.get_entity_link_counts(personal_ids)
-
-        def effective_score(memory) -> float:
-            score = memory.importance_score
-
-            # Global memories skip debut boost (they're curated, not new user memories)
-            is_global = getattr(memory, 'source', 'personal') == 'global'
-
-            # Debut boost logic (apply to score, not early return)
-            if not is_global and memory.activity_days_at_creation is not None:
-                age_in_days = current_activity_days - memory.activity_days_at_creation
-                entity_link_count = link_counts.get(memory.id, 0)
-
-                if entity_link_count < hub_connection_threshold:
-                    if age_in_days < debut_full_boost_days:
-                        score += debut_boost
-                    elif age_in_days <= debut_end_days:
-                        remaining = debut_end_days - age_in_days
-                        trailoff_window = debut_end_days - debut_full_boost_days + 1
-                        score += debut_boost * (remaining / trailoff_window)
-
-            if memory.inbound_links:
-                has_supersedes = any(
-                    link.get('type') == 'supersedes'
-                    for link in memory.inbound_links
-                )
-                if has_supersedes:
-                    score *= SUPERSEDES_PENALTY_MULTIPLIER
-                    logger.debug(f"Supersedes penalty for memory {memory.id}")
-
-            return score
-
-        merged.sort(key=effective_score, reverse=True)
+        merged.sort(key=lambda memory: memory.importance_score, reverse=True)
         return merged
 
     def _track_memory_access(self, memories: List[Memory]) -> None:
@@ -383,8 +325,7 @@ class ProactiveService:
                 continue
 
             linked_with_metadata = self.linking.traverse_related(
-                memory_id=primary_memory.id,
-                depth=PROACTIVE_MAX_LINK_TRAVERSAL_DEPTH
+                memory_id=primary_memory.id
             )
 
             primary_memory.linked_memories = []
@@ -392,8 +333,8 @@ class ProactiveService:
             for linked_data in linked_with_metadata:
                 linked_memory = linked_data["memory"]
                 linked_memory.link_metadata = {
-                    "link_type": linked_data["link_type"],
-                    "reasoning": linked_data["reasoning"],
+                    "bond": linked_data["bond"],
+                    "direction": linked_data["direction"],
                     "depth": linked_data["depth"],
                     "linked_from_id": linked_data["linked_from_id"]
                 }
@@ -408,58 +349,45 @@ class ProactiveService:
 
     def _rerank_with_links(self, primary_memories: List[Memory]) -> List[Memory]:
         """
-        Rerank and filter memories considering link types and importance.
+        Cap each primary's non-primary neighbours, keeping every primary link.
 
-        Ranking formula: type_weight × inherited_importance
+        A neighbour that is itself a primary is part of the answer already: it
+        holds its own place in the list and appears in no one's cap. Only
+        second-hand memories compete for the two passenger slots, ranked by
+        their own score blended with the primary they were reached from.
         """
-        link_type_weights = {
-            "conflicts": LINK_WEIGHT_CONFLICTS,
-            "corroborates": LINK_WEIGHT_CORROBORATES,
-            "supersedes": LINK_WEIGHT_SUPERSEDES,
-            "refines": LINK_WEIGHT_REFINES,
-            "precedes": LINK_WEIGHT_PRECEDES,
-            "contextualizes": LINK_WEIGHT_CONTEXTUALIZES,
-            "exemplifies": LINK_WEIGHT_EXEMPLIFIES,
-            "shares_entity": LINK_WEIGHT_SHARES_ENTITY,
-        }
-        default_weight = LINK_WEIGHT_DEFAULT
-        inheritance_weight = LINK_IMPORTANCE_INHERITANCE_WEIGHT
-
         primary_ids = {m.id for m in primary_memories}
 
         for primary_memory in primary_memories:
-            if not hasattr(primary_memory, 'linked_memories'):
-                continue
-
-            linked_memories = primary_memory.linked_memories
+            linked_memories = getattr(primary_memory, 'linked_memories', None)
             if not linked_memories:
                 continue
 
-            scored_linked = []
+            primary_links = []
+            seen_primary_links = set()
+            scored_passengers = []
 
             for linked in linked_memories:
                 if linked.id in primary_ids:
+                    if linked.id in seen_primary_links:
+                        continue
+                    seen_primary_links.add(linked.id)
+                    primary_links.append(linked)
                     continue
-
-                link_meta = getattr(linked, 'link_metadata', {})
-                link_type = link_meta.get('link_type', 'unknown')
-
-                type_weight = default_weight
-                for known_type, weight in link_type_weights.items():
-                    if link_type == known_type or link_type.startswith(f"{known_type}:"):
-                        type_weight = weight
-                        break
 
                 linked_importance = getattr(linked, 'importance_score', 0.5)
                 primary_importance = getattr(primary_memory, 'importance_score', 0.5)
-                inherited_importance = (linked_importance * inheritance_weight) + (primary_importance * (1 - inheritance_weight))
+                score = (
+                    PASSENGER_LINKED_WEIGHT * linked_importance
+                    + (1 - PASSENGER_LINKED_WEIGHT) * primary_importance
+                )
+                scored_passengers.append((linked, score))
 
-                final_score = type_weight * inherited_importance
-                scored_linked.append((linked, final_score))
-
-            scored_linked.sort(key=lambda x: x[1], reverse=True)
-            max_linked = MAX_LINKED_PER_PRIMARY
-            primary_memory.linked_memories = [linked for linked, score in scored_linked[:max_linked]]
+            scored_passengers.sort(key=lambda pair: pair[1], reverse=True)
+            passengers = [
+                linked for linked, _ in scored_passengers[:MAX_LINKED_PER_PRIMARY]
+            ]
+            primary_memory.linked_memories = primary_links + passengers
 
         return primary_memories
 

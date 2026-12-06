@@ -12,8 +12,6 @@
 - `memory_extraction_system.txt` — the live extraction contract. Open it before changing what becomes a durable memory. Carries a `{GLOBAL_SCOPE_SECTION}` token that `lt_memory/processing/extraction_engine.py` replaces with the scope section only when the global store is active; the token must survive any edit.
 - `memory_extraction_global_scope.txt` — the scope section offered only when the global memory store is active: what counts as global vs personal, and the `scope` field the model adds to a global memory. Its `{SCOPE_*}` tokens are filled from `lt_memory/models.py` constants at load time.
 - `memory_extraction_user.txt` — the transcript half of that pair. Open it when the extractor's input format changes. Carries a `{speaker_line}` placeholder filled with the speaker's name (or `Speaker: name not on file`) when the scope section is offered, empty otherwise.
-- `memory_extraction_system_qwen_v2.txt` — dead: no call site loads it, and its head marker says so.
-- `memory_extraction_system_qwen_experimental.txt` — dead: a second unused extraction variant, marked at its head too.
 - `pending_memory_entities_system.txt` — the entity-tagging contract for memories already stored. Open it before changing how a stored memory earns its retrieval anchors.
 - `pending_memory_entities_user.txt` — the batch of memories to tag. Open it when that input format changes.
 - `entity_merge_system.txt` — the trigram-match dedup judge. Open it before changing when two entities count as one.
@@ -95,8 +93,8 @@ Tier-1 questions — one file per name in `SCREEN_QUESTIONS`, and the name is al
 - `agents/heartbeat_agent_system.txt` — the brief gate: bail, check, or dispatch, one report per brief.
 - `agents/phoneafriend_system.txt` — the outside voice, whose completion summary is the only channel back to the caller.
 - `agents/whilethecatsaway_system.txt` — idle-time curiosity research that stores memories as it goes.
-- `agents/memory_curator_integration.txt` — curator INTEGRATION mode, after a segment collapse.
-- `agents/memory_curator_floor.txt` — curator FLOOR mode, over memories already scoring low.
+- `agents/memory_curator_integration.txt` — curator INTEGRATION mode, after a segment collapse: merge, link with a ~3-word bond, or stand alone, and the sparsity gate that makes standing alone the common answer.
+- `agents/memory_curator_floor.txt` — curator FLOOR mode, over memories that decayed to the silt floor: fold the knowledge into a living neighbour, archive the husk, or the rare salvage link.
 
 ## Wiring
 

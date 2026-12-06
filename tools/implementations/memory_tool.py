@@ -1,13 +1,13 @@
 """
-Long-term memory management: graph-aware search, queued creation, typed links,
+Long-term memory management: graph-aware search, queued creation, bonded links,
 annotations, use-touch, archive, and merge.
 
 A search runs two pools concurrently — hybrid vector+BM25 similarity, and
 entity hub discovery, which only runs when the caller names entities — merges
-them without duplicates, and applies the supersedes penalty (a memory another
-one supersedes scores at 30% of its importance) before paginating. Link
-traversal then attaches each top result's related memories with their link
-type, bond, and reasoning.
+them without duplicates before paginating. Superseded memories need no
+handling here: the flag caps the stored score inside the scoring formula. Link
+traversal then attaches each top result's related memories with their bond and
+direction.
 
 `create_memory` deliberately writes nothing: it pushes a PendingManualMemory
 onto the Valkey queue keyed by user and segment, and the collapse-time
@@ -22,9 +22,9 @@ each operation's required parameters before dispatch, so a missing argument
 raises this tool's recoverable ValueError instead of a raw TypeError from
 argument binding.
 
-`CURATOR_MEMORY_SCHEMA` is this tool's schema with `create_memory` removed: the
-MemoryCuratorAgent works on existing memories only and must never manufacture
-new ones.
+`CURATOR_MEMORY_SCHEMA` is this tool's schema with `create_memory` and `touch`
+removed: the MemoryCuratorAgent works on existing memories only, must never
+manufacture new ones, and its own attention is not conversational uptake.
 """
 
 import copy
@@ -43,7 +43,7 @@ from clients.embeddings_provider import get_embeddings_provider
 from clients.valkey_client import get_valkey_client
 from lt_memory.db_access import LTMemoryDB
 from lt_memory.hybrid_search import HybridSearcher
-from lt_memory.models import Memory, MemoryLink, TraversalResult, VALID_RELATIONSHIP_TYPES, PendingManualMemory
+from lt_memory.models import Memory, MemoryLink, TraversalResult, PendingManualMemory
 from utils.database_session_manager import get_shared_session_manager
 from utils.timezone_utils import utc_now, format_utc_iso
 from utils.tag_parser import format_memory_id, parse_memory_id
@@ -142,7 +142,7 @@ class MemoryTool(Tool):
     _OPERATION_REQUIRED_FIELDS: Dict[str, tuple] = {
         "search": ("query",),
         "create_memory": ("content",),
-        "link_memories": ("source_memory_id", "target_memory_id", "link_type", "reasoning"),
+        "link_memories": ("source_memory_id", "target_memory_id", "bond"),
         "annotate_memory": ("memory_id", "annotation"),
         "touch": ("memory_ids",),
         "archive": ("memory_id",),
@@ -163,7 +163,7 @@ class MemoryTool(Tool):
         "description": (
             "Search and manage long-term memories. Required arguments by operation: "
             "search needs query; create_memory needs content; link_memories needs "
-            "source_memory_id, target_memory_id, link_type, and reasoning; "
+            "source_memory_id, target_memory_id, and bond; "
             "annotate_memory needs memory_id and annotation; touch needs memory_ids; "
             "archive needs memory_id; merge_memories needs memory_ids and "
             "consolidated_text. A call missing its operation's required arguments "
@@ -175,7 +175,7 @@ class MemoryTool(Tool):
                 "operation": {
                     "type": "string",
                     "enum": ["search", "create_memory", "link_memories", "annotate_memory", "touch", "archive", "merge_memories"],
-                    "description": "Operation to perform: search (find memories), create_memory (queue a new memory), link_memories (write a typed relationship), annotate_memory (add a note), touch (record memories used in your response), archive (soft-delete a memory), merge_memories (consolidate 2+ memories into one)"
+                    "description": "Operation to perform: search (find memories), create_memory (queue a new memory), link_memories (write a bonded relationship), annotate_memory (add a note), touch (record memories used in your response), archive (soft-delete a memory), merge_memories (consolidate 2+ memories into one)"
                 },
                 "query": {
                     "type": "string",
@@ -221,28 +221,23 @@ class MemoryTool(Tool):
                 "supersedes_memory_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "mem_XXXXXXXX IDs of existing memories this new memory replaces. Superseded memories receive a 70% score penalty in search results"
+                    "description": "mem_XXXXXXXX IDs of existing memories this new memory replaces. A replaced memory is marked superseded: it stops being surfaced and comes to the memory curator to be folded or archived"
                 },
                 "source_memory_id": {
                     "type": "string",
-                    "description": "Identity of the source memory in the link: full UUID or mem_XXXXXXXX short ID (a short ID works only when unambiguous). The link reads as: source [link_type] target. Required for 'link_memories'"
+                    "description": "Identity of the source memory in the link: full UUID or mem_XXXXXXXX short ID (a short ID works only when unambiguous). The link reads as: source [bond] target. Required for 'link_memories'"
                 },
                 "target_memory_id": {
                     "type": "string",
                     "description": "Identity of the memory the relationship points to: full UUID or mem_XXXXXXXX short ID (short works only when unambiguous). Required for 'link_memories'"
                 },
-                "link_type": {
-                    "type": "string",
-                    "enum": ["corroborates", "conflicts", "supersedes", "refines", "precedes", "contextualizes", "exemplifies"],
-                    "description": "Directional relationship from source to target. The link reads: source [link_type] target. Required for 'link_memories'"
-                },
-                "reasoning": {
-                    "type": "string",
-                    "description": "Explanation for why this link exists. Min 5 chars. Stored with the link for future reference. Required for 'link_memories'"
-                },
                 "bond": {
                     "type": "string",
-                    "description": "Optional 3-word relationship descriptor carried from extraction (e.g. 'annoyance became comfort'). Preserved on the link and surfaced when the memory is referenced elsewhere. Omit or empty when no extraction bond exists."
+                    "description": "Concise 3-word relationship phrase describing how source relates to target (1-5 words, e.g. 'annoyance became comfort', 'grounds model choice'). The link reads: source [bond] target. Required for 'link_memories'."
+                },
+                "supersedes_target": {
+                    "type": "boolean",
+                    "description": "Set true when source replaces target because target is now outdated. Marks target superseded so it stops surfacing and enters the silt floor for folding or archiving. For 'link_memories', default false"
                 },
                 "memory_id": {
                     "type": "string",
@@ -455,13 +450,12 @@ class MemoryTool(Tool):
                     continue
                 related: List[TraversalResult] = linking_service.traverse_related(memory.id, depth=traversal_depth)
                 memory.linked_memories = [r["memory"] for r in related]
-                for i, linked in enumerate(memory.linked_memories):
+                for linked, result in zip(memory.linked_memories, related):
                     linked.link_metadata = {
-                        "link_type": related[i]["link_type"],
-                        "bond": related[i].get("bond", ""),
-                        "reasoning": related[i]["reasoning"],
-                        "depth": related[i]["depth"],
-                        "linked_from_id": related[i]["linked_from_id"]
+                        "bond": result["bond"],
+                        "direction": result["direction"],
+                        "depth": result["depth"],
+                        "linked_from_id": result["linked_from_id"]
                     }
 
         page_ids = []
@@ -498,14 +492,18 @@ class MemoryTool(Tool):
 
     def _merge_memory_pools(self, similarity_pool: List, hub_pool: List) -> List:
         """
-        Merge similarity and hub-derived pools with supersedes penalty.
+        Merge similarity and hub-derived pools into one ranked list.
+
+        Superseded memories need no handling here: the flag is read inside the
+        scoring formula, which stores a capped score, so ordering by
+        importance_score already reflects it.
 
         Args:
             similarity_pool: Memories from hybrid search
             hub_pool: Memories from hub discovery
 
         Returns:
-            Merged, deduplicated list sorted by effective score
+            Merged, deduplicated list sorted by importance score
         """
         merged = list(similarity_pool)
         seen_ids = {m.id for m in similarity_pool}
@@ -515,21 +513,7 @@ class MemoryTool(Tool):
                 merged.append(memory)
                 seen_ids.add(memory.id)
 
-        def effective_score(memory) -> float:
-            score = memory.importance_score
-
-            if memory.inbound_links:
-                has_supersedes = any(
-                    link.get('type') == 'supersedes'
-                    for link in memory.inbound_links
-                )
-                if has_supersedes:
-                    score *= 0.3  # 70% reduction
-                    self.logger.debug(f"Supersedes penalty for {memory.id}")
-
-            return score
-
-        merged.sort(key=effective_score, reverse=True)
+        merged.sort(key=lambda memory: memory.importance_score, reverse=True)
         return merged
 
     def _format_memory_for_output(self, memory, links_by_id=None) -> Dict[str, Any]:
@@ -649,33 +633,37 @@ class MemoryTool(Tool):
         self,
         source_memory_id: str,
         target_memory_id: str,
-        link_type: str,
-        reasoning: str,
-        bond: str = "",
+        bond: str,
+        supersedes_target: bool = False,
         **kwargs
     ) -> Dict[str, Any]:
         """
         Create a relationship link between two memories.
 
+        The bond is the whole payload: about three words saying why these two
+        memories belong together. Anything longer is a summary, and a link needs
+        the reason, not a summary of the reason.
+
         Args:
             source_memory_id: Full UUID or short ID of source memory
             target_memory_id: Full UUID or short ID of target memory
-            link_type: Relationship type (supports, conflicts, supersedes, refines, precedes, contextualizes)
-            reasoning: Explanation for the link (min 5 chars)
-            bond: Optional 3-word relationship descriptor carried from extraction
-                (preserved on the link and surfaced when the memory is referenced)
+            bond: 1-5 word relationship phrase, target 3 (e.g. 'annoyance became comfort')
+            supersedes_target: True when source replaces an outdated target
 
         Returns:
             Link creation confirmation
-        """
-        allowed_types = VALID_RELATIONSHIP_TYPES - {"null"}  # null means no relationship
-        if link_type not in allowed_types:
-            raise ValueError(f"link_type must be one of {allowed_types}, got '{link_type}'")
 
-        if not reasoning or len(reasoning.strip()) < 5:
-            raise ValueError("Reasoning must be at least 5 characters")
-        reasoning = reasoning.strip()
-        bond = bond.strip() if bond else ""
+        Raises:
+            ValueError: If the bond is empty or too long, or an endpoint is missing
+        """
+        bond = " ".join((bond or "").split())
+        words = bond.split()
+        if not 1 <= len(words) <= 5 or len(bond) > 80:
+            raise ValueError(
+                f"bond must be a concise 1-5 word relationship phrase "
+                f"(target 3 words, e.g. 'annoyance became comfort'), "
+                f"got {len(words)} words ({bond!r}); tighten and retry."
+            )
 
         source = self._resolve_memory(source_memory_id)
         target = self._resolve_memory(target_memory_id)
@@ -687,27 +675,36 @@ class MemoryTool(Tool):
         if source.id == target.id:
             raise ValueError("Cannot link memory to itself")
 
-        # Create the typed link. The 3-word extraction bond is carried onto the
-        # link as extraction_bond so it survives and surfaces on reference.
         link = MemoryLink(
             source_id=source.id,
             target_id=target.id,
-            link_type=link_type,
-            reasoning=reasoning,
-            extraction_bond=bond,
+            bond=bond,
             created_at=utc_now()
         )
 
         self._memory_db.create_links([link])
 
-        self.logger.info(f"Created {link_type} link: {source.id} <-> {target.id}")
+        # Both ends were just used: one by being named, the other by being
+        # placed. A superseded target gets no uptake — it is being retired.
+        if supersedes_target:
+            self._memory_db.mark_superseded([target.id])
+            self._memory_db.record_uptake([source.id])
+        else:
+            self._memory_db.record_uptake([source.id, target.id])
+
+        self.logger.info(f"Created link {source.id} -> {target.id} ({bond})")
 
         return {
             "status": "linked",
             "source_memory_id": format_memory_id(str(source.id)),
             "target_memory_id": format_memory_id(str(target.id)),
-            "link_type": link_type,
-            "message": f"Created '{link_type}' link between {format_memory_id(str(source.id))} and {format_memory_id(str(target.id))}"
+            "bond": bond,
+            "superseded_target": bool(supersedes_target),
+            "message": (
+                f"Linked {format_memory_id(str(source.id))} -> "
+                f"{format_memory_id(str(target.id))} ({bond})"
+                + ("; target marked superseded" if supersedes_target else "")
+            )
         }
 
     def _annotate_memory(
@@ -915,8 +912,8 @@ class MemoryTool(Tool):
         Record that surfaced memories were referenced in the response.
 
         Resolves memory references (full UUID or short ID) to full UUIDs and
-        applies mention_count boost immediately. Called as a post-response
-        tool call instead of inline XML tags, which have low LLM compliance.
+        records uptake on them immediately. Called as a post-response tool call
+        instead of inline XML tags, which have low LLM compliance.
 
         Args:
             memory_ids: List of full UUIDs or mem_XXXXXXXX short IDs that were referenced
@@ -944,12 +941,12 @@ class MemoryTool(Tool):
             self.logger.warning(f"Touch: could not resolve IDs: {failed_ids}")
 
         if resolved_uuids:
-            self._memory_db.apply_mention_boost(resolved_uuids)
+            self._memory_db.record_uptake([UUID(uid) for uid in resolved_uuids])
 
         return {
             "status": "touched",
             "resolved_uuids": resolved_uuids,
-            "boosted_count": len(resolved_uuids),
+            "uptake_count": len(resolved_uuids),
             "failed_ids": failed_ids,
         }
 
@@ -958,39 +955,49 @@ class MemoryTool(Tool):
 # Curator-restricted memory tool schema
 # ============================================================================
 # The MemoryCuratorAgent operates on existing memories only: it may search the
-# graph, write typed links, annotate, touch, archive, and merge — but it must
-# NEVER create new memories (that would let it manufacture silt, defeating its
+# graph, write bonded links, annotate, archive, and merge — but it must NEVER
+# create new memories (that would let it manufacture silt, defeating its
 # purpose). This schema is the full MemoryTool.tool_schema surface with
-# create_memory removed from the operation enum and the descriptions scoped to
-# the curator's role. It is consumed by MemoryCuratorAgent.tool_schema_overrides
-# (see agents/base.py:_get_tool_schemas — an override replaces the entire
-# tool_schema dict handed to the LLM).
+# create_memory and touch removed from the operation enum and the descriptions
+# scoped to the curator's role. It is consumed by
+# MemoryCuratorAgent.tool_schema_overrides (see agents/base.py:_get_tool_schemas
+# — an override replaces the entire tool_schema dict handed to the LLM).
+# `touch` is withheld because the curator acts on memories it did not use in
+# conversation; recording uptake for its own attention would fabricate the
+# signal that uptake is meant to measure.
 
 _CURATOR_OPERATIONS = [
-    "search", "link_memories", "annotate_memory", "touch",
+    "search", "link_memories", "annotate_memory",
     "archive", "merge_memories",
 ]
 
 CURATOR_MEMORY_SCHEMA = copy.deepcopy(MemoryTool.tool_schema)
 CURATOR_MEMORY_SCHEMA["description"] = (
     "Memory curation tool for the MemoryCuratorAgent. Search the memory graph, "
-    "write typed relationship links, add provenance annotations, record use via "
-    "touch, archive low-value memories, or merge redundant memories into one. "
-    "Cannot create new memories — new memories arrive only via extraction at "
-    "segment collapse. Required arguments by operation: search needs query; "
-    "link_memories needs source_memory_id, target_memory_id, link_type, and "
-    "reasoning; annotate_memory needs memory_id and annotation; touch needs "
-    "memory_ids; archive needs memory_id; merge_memories needs memory_ids and "
-    "consolidated_text. A call missing its operation's required arguments is "
-    "rejected and must be retried with every field present."
+    "write bonded relationship links, add provenance annotations, archive "
+    "low-value memories, or merge redundant memories into one. Cannot create "
+    "new memories — new memories arrive only via extraction at segment "
+    "collapse. Required arguments by operation: search needs query; "
+    "link_memories needs source_memory_id, target_memory_id, and bond; "
+    "annotate_memory needs memory_id and annotation; archive needs memory_id; "
+    "merge_memories needs memory_ids and consolidated_text. A call missing its "
+    "operation's required arguments is rejected and must be retried with every "
+    "field present."
 )
 _CURATOR_OP_PROPS = CURATOR_MEMORY_SCHEMA["input_schema"]["properties"]
 _CURATOR_OP_PROPS["operation"]["enum"] = _CURATOR_OPERATIONS
+# The inherited property text names the operations this surface withholds; a
+# model reading it would try a call the enum rejects.
+_CURATOR_OP_PROPS["memory_ids"]["description"] = (
+    "List of memory identities: full UUIDs or mem_XXXXXXXX short IDs (short "
+    "works only when unambiguous). Required for 'merge_memories' (memories to "
+    "consolidate into one)"
+)
 _CURATOR_OP_PROPS["operation"]["description"] = (
     "Curator operation. 'search' finds memories by similarity/keyword/hub; "
-    "'link_memories' writes a directional typed relationship; 'annotate_memory' "
-    "adds a provenance note; 'touch' records that memories were used; 'archive' "
-    "soft-deletes a low-value/redundant/stale memory; 'merge_memories' consolidates "
-    "2+ redundant memories into one (sources archived, links transferred). "
-    "create_memory is intentionally unavailable."
+    "'link_memories' writes a directional relationship with a ~3-word bond; "
+    "'annotate_memory' adds a provenance note; 'archive' soft-deletes a "
+    "low-value/redundant/stale memory; 'merge_memories' consolidates 2+ "
+    "redundant memories into one (sources archived, links transferred). "
+    "create_memory and touch are intentionally unavailable."
 )

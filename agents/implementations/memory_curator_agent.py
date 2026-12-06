@@ -6,7 +6,8 @@ One class, two modes, selected per work item by `work_item.context['mode']`:
     merge / stand-alone) before the user's next conversation. Spawned at the
     collapse hook.
   - 'floor': a random sample of low-value memories not tended in a while;
-    triage each (archive / salvage). Dispatcher-driven on a use-day cadence.
+    walk each one's neighbourhood and either fold its knowledge into a living
+    memory or archive it. Dispatcher-driven on a use-day cadence.
 
 `get_agent_prompt` and `build_initial_message` raise ValueError on any other
 mode, which the base `run()` turns into a 'failed' exit -- a mis-keyed producer
@@ -24,10 +25,12 @@ memory_ids are FULL UUID strings, because `on_completion` stamps
 the short form, the one memory_tool's results speak; memory_tool refuses a
 short id that matches more than one memory and names each match's full UUID.
 
-This agent types every link it writes: deterministic discovery hands it
-typeless candidate hints and leaves the classification to the judgment here.
-It never creates memories -- `CURATOR_MEMORY_SCHEMA` excludes `create_memory`
--- so curation cannot manufacture silt.
+This agent authors every bond it writes: about three words saying why two
+memories belong together. Deterministic discovery hands it candidates with
+their texts; the words are the judgment here, and a link without a bond is not
+a link. It never creates memories -- `CURATOR_MEMORY_SCHEMA` excludes
+`create_memory` and `touch` -- so curation cannot manufacture silt, and the
+curator's own attention is not recorded as conversational uptake.
 
 `on_completion` stamps `last_tended_at` only on `status == 'success'`; that
 stamp is what the floor trigger samples against, so a failed run leaving
@@ -66,13 +69,23 @@ class CandidateRef(TypedDict):
 
     Deterministic discovery (LinkingService.find_candidate_hints +
     extraction-time related_memory_ids) produces these. The discovery code can
-    see that two memories touch; it cannot classify HOW they relate -- that is
-    the agent's job.
+    see that two memories touch; it cannot say HOW they relate -- those words
+    are the agent's job. `text` is carried inline so judging a candidate never
+    costs a search iteration.
     """
     memory_id: str               # SHORT id (mem_XXXXXXXX) — discovery-side pointer to an existing memory
+    text: str
     bond: str
     discovery_signal: str
     similarity: float | None
+
+
+class ExistingLink(TypedDict):
+    """One edge a floor memory already has, for the fold-or-archive judgment."""
+    memory_id: str               # SHORT id of the counterparty
+    bond: str
+    direction: str               # "outbound" | "inbound"
+    text: str
 
 
 class NewMemory(TypedDict):
@@ -94,6 +107,8 @@ class FloorMemory(TypedDict):
     memory_id: str               # FULL UUID string — on_completion's last_tended stamp; the model sees only its short form
     text: str
     importance_score: float
+    existing_links: list[ExistingLink]
+    candidate_hints: list[CandidateRef]
 
 
 class FloorContext(TypedDict):
@@ -165,10 +180,11 @@ class MemoryCuratorAgent(SidebarAgent):
             f"{segment_id} (integration mode).",
             "",
             "For each, candidate hints are pre-computed suggestions of existing "
-            "memories that might relate. Evaluate each hint, optionally use "
-            "memory_tool search to confirm or expand the neighborhood, then "
-            "decide: MERGE, LINK (with the exact link_type), or STAND ALONE. "
-            "Decide every memory, then call sidebar_tool complete_task.",
+            "memories that might relate; each shows the candidate's own text. "
+            "Evaluate each hint, optionally use memory_tool search to confirm or "
+            "expand the neighborhood, then decide: MERGE, LINK (with a ~3-word "
+            "bond), or STAND ALONE. Decide every memory, then call sidebar_tool "
+            "complete_task.",
             "",
             "Pass each memory's mem_XXXXXXXX id exactly as shown to "
             "memory_tool operations.",
@@ -187,12 +203,13 @@ class MemoryCuratorAgent(SidebarAgent):
             else:
                 lines.append("Candidate hints:")
                 for h in mem_hints:
-                    parts = [f"- {h['memory_id']} [{h['discovery_signal']}]"]
+                    header = [f"- {h['memory_id']} [{h['discovery_signal']}]"]
                     if h.get('similarity') is not None:
-                        parts.append(f"sim {h['similarity']:.2f}")
+                        header.append(f"(sim {h['similarity']:.2f})")
                     if h.get('bond'):
-                        parts.append(f"bond: \"{h['bond']}\"")
-                    lines.append(" — ".join(parts))
+                        header.append(f"[hint bond: \"{h['bond']}\"]")
+                    text = (h.get('text') or '').strip()
+                    lines.append(f"{' '.join(header)}: {text}" if text else " ".join(header))
             lines.append("")
 
         return "\n".join(lines).strip()
@@ -206,12 +223,24 @@ class MemoryCuratorAgent(SidebarAgent):
             f"{'memories' if len(memories) != 1 else 'memory'} sampled from the "
             "store (floor mode).",
             "",
-            "For each, use memory_tool search to verify against the store, then "
-            "decide: ARCHIVE (redundant / stale / trivial / wrong) or SALVAGE "
-            "(link to a genuinely related memory, or annotate with needed context). "
-            "This is the harsher mode — these already score low, so archive when "
-            "the evidence supports it. Decide every memory, then call sidebar_tool "
-            "complete_task.",
+            "Each one has decayed to the bottom of the store: nothing has "
+            "reached for it in a long time. The question is not whether it is "
+            "true — it is whether its knowledge still lives somewhere. For each, inspect the "
+            "neighbourhood shown (its existing links and nearby memories, with "
+            "texts), search if you need more, then decide:"
+            "\n  1. FOLD via memory_tool merge_memories — the knowledge genuinely "
+            "belongs inside a living memory and can be folded in without "
+            "distorting it. After folding, optionally author a fresh bond "
+            "(link_memories) to any neighbour whose relationship changed, or "
+            "leave those edges separate."
+            "\n  2. ARCHIVE via memory_tool archive — there is nowhere the "
+            "knowledge belongs without shoehorning it in, or the fact is "
+            "redundant, stale, trivial, or replaced. Archiving is a good "
+            "outcome for a memory that has sunk this far."
+            "\n  3. SALVAGE via memory_tool link_memories with a ~3-word bond — "
+            "rare: the memory is worth keeping on its own and merely lacked a "
+            "link to a living neighbourhood."
+            "\nDecide every memory, then call sidebar_tool complete_task.",
             "",
             "Pass each memory's mem_XXXXXXXX id exactly as shown to "
             "memory_tool operations.",
@@ -222,6 +251,29 @@ class MemoryCuratorAgent(SidebarAgent):
             score = mem.get('importance_score', 0.0)
             lines.append(f"## {_short(mem['memory_id'])} (score {score:.2f})")
             lines.append(mem['text'].strip())
+
+            existing = mem.get('existing_links') or []
+            if existing:
+                lines.append("Existing links:")
+                for link in existing:
+                    arrow = "\u2190" if link.get('direction') == 'inbound' else "\u2192"
+                    bond = link.get('bond') or ''
+                    label = f"{arrow} {bond}" if bond else arrow
+                    lines.append(
+                        f"  - {link['memory_id']} ({label}): {(link.get('text') or '').strip()}"
+                    )
+            else:
+                lines.append("Existing links: (none)")
+
+            candidates = mem.get('candidate_hints') or []
+            if candidates:
+                lines.append("Nearby memories:")
+                for h in candidates:
+                    header = [f"  - {h['memory_id']} [{h['discovery_signal']}]"]
+                    if h.get('similarity') is not None:
+                        header.append(f"(sim {h['similarity']:.2f})")
+                    text = (h.get('text') or '').strip()
+                    lines.append(f"{' '.join(header)}: {text}" if text else " ".join(header))
             lines.append("")
 
         return "\n".join(lines).strip()

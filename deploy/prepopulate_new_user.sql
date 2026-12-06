@@ -67,12 +67,15 @@ So, now that that''s out of the way: What do you want to chat about first? I can
 ORDER BY seq;
 
 -- Insert initial memories (embeddings will be generated on first access)
-INSERT INTO memories (user_id, text, importance_score)
+INSERT INTO memories (
+    user_id, text, importance_score,
+    activity_days_at_creation, activity_days_at_last_access
+)
 VALUES
-    (:'user_id'::uuid, 'The user''s name is ' || :'user_name' || '.', 0.9),
-    (:'user_id'::uuid, 'The user is in ' || :'user_timezone' || ' timezone.', 0.8),
-    (:'user_id'::uuid, 'The user''s current focus is: ' || :'current_focus', 0.8),
-    (:'user_id'::uuid, 'The user''s email address is ' || :'user_email' || '.', 0.7);
+    (:'user_id'::uuid, 'The user''s name is ' || :'user_name' || '.', 0.9, 0, 0),
+    (:'user_id'::uuid, 'The user is in ' || :'user_timezone' || ' timezone.', 0.8, 0, 0),
+    (:'user_id'::uuid, 'The user''s current focus is: ' || :'current_focus', 0.8, 0, 0),
+    (:'user_id'::uuid, 'The user''s email address is ' || :'user_email' || '.', 0.7, 0, 0);
 
 COMMIT;
 
