@@ -69,7 +69,8 @@ def _print_config_debug(store: EndpointStore) -> None:
             f"endpoint: {name}\n"
             f"  base_url: {config.base_url}\n"
             f"  history_fetch: {config.history_fetch}\n"
-            f"  include_thinking: {config.include_thinking}"
+            f"  include_thinking: {config.include_thinking}\n"
+            f"  gate_cookie: {'set' if config.gate_cookie else 'absent'}"
         )
     print(f"active: {store.active_name() or '(none)'}")
 
@@ -145,6 +146,13 @@ def main(argv: list[str] | None = None) -> int:
         help="With --login --base-url: name for the new endpoint (default: 'default').",
     )
     parser.add_argument(
+        "--gate-cookie",
+        default=None,
+        help="With --login: the remote gate's derived cookie value (sent as Cookie mira_gate=…), "
+        "for endpoints whose server is bound beyond loopback with the gate on. "
+        "Stored on the endpoint and sent on every request afterwards.",
+    )
+    parser.add_argument(
         "--config-debug",
         action="store_true",
         help="Print the resolved store path and per-endpoint config (never api_key), then exit.",
@@ -164,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         from .login import run_login
 
-        rc = run_login(store, args.endpoint, args.base_url, args.save_as)
+        rc = run_login(store, args.endpoint, args.base_url, args.save_as, args.gate_cookie)
         if rc != 0 or not args.chat:
             return rc
         return run_app(store)

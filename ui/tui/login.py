@@ -99,11 +99,11 @@ def _request(client: httpx.Client, method: str, url: str, step: str, **kwargs: o
         raise LoginError(f"{step}: {error}") from error
 
 
-def _local_session_token(client: httpx.Client, base_url: str) -> str | None:
+def _local_session_token(client: httpx.Client, base_url: str, gate_cookies: dict[str, str]) -> str | None:
     """Single-mode: 303 + Set-Cookie session=<token>. None on 404 (multi-mode)."""
     response = _request(
         client, "GET", base_url + _LOCAL_SESSION_PATH, "local/session probe",
-        follow_redirects=False,
+        follow_redirects=False, cookies=gate_cookies,
     )
     if response.status_code == 404:
         return None
@@ -118,7 +118,7 @@ def _local_session_token(client: httpx.Client, base_url: str) -> str | None:
     return token
 
 
-def _magic_link_session_token(client: httpx.Client, base_url: str) -> str:
+def _magic_link_session_token(client: httpx.Client, base_url: str, gate_cookies: dict[str, str]) -> str:
     """Multi-mode: email magic-link → emailed token → session token."""
     print("multi-mode: passwordless magic-link flow — check your email", flush=True)
     email = input("email: ").strip()
@@ -126,17 +126,17 @@ def _magic_link_session_token(client: httpx.Client, base_url: str) -> str:
         raise LoginError("magic-link: an email address is required")
     response = _request(
         client, "POST", base_url + _MAGIC_LINK_PATH, "magic-link",
-        json=magic_link_payload(email),
+        json=magic_link_payload(email), cookies=gate_cookies,
     )
     _envelope(response, "magic-link")  # 200 regardless of registration; validate shape only
 
-    session_token = _verify_emailed_token(client, base_url)
+    session_token = _verify_emailed_token(client, base_url, gate_cookies)
     if not session_token:
         raise LoginError("magic-link: verification failed")
     return session_token
 
 
-def _verify_emailed_token(client: httpx.Client, base_url: str) -> str | None:
+def _verify_emailed_token(client: httpx.Client, base_url: str, gate_cookies: dict[str, str]) -> str | None:
     """Prompt for the emailed token; one re-prompt on expired/invalid, then fail."""
     for attempt in (1, 2):
         token = input("paste the token from your magic-link email: ").strip()
@@ -147,7 +147,7 @@ def _verify_emailed_token(client: httpx.Client, base_url: str) -> str | None:
             continue
         response = _request(
             client, "POST", base_url + _VERIFY_PATH, "verify",
-            json=verify_payload(token),
+            json=verify_payload(token), cookies=gate_cookies,
         )
         if response.status_code == 200:
             return _envelope(response, "verify").get("session_token")
@@ -166,17 +166,23 @@ def _is_json(response: httpx.Response) -> bool:
     return "json" in response.headers.get("content-type", "")
 
 
-def mint_api_token(base_url: str, token_name: str = _TOKEN_NAME) -> str:
+def mint_api_token(base_url: str, token_name: str = _TOKEN_NAME, gate_cookie: str | None = None) -> str:
     """Run the full bootstrap chain and return the raw API token.
+
+    ``gate_cookie`` is the remote gate's derived cookie value for endpoints
+    whose server is bound beyond loopback with the gate on (endpoint store's
+    ``gate_cookie`` field); every request in the chain carries it, and the
+    session cookie rides in the same dict so one Cookie header is built.
 
     The caller owns secrecy: store it (0600) and never print it — the only
     sanctioned print is the can't-store last resort in ``run_login``.
     """
     base_url = base_url.rstrip("/")
+    gate_cookies = {"mira_gate": gate_cookie} if gate_cookie else {}
     with httpx.Client(timeout=_TIMEOUT) as client:
-        session_token = _local_session_token(client, base_url)
+        session_token = _local_session_token(client, base_url, gate_cookies)
         if session_token is None:
-            session_token = _magic_link_session_token(client, base_url)
+            session_token = _magic_link_session_token(client, base_url, gate_cookies)
         else:
             print("single-mode: auto-provisioning local session…", flush=True)
 
@@ -184,7 +190,7 @@ def mint_api_token(base_url: str, token_name: str = _TOKEN_NAME) -> str:
         cookies = {"session": session_token}
         response = _request(
             client, "POST", base_url + _CSRF_PATH, "csrf",
-            headers=headers, cookies=cookies,
+            headers=headers, cookies={**gate_cookies, **cookies},
         )
         data = _envelope(response, "csrf")
         csrf_token = data.get("csrf_token")
@@ -196,7 +202,7 @@ def mint_api_token(base_url: str, token_name: str = _TOKEN_NAME) -> str:
             response = _request(
                 client, "POST", base_url + _API_TOKENS_PATH, "api-tokens",
                 headers={**headers, **csrf_headers(csrf_token)},
-                cookies=cookies,
+                cookies={**gate_cookies, **cookies},
                 json=api_token_payload(name),
             )
             if response.status_code == 201:
@@ -218,6 +224,7 @@ def run_login(
     endpoint: str | None,
     base_url: str | None,
     save_as: str | None,
+    gate_cookie: str | None = None,
 ) -> int:
     """Pre-run bootstrap command: mint, store, print a summary, return rc.
 
@@ -226,6 +233,10 @@ def run_login(
     - ``--base-url URL [--save-as NAME]``: mint and save as a new endpoint
       (default name ``default``), set it active, print the next step.
     - bare: target the store's ACTIVE endpoint (fail loud if none).
+
+    ``gate_cookie`` (``--gate-cookie``) overrides the stored value for the
+    mint and is what gets stored; without it a stored endpoint's existing
+    ``gate_cookie`` carries forward so a re-mint never drops it.
     """
     if endpoint is not None and base_url is not None:
         print("fatal: --endpoint and --base-url are mutually exclusive", flush=True)
@@ -234,6 +245,8 @@ def run_login(
     if base_url is not None:
         target_url = base_url
         name = save_as or "default"
+        # --base-url mints a genuinely new target; nothing is stored yet.
+        stored_gate_cookie = None
     else:
         if endpoint is not None:
             name = endpoint
@@ -244,6 +257,7 @@ def run_login(
                 print(f"fatal: {error.args[0]}", flush=True)
                 return 1
             target_url = existing.base_url
+            stored_gate_cookie = existing.gate_cookie
         else:
             active = store.active_config()
             if active is None:
@@ -255,12 +269,14 @@ def run_login(
                 return 1
             name = store.active_name() or ""
             target_url = active.base_url
+            stored_gate_cookie = active.gate_cookie
         if not target_url:
             print(f"fatal: endpoint {name!r} has no base_url configured", flush=True)
             return 1
+    effective_gate_cookie = gate_cookie if gate_cookie is not None else stored_gate_cookie
 
     try:
-        token = mint_api_token(target_url)
+        token = mint_api_token(target_url, gate_cookie=effective_gate_cookie)
     except LoginError as error:
         print(f"fatal: {error}", flush=True)
         return 1
@@ -278,6 +294,7 @@ def run_login(
             api_key=token,
             history_fetch=prior.history_fetch,
             include_thinking=prior.include_thinking,
+            gate_cookie=effective_gate_cookie,
         )
     else:
         # The resolved target name may already exist in the store: bare
@@ -291,6 +308,7 @@ def run_login(
             api_key=token,
             history_fetch=prior.history_fetch if prior is not None else "session_plus_summary",
             include_thinking=prior.include_thinking if prior is not None else True,
+            gate_cookie=effective_gate_cookie,
         )
     try:
         store.upsert(name, new_config)

@@ -232,6 +232,18 @@ class MiraClient:
     def connected(self) -> bool:
         return self._conn is not None and not self._closing
 
+    def _auth_headers(self) -> dict[str, str]:
+        """Auth headers for every outgoing request, WS handshake included.
+
+        The gate cookie rides on every request whenever the endpoint carries
+        one: loopback servers skip the gate entirely and ignore the cookie,
+        so "send when set" is one rule instead of a URL-parsing second one.
+        """
+        headers = {"Authorization": f"Bearer {self._config.api_key}"}
+        if self._config.gate_cookie:
+            headers["Cookie"] = f"mira_gate={self._config.gate_cookie}"
+        return headers
+
     async def connect(self) -> None:
         """Open the socket, authenticate, and surface the outcome.
 
@@ -251,7 +263,8 @@ class MiraClient:
         try:
             conn = await asyncio.wait_for(
                 websockets.connect(
-                    ws_url, open_timeout=WS_OPEN_TIMEOUT, max_size=MAX_FRAME_BYTES
+                    ws_url, open_timeout=WS_OPEN_TIMEOUT, max_size=MAX_FRAME_BYTES,
+                    additional_headers=self._auth_headers(),
                 ),
                 timeout=WS_OPEN_TIMEOUT + 5.0,
             )
@@ -458,9 +471,7 @@ class MiraClient:
         url = self._config.base_url.rstrip("/") + "/v1/api/update_status"
         try:
             async with httpx.AsyncClient(timeout=UPDATE_STATUS_TIMEOUT) as http:
-                response = await http.get(
-                    url, headers={"Authorization": f"Bearer {self._config.api_key}"}
-                )
+                response = await http.get(url, headers=self._auth_headers())
         except httpx.HTTPError:
             return None
         if response.status_code // 100 != 2:
@@ -491,7 +502,7 @@ class MiraClient:
                 response = await http.post(
                     url,
                     json={"domain": domain, "action": action, "data": data},
-                    headers={"Authorization": f"Bearer {self._config.api_key}"},
+                    headers=self._auth_headers(),
                 )
         except httpx.HTTPError as error:
             raise ClientError(
@@ -744,7 +755,7 @@ class MiraClient:
                 response = await http.get(
                     url,
                     params=params,
-                    headers={"Authorization": f"Bearer {self._config.api_key}"},
+                    headers=self._auth_headers(),
                 )
         except httpx.HTTPError as error:
             raise ClientError(

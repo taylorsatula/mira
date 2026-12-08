@@ -29,6 +29,11 @@ class EndpointConfig:
     api_key: str
     history_fetch: str = "session_plus_summary"  # one of HISTORY_FETCH_MODES
     include_thinking: bool = True
+    # The remote-access gate's derived cookie value (auth/remote_gate.py owns
+    # the wire shape: Cookie mira_gate=<HMAC of the server's Vault token>).
+    # Required for endpoints whose server is bound beyond loopback with the
+    # gate on; loopback servers ignore it, so it is sent whenever present.
+    gate_cookie: str | None = None
 
 
 def _validate_history_fetch(mode: str) -> None:
@@ -84,6 +89,7 @@ class EndpointStore:
                 ("base_url", str),
                 ("api_key", str),
                 ("include_thinking", bool),
+                ("gate_cookie", str),
             ):
                 if field in fields and not isinstance(fields[field], expected_type):
                     raise ValueError(
@@ -96,6 +102,7 @@ class EndpointStore:
                     api_key=fields["api_key"],
                     history_fetch=fields.get("history_fetch", "session_plus_summary"),
                     include_thinking=fields.get("include_thinking", True),
+                    gate_cookie=fields.get("gate_cookie"),
                 )
             except KeyError as error:
                 raise ValueError(
@@ -120,6 +127,10 @@ class EndpointStore:
                     "api_key": cfg.api_key,
                     "history_fetch": cfg.history_fetch,
                     "include_thinking": cfg.include_thinking,
+                    # Written only when set: loopback endpoints carry no gate
+                    # secret, and a null key on every store write would read
+                    # as a field that once existed and was cleared.
+                    **({"gate_cookie": cfg.gate_cookie} if cfg.gate_cookie else {}),
                 }
                 for name, cfg in self._endpoints.items()
             },
