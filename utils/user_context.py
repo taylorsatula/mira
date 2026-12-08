@@ -1,7 +1,7 @@
 """
 The ``user_id`` contextvar family: identity, segment id, request cancellation,
-user preferences and their cache, the five fixed model routes, and the
-cumulative-activity-days cache.
+the audio-screen sink, user preferences and their cache, the five fixed model
+routes, and the cumulative-activity-days cache.
 
 Identity lives in one contextvar, set once at the API boundary; every
 user-scoped component reads it from here rather than taking a ``user_id``
@@ -114,6 +114,29 @@ def check_cancelled() -> None:
     if evt is not None and evt.is_set():
         from clients.llm.events import GenerationCancelled
         raise GenerationCancelled()
+
+
+# Turn-scoped sink for display_audioscreen_tool: the HTTP chat boundary sets a
+# list on audio turns and None on text turns; the tool appends and the response
+# drains it. Presence is the audio-turn gate — WS turns and sidebar agents never
+# set it, so the tool refuses there. The list travels by reference through
+# tool_loop's copy_context(), so appends from parallel tool threads reach the
+# request thread. Set on EVERY HTTP turn (None for text): a reused Starlette
+# worker thread must never carry a stale sink into a text turn.
+_audio_screen_sink: contextvars.ContextVar[Optional[list[str]]] = contextvars.ContextVar(
+    'audio_screen_sink',
+    default=None
+)
+
+
+def set_audio_screen_sink(sink: Optional[list[str]]) -> None:
+    """Set the audio-screen sink for the current turn (None = not an audio turn)."""
+    _audio_screen_sink.set(sink)
+
+
+def get_audio_screen_sink() -> Optional[list[str]]:
+    """The current turn's audio-screen sink, or None when the turn is not audio."""
+    return _audio_screen_sink.get()
 
 
 def set_current_user_id(user_id: str) -> None:

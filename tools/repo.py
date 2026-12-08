@@ -167,6 +167,10 @@ ESSENTIAL_TOOLS = [
     # invokeother-loaded optional (the catalog would otherwise name a tool the
     # model cannot see, and turn-end ephemeral cleanup would evict it).
     "invoke_skill_tool",
+    # Watch audio screen: always advertised so the tools array stays a
+    # byte-stable prompt-cache prefix across audio/text switches; per-turn
+    # callability is gated by the audio-screen sink, not by visibility.
+    "display_audioscreen_tool",
 ]
 
 # Reserved per-user key for enablement performed before any user context exists

@@ -29,7 +29,7 @@ from typing import Any
 
 from cns.core.message import ContentBlock
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field, model_validator
 
 from auth.api import get_current_user
@@ -39,10 +39,11 @@ from utils.distributed_lock import UserRequestLock
 
 from utils.document_processing import process_document, ProcessedDocument, SUPPORTED_DOCUMENT_FORMATS, MAX_DOCUMENT_SIZE_MB
 from utils.image_compression import compress_image, CompressedImage
+from cns.api import voice as voice_api
 from utils.self_restart import enter_turn, exit_turn, trigger_restart_if_pending
 from utils.text_sanitizer import sanitize_message_content
 from utils.timezone_utils import utc_now, format_utc_iso
-from utils.user_context import set_cancel_event, signal_cancel
+from utils.user_context import set_audio_screen_sink, set_cancel_event, signal_cancel
 
 from .base import PropagatingHandler, ServiceUnavailableError, SuccessResponse, ValidationError, create_success_response
 from cns.services.orchestrator import get_orchestrator, MAX_LOCAL_TOOL_CALLS_PER_TURN
@@ -108,7 +109,9 @@ def cancel_in_flight_turns() -> int:
 
 class ChatRequest(BaseModel):
     """Chat request payload."""
-    message: str = Field(..., description="User message text")
+    message: str | None = Field(None, description="User message text")
+    audio: str | None = Field(None, description="Optional recorded speech as base64 (no data: prefix); transcribed server-side before the turn")
+    audio_type: str | None = Field(None, description="Audio container as a bare token ('m4a') or MIME type ('audio/webm'); required when audio is provided")
     image: str | None = Field(None, description="Optional image as base64 string (no data: prefix)")
     image_type: str | None = Field(None, description="MIME type for image (e.g., image/jpeg)")
     document: str | None = Field(None, description="Optional document as base64 string")
@@ -122,7 +125,18 @@ class ChatRequest(BaseModel):
         contract MessageFrame enforces on the WS transport
         (websocket_chat.py:MessageFrame.validate_attachment_pairs); keep the
         wording identical in both. Before this validator, the HTTP endpoint
-        silently dropped the document when both arrived."""
+        silently dropped the document when both arrived. Audio is its own
+        input shape: it replaces the message text and carries no attachment.
+        """
+        if self.audio is not None:
+            if self.message is not None:
+                raise ValueError("one request may carry audio or message text, not both")
+            if not self.audio_type:
+                raise ValueError("audio_type is required when audio is provided")
+            if self.image is not None or self.document is not None:
+                raise ValueError("an audio request may not carry an image or a document")
+        elif self.message is None:
+            raise ValueError("one of message or audio is required")
         if self.image is not None and self.document is not None:
             raise ValueError("one message may contain an image or a document, not both")
         return self
@@ -135,7 +149,9 @@ class ChatEndpoint(PropagatingHandler):
         self,
         *,
         user_id: str,
-        message: str,
+        message: str | None,
+        audio: str | None = None,
+        audio_type: str | None = None,
         image: str | None,
         image_type: str | None,
         document: str | None,
@@ -148,11 +164,30 @@ class ChatEndpoint(PropagatingHandler):
         from utils.user_context import set_current_user_id
         set_current_user_id(user_id)
 
-        msg = (message or "").strip()
-        if not msg:
-            raise ValidationError("Message cannot be empty")
+        # Voice turns carry a screen sink: display_audioscreen_tool appends here
+        # and the response drains it below. Set on every turn (None for text) so
+        # a reused worker thread never carries a stale sink into a text turn.
+        screen_sink: list[str] | None = [] if audio is not None else None
+        set_audio_screen_sink(screen_sink)
+
+        if audio is not None:
+            # STT runs before the turn lock: transcription is minutes-scale-free
+            # CPU work and must not extend the lock's held window.
+            msg = voice_api.transcribe_audio_clip(audio, audio_type)
+            if not msg:
+                raise ValidationError("No speech detected in the audio — hold the button a little longer and try again")
+        else:
+            msg = (message or "").strip()
+            if not msg:
+                raise ValidationError("Message cannot be empty")
 
         msg = sanitize_message_content(msg)
+
+        if audio is not None:
+            # A voice-originated turn: the reply is heard, not read, so the model
+            # is told to keep it short. The tag survives sanitizing (which strips
+            # null bytes only) and persists with the message like any user text.
+            msg = f"<mira:sent_via_audio>{msg}</mira:sent_via_audio>"
 
         # One active request per user; the oversized rejection persists a message, so it is ordered like a real turn.
         lock_token = _user_request_lock.acquire(user_id)
@@ -358,6 +393,13 @@ class ChatEndpoint(PropagatingHandler):
                     "processing_time_ms": processing_time_ms,
                 },
             }
+            if screen_sink:
+                # Last display wins: the screen is one current state, not a log.
+                data["screen"] = screen_sink[-1]
+            if audio is not None and response_text.strip():
+                # TTS runs after the commit: a synthesis failure loses the audio,
+                # never the turn — the message and reply are already durable.
+                data["audio"] = voice_api.synthesize_reply(response_text)
             if include_thinking and metadata.get("thinking"):
                 data["thinking"] = metadata["thinking"]
             if cost_summary is not None:
@@ -381,6 +423,7 @@ class ChatEndpoint(PropagatingHandler):
 @router.post("/chat")
 def chat_endpoint(
     request: ChatRequest,
+    http_request: Request,
     current_user: SessionData | APITokenContext = Depends(get_current_user)
 ):
     """Send a message and receive assistant response as JSON.
@@ -390,10 +433,24 @@ def chat_endpoint(
     Handler errors propagate to main.py's global exception handlers, which
     assign the HTTP status and build the standard error body.
     """
+    # The watch marks voice input with X-Content-Type: audio/mp4 (header names
+    # are case-insensitive; Starlette lowercases). The body's audio field is
+    # what actually routes the turn — a client may omit the header (the
+    # /voicemode page does) — but when both speak, they must agree.
+    declared_type = http_request.headers.get("x-content-type", "").strip().lower()
+    if declared_type.startswith("audio/") and request.audio is None:
+        raise ValidationError("X-Content-Type declares audio but the request carries no audio field")
+    if request.audio is not None and declared_type and not declared_type.startswith("audio/"):
+        raise ValidationError(
+            f"request carries an audio field but X-Content-Type is {declared_type!r}, not an audio/* type"
+        )
+
     handler = ChatEndpoint()
     response = handler.handle_request(
         user_id=current_user.user_id,
         message=request.message,
+        audio=request.audio,
+        audio_type=request.audio_type,
         image=request.image,
         image_type=request.image_type,
         document=request.document,

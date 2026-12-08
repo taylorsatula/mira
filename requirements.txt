@@ -72,6 +72,17 @@ pytest-asyncio==1.4.0
 #openpyxl        # document_processing.py falls back to stdlib zipfile/ElementTree without it
 #playwright      # playwright_service.py maps ImportError to "playwright_unavailable"; the
                  # chromium browser is gated separately by CONFIG_INSTALL_PLAYWRIGHT (deploy)
+#
+# Voice mode (audio-carrying POST /v1/api/chat, watch client + /voicemode page) —
+# faster-whisper STT and Kokoro TTS, lazily loaded on first use; without them the
+# audio path answers 503 naming the install command, and text chat is unaffected.
+# Verified working on Python 3.15 / macOS arm64 with these exact constraints:
+#   pip install av==18.1.1                      # av 19 dropped the metadata_errors kwarg faster-whisper passes
+#   pip install --no-deps faster-whisper==1.2.1 ctranslate2 tqdm   # onnxruntime (VAD-only, lazily imported) has no 3.15 wheel
+#   pip install --ignore-requires-python torch transformers spacy loguru addict regex espeakng-loader num2words phonemizer-fork
+#   pip install --ignore-requires-python --no-deps misaki==0.9.4 kokoro==0.9.4   # their metadata pins python<3.13; 3.15 runs clean in live probes
+# Skip spacy-curated-transformers: misaki never imports it, and its thinc<9.2 pin drags
+# the resolver onto a source-only spacy.
 
 # Lattice federation - enables cross-server pager messaging (mira:user@<identifier>).
 # ImportError-guarded: MIRA runs fine without it (federation simply disabled).
