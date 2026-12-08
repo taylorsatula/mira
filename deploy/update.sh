@@ -962,16 +962,30 @@ if [ -f "${APP_DIR}/config/config.py" ] && [ -f "${TREE}/config/config.py" ]; th
         # (operator-chosen binds carry forward); say so, since other devices lose direct access.
         # Without a baseline the merge cannot tell the old default from a choice, so a
         # bind-all host is kept and the operator is told how to move it.
-        BIND_NOTICE="$("${OLD_VENV}/bin/python3" - "$OPERATOR_CONFIG" "$MERGED_CONFIG" "${TREE}/deploy/lib" "$CONFIG_BASELINE" <<'PY'
+        BIND_NOTICE="$("${OLD_VENV}/bin/python3" - "$OPERATOR_CONFIG" "$MERGED_CONFIG" "${TREE}/deploy/lib" "$CONFIG_BASELINE" "$ENV_FILE" <<'PY'
 import os, sys
 sys.path.insert(0, sys.argv[3])
 from config_reconcile import extract_defaults
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 def host(path):
     return extract_defaults(open(path, encoding="utf-8").read()).get(("ApiServerConfig", "host"), (None, None))[1]
+def env_host(path):
+    # MIRA_HOST in systemone.env overrides config.py at boot (config_manager.py
+    # API_SERVER_STRING_ENVIRONMENT_FIELDS); the bind the operator actually gets
+    # is this value when set, so a "moved" claim that ignores it can be false.
+    if not os.path.exists(path):
+        return None
+    for line in open(path, encoding="utf-8"):
+        line = line.strip()
+        if line.startswith("MIRA_HOST="):
+            # chr(34)/chr(39): a literal quote pair here breaks bash 3.2, which
+            # re-parses heredoc bodies inside $( ) when they contain backslash-quotes
+            return line.split("=", 1)[1].strip().strip(chr(34) + chr(39))
+    return None
 ours, merged = host(sys.argv[1]), host(sys.argv[2])
+env = env_host(sys.argv[5])
 if ours not in LOOPBACK and merged in LOOPBACK:
-    print("moved")
+    print("moved-env-override" if env not in LOOPBACK and env is not None else "moved")
 elif merged not in LOOPBACK and not os.path.exists(sys.argv[4]):
     print("kept-without-baseline")
 PY
@@ -1089,9 +1103,14 @@ if [ "${NIGHTLY:-0}" = "1" ]; then
 fi
 
 print_success "MIRA updated: ${CUR_VERSION} → ${NEW_VERSION}"
-if [ "$BIND_NOTICE" = "moved" ]; then
-    print_warning "MIRA now listens only on this machine (127.0.0.1:1993): other devices can no longer open it directly."
-    print_info "To reach MIRA from a phone or another computer: enable the remote gate, restart MIRA, then serve it over Tailscale — ${APP_DIR}/docs/REMOTE_GATE.md has the steps. Gate first: tailscale serve without it gives every device on the tailnet a session."
+if [ "$BIND_NOTICE" = "moved" ] || [ "$BIND_NOTICE" = "moved-env-override" ]; then
+    if [ "$BIND_NOTICE" = "moved-env-override" ]; then
+        print_warning "MIRA's config default moved to this machine (127.0.0.1), but MIRA_HOST in ${ENV_FILE} still overrides it at boot, so other devices on your network can still open MIRA directly."
+        print_info "To actually confine MIRA to this machine: set MIRA_HOST=\"127.0.0.1\" (or remove the line) in ${ENV_FILE} and restart MIRA. To reach it from other devices safely afterwards, follow ${APP_DIR}/docs/REMOTE_GATE.md (remote gate first, then Tailscale)."
+    else
+        print_warning "MIRA now listens only on this machine (127.0.0.1:1993): other devices can no longer open it directly."
+        print_info "To reach MIRA from a phone or another computer: enable the remote gate, restart MIRA, then serve it over Tailscale — ${APP_DIR}/docs/REMOTE_GATE.md has the steps. Gate first: tailscale serve without it gives every device on the tailnet a session."
+    fi
 elif [ "$BIND_NOTICE" = "kept-without-baseline" ]; then
     print_warning "MIRA still listens on every network interface: this install had no record of the earlier release's settings, so the update could not tell whether that was your choice. New installs listen only on this machine."
     print_info "Unless you chose this on purpose, set host to \"127.0.0.1\" in ApiServerConfig in ${APP_DIR}/config/config.py and restart MIRA. To reach it from other devices afterwards, follow ${APP_DIR}/docs/REMOTE_GATE.md (remote gate first, then Tailscale)."
