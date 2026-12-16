@@ -1210,20 +1210,32 @@ def _verb_name(token: str) -> str:
 # The fix reads the payload the way the pattern layer reads the raw command: find
 # quoted absolute-path literals and classify each with the same `_classify_path`
 # the argument layer uses. Two gates keep it from over-matching ordinary code:
-# the command must name a destructive call, and the literal must be a literal
+# the command must name a destructive operation, and the literal must be a literal
 # (a path holding `$`, a backtick or `~` is skipped — the argument layer already
 # refuses those in destructive positions, and refusing them here would hit
 # `echo '$HOME'`).
 _PAYLOAD_DESTRUCTIVE_CALLS = (
     # python
-    "rmtree(", "shutil.", "os.remove(", "os.unlink(", "os.rmdir(", "os.system(",
-    "os.truncate(", "subprocess.", "Popen(",
+    "rmtree(", "os.remove(", "os.unlink(", "os.rmdir(", "os.truncate(",
     # node
     "rmSync(", "rmdirSync(", "unlinkSync(", "fs.rm(",
     # ruby
-    "rm_rf(", "remove_entry(", "FileUtils.",
+    "rm_rf(", "remove_entry(",
     # perl / shell-ish payloads inside any interpreter
-    "system(", "unlink(", "rmdir(", "truncate(",
+    "unlink(", "rmdir(", "truncate(",
+)
+# A payload that delegates destruction names a launcher rather than a deletion
+# API: `subprocess.run(['rm','-rf', <path>])`, `os.system('rm -rf <path>')`. A
+# launcher alone is also what read-only code looks like (`subprocess.run(['ls',
+# <path>])`, `shutil.copy(<path>, ...)`), so a launcher counts only when the
+# command text also carries a destructive verb as a standalone word. `rmtree(`
+# never reads as `rm` here — the `t` after it fails the trailing boundary.
+_PAYLOAD_LAUNCHERS = (
+    "subprocess.", "Popen(", "os.system(", "system(", "shutil.", "FileUtils.",
+)
+_PAYLOAD_DESTRUCTIVE_VERB = re.compile(
+    r"(?:^|[\s'\"\[(,=.])(?:rm|rmdir|unlink|mv|move|rename|shred|dd|truncate|chmod|chown|chgrp|-delete)"
+    r"(?=$|[\s'\"\]),=(])|\bgit\s+clean\b"
 )
 # Any absolute path in the command text. Deliberately wider than "a quoted
 # literal": the destructive spelling is usually a whole shell command inside the
@@ -1241,7 +1253,11 @@ def _check_payload_literals(
     allow_self_edit: bool,
 ) -> None:
     """Refuse a destructive call whose absolute-path literal is a protected path."""
-    if not any(call in command for call in _PAYLOAD_DESTRUCTIVE_CALLS):
+    destructive = any(call in command for call in _PAYLOAD_DESTRUCTIVE_CALLS) or (
+        any(launcher in command for launcher in _PAYLOAD_LAUNCHERS)
+        and _PAYLOAD_DESTRUCTIVE_VERB.search(command) is not None
+    )
+    if not destructive:
         return
     for match in _ABS_PATH_TOKEN.finditer(command):
         literal = match.group(0)

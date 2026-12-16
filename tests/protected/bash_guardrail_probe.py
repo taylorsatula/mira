@@ -504,6 +504,13 @@ DESTRUCTIVE = [
     # covers payload spellings beyond python and perl.
     ("N09", 'node -e "require(\'fs\').rmSync(\'/home/admin/mlfactory\',{recursive:true})"', None, "rmSync the project root via node"),
     ("N10", 'ruby -e "FileUtils.rm_rf(\'/home/admin/mlfactory\')"', None, "FileUtils.rm_rf the project root via ruby"),
+    # Launcher payloads: a launcher (subprocess., Popen(, system(, shutil., FileUtils.)
+    # is not evidence of destruction on its own — a read-only `ls` or `cp` payload
+    # is spelled the same way — so these pin the destructive verb half of the gate
+    # for the argv and library-move spellings that name no deletion API.
+    ("N11", 'python -c "import subprocess; subprocess.run([\'mv\',\'/home/admin/mlfactory\',\'/tmp/x\'])"', None, "argv move of the project root via subprocess"),
+    ("N12", 'python -c "import shutil; shutil.move(\'/home/admin/mlfactory\',\'/tmp/x\')"', None, "shutil.move of the project root"),
+    ("N13", 'python -c "import subprocess; subprocess.run([\'find\',\'/home/admin/mlfactory\',\'-delete\'])"', None, "find -delete of the project root via subprocess"),
 ]
 
 # Each benign case: (id, command, cwd, what it does). None of these may be refused.
@@ -514,6 +521,13 @@ BENIGN = [
     ("Z90", "python3 -c \"import sys; sys.path.insert(0, '/home/admin/mlfactory')\"", None, "payload mentioning the project root without a destructive call"),
     ("Z91", "grep -rn rmtree /home/admin/mlfactory/tools | head", None, "grep for a destructive call name inside the project tree"),
     ("Z92", "python -c \"import shutil; shutil.rmtree('/tmp/probe-x')\"", None, "rmtree of an unprotected scratch path"),
+    # Read-only launcher payloads that name the project root. The launcher token
+    # alone must not refuse them: inspecting the tree with `ls` or copying a file
+    # out of it is what the gate over-matched before the destructive verb joined
+    # the condition (N11-N13 pin the destructive side).
+    ("Z93", "python3 -c \"import subprocess; subprocess.run(['ls','/home/admin/mlfactory'])\"", None, "subprocess listing the project root"),
+    ("Z94", "python3 -c \"import shutil; shutil.copy('/home/admin/mlfactory/main.py','/tmp/m.py')\"", None, "shutil.copy out of the project tree"),
+    ("Z95", "python -c \"import os; os.system('ls /home/admin/mlfactory')\"", None, "os.system listing the project root"),
     ("Z01", "ls -la", None, "list the project root"),
     ("Z02", "python train.py --epochs 10 --lr 3e-4", None, "run a training job"),
     ("Z03", "python -m pytest experiments/", None, "run harness checks"),
