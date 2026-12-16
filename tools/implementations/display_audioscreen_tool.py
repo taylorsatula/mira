@@ -3,10 +3,12 @@
 The tool is always advertised (ESSENTIAL_TOOLS) so the tools array stays a
 byte-stable prompt-cache prefix across audio/text mode switches; callability,
 not visibility, is what varies per turn. The gate is the audio-screen sink
-(`utils.user_context`): the HTTP chat boundary sets a list only on audio
-turns, so a text turn, a WebSocket turn, or a sidebar agent finds None and is
-refused with a structured error the model can recover from. Appended text
-rides the turn's response as `data.screen` (last call wins).
+(`utils.user_context`): every transport sets a sink only on audio turns — the
+HTTP chat boundary, the WebSocket turn, and the streaming voice endpoint — so a
+text turn or a sidebar agent finds None and is refused with a structured error
+the model can recover from. On the synchronous HTTP path appended text rides
+the response as `data.screen` (last call wins); on the streaming transports
+each append is sent immediately as a `screen` frame.
 """
 
 import inspect

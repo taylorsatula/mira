@@ -43,6 +43,7 @@ import concurrent.futures
 import contextvars
 import json
 import logging
+import re
 import threading
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
@@ -89,11 +90,14 @@ from utils.timezone_utils import utc_now
 from utils.user_context import (
     CancelReason,
     clear_user_context,
+    set_audio_screen_sink,
     set_cancel_event,
     set_cancel_reason,
     set_current_user_data,
     set_current_user_id,
 )
+from cns.api import voice as voice_api
+from utils import voice_service
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -142,12 +146,15 @@ class AuthFrame(ProtocolModel):
 
 
 class MessageFrame(ProtocolModel):
-    """One user message accepted for turn processing."""
+    """One user message accepted for turn processing. Text (content) or a voice
+    clip (audio + audio_type) — never both; mirrors the HTTP ChatRequest gate."""
 
     type: Literal["message"]
     message_id: UUID
-    content: str = Field(min_length=1, max_length=MAX_CONTENT_LENGTH)
+    content: str = Field(default="", max_length=MAX_CONTENT_LENGTH)
     include_thinking: bool = False
+    audio: str | None = None
+    audio_type: str | None = None
     image: str | None = None
     image_type: str | None = None
     document: str | None = None
@@ -155,7 +162,16 @@ class MessageFrame(ProtocolModel):
 
     @model_validator(mode="after")
     def validate_attachment_pairs(self) -> "MessageFrame":
-        """Require each attachment body and MIME type together."""
+        """Require each attachment body and MIME type together; audio XOR text."""
+        if self.audio is not None:
+            if self.content.strip():
+                raise ValueError("one request may carry audio or message text, not both")
+            if not self.audio_type:
+                raise ValueError("audio_type is required when audio is provided")
+            if self.image is not None or self.document is not None:
+                raise ValueError("an audio request may not carry an image or a document")
+        elif not self.content.strip():
+            raise ValueError("one of message or audio is required")
         if (self.image is None) != (self.image_type is None):
             raise ValueError("image and image_type must be provided together")
         if (self.document is None) != (self.document_type is None):
@@ -346,6 +362,28 @@ class ProactiveMessageFrame(ProtocolModel):
     created_at: str
 
 
+class AudioDeltaFrame(ProtocolModel):
+    """One streamed chunk of spoken reply audio (raw PCM) for a voice turn."""
+
+    type: Literal["audio_delta"]
+    turn_id: UUID
+    segment_id: UUID
+    seq: int
+    sample_rate: int = 24000
+    channels: int = 1
+    encoding: Literal["pcm_s16le"] = "pcm_s16le"
+    data: str  # base64 PCM s16le
+
+
+class ScreenFrame(ProtocolModel):
+    """Watch-screen content pushed by display_audioscreen_tool (last call wins)."""
+
+    type: Literal["screen"]
+    turn_id: UUID
+    segment_id: UUID
+    text: str
+
+
 ServerFrame = Annotated[
     AuthSuccessFrame
     | ServerShutdownFrame
@@ -361,10 +399,129 @@ ServerFrame = Annotated[
     | TurnCompleteFrame
     | TurnStoppedFrame
     | TurnErrorFrame
-    | ProactiveMessageFrame,
+    | ProactiveMessageFrame
+    | AudioDeltaFrame
+    | ScreenFrame,
     Field(discriminator="type"),
 ]
 SERVER_FRAME_ADAPTER = TypeAdapter(ServerFrame)
+
+
+class _ScreenSink(list):
+    """Turn-scoped audio-screen sink that streams each display_audioscreen_tool
+    append to the watch as a screen frame. The tool appends on the orchestrator
+    worker thread; the send is bridged to the event loop without blocking it."""
+
+    def __init__(self, loop, connection, turn_id, segment_id, cancel_event):
+        super().__init__()
+        self._loop = loop
+        self._connection = connection
+        self._turn_id = turn_id
+        self._segment_id = segment_id
+        self._cancel_event = cancel_event
+
+    def append(self, text):
+        super().append(text)
+        if self._cancel_event.is_set():
+            return
+        asyncio.run_coroutine_threadsafe(
+            self._connection.send({
+                "type": "screen",
+                "turn_id": self._turn_id,
+                "segment_id": self._segment_id,
+                "text": text,
+            }),
+            self._loop,
+        )
+
+
+class VoiceReplyStream:
+    """Sentence-level TTS for a voice turn. Text deltas feed a sentence buffer;
+    completed sentences are synthesized off the event loop and emitted as ordered
+    audio_delta frames. feed() runs on the orchestrator worker thread and must not
+    block (the stall detector watches that path); Kokoro runs in the worker's
+    threadpool. drain() completes before turn_complete so audio precedes it.
+
+    Every word of prose is spoken, including text that display_audioscreen_tool
+    also put on screen: the voice-mode skill makes the screen a verbatim subset
+    of speech, so filtering screen text out of speech silenced whole replies."""
+
+    _SENTENCE_END = re.compile(r"[.!?](?:\s|$)|\n|[,;:](?:\s)")
+    _MAX_CHUNK = 160
+
+    def __init__(self, loop, connection, turn_id, segment_id, cancel_event):
+        self._loop = loop
+        self._connection = connection
+        self._turn_id = turn_id
+        self._segment_id = segment_id
+        self._cancel_event = cancel_event
+        self._buffer = ""
+        self._seq = 0
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._worker = asyncio.create_task(self._run())
+
+    def feed(self, text: str) -> None:
+        self._buffer += text
+        sentences, self._buffer = self._split(self._buffer)
+        for sentence in sentences:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, sentence)
+
+    def flush(self) -> None:
+        if self._buffer.strip():
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, self._buffer)
+            self._buffer = ""
+        self._loop.call_soon_threadsafe(self._queue.put_nowait, None)
+
+    @classmethod
+    def _split(cls, buf: str):
+        pieces = []
+        last = 0
+        for match in cls._SENTENCE_END.finditer(buf):
+            piece = buf[last:match.end()].strip()
+            if piece:
+                pieces.append(piece)
+            last = match.end()
+        rest = buf[last:]
+        # Cap long unbroken runs so first audio doesn't wait for a full sentence.
+        while len(rest) > cls._MAX_CHUNK:
+            cut = rest.rfind(" ", 0, cls._MAX_CHUNK)
+            if cut <= 0:
+                cut = cls._MAX_CHUNK
+            pieces.append(rest[:cut].strip())
+            rest = rest[cut:].lstrip()
+        return pieces, rest
+
+    async def _run(self) -> None:
+        while True:
+            sentence = await self._queue.get()
+            if sentence is None:
+                return
+            if self._cancel_event.is_set() or not sentence.strip():
+                continue
+            try:
+                pcm = await asyncio.to_thread(voice_service.synthesize_speech_pcm, sentence)
+            except Exception:
+                logger.warning("voice stream TTS failed for a sentence; skipping its audio", exc_info=True)
+                continue
+            if not pcm:
+                continue  # tag-only / stripped chunk: nothing to speak
+            if self._cancel_event.is_set():
+                continue
+            await self._connection.send({
+                "type": "audio_delta",
+                "turn_id": self._turn_id,
+                "segment_id": self._segment_id,
+                "seq": self._seq,
+                "data": base64.b64encode(pcm).decode("ascii"),
+            })
+            self._seq += 1
+
+    async def drain(self) -> None:
+        await self._worker
+
+    def cancel(self) -> None:
+        if not self._worker.done():
+            self._worker.cancel()
 
 
 class ClientDisconnected:
@@ -839,11 +996,22 @@ class WebSocketChatHandler:
         # stops the delivery await while the in-flight provider call runs out
         # its own timeout in a thread and its result is discarded.
         pending_summaries: dict[str, concurrent.futures.Future[None]] = {}
+        voice_stream: VoiceReplyStream | None = None
 
         try:
-            content = sanitize_message_content(message.content.strip())
-            if not content:
-                raise ValueError("Message cannot be empty")
+            if message.audio is not None:
+                transcribed = await run_in_threadpool(
+                    voice_api.transcribe_audio_clip, message.audio, message.audio_type
+                )
+                content = sanitize_message_content(transcribed.strip())
+                if not content:
+                    # Transport-neutral: the open-mic clients have no button to hold.
+                    raise ValueError("No speech detected in the audio")
+                content = f"<mira:sent_via_audio>{content}</mira:sent_via_audio>"
+            else:
+                content = sanitize_message_content(message.content.strip())
+                if not content:
+                    raise ValueError("Message cannot be empty")
             set_cancel_event(cancel_event)
             # Attachments decode and compress off the event loop, inside the copied context so RLS user scoping rides along.
             context = contextvars.copy_context()
@@ -868,6 +1036,11 @@ class WebSocketChatHandler:
             })
 
             loop = asyncio.get_running_loop()
+
+            if message.audio is not None:
+                screen_sink = _ScreenSink(loop, connection, turn_id, segment_id, cancel_event)
+                context.run(set_audio_screen_sink, screen_sink)
+                voice_stream = VoiceReplyStream(loop, connection, turn_id, segment_id, cancel_event)
 
             async def _summarize_and_send(
                 tool_name: str,
@@ -911,6 +1084,8 @@ class WebSocketChatHandler:
                     )
 
             def stream_to_connection(event: dict[str, object]) -> None:
+                if voice_stream is not None and event.get("type") == "text":
+                    voice_stream.feed(event.get("content", ""))
                 frame = self._server_frame_for_event(event, turn_id, segment_id)
                 if frame is None:
                     return
@@ -981,6 +1156,9 @@ class WebSocketChatHandler:
                 message.message_id,
                 turn_id,
             )
+            if voice_stream is not None:
+                voice_stream.flush()
+                await voice_stream.drain()
             processing_time_ms = int((utc_now() - start_time).total_seconds() * 1000)
             metadata = result["metadata"]
             if metadata.get("stopped"):
@@ -1040,6 +1218,8 @@ class WebSocketChatHandler:
             # call runs out its own timeout in a thread, result discarded.
             for summary_future in pending_summaries.values():
                 summary_future.cancel()
+            if voice_stream is not None:
+                voice_stream.cancel()
             await run_in_threadpool(self.user_request_lock.release, user_id, lock_token)
             # A restart_mira request from this turn fires now, once no turn
             # is in flight: the terminal frame above is already delivered,

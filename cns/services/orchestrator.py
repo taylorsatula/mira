@@ -102,6 +102,7 @@ from lt_memory.proactive import (
 )
 from utils.tag_parser import match_memory_id
 from utils.user_context import get_cancel_reason, get_current_segment_id, get_current_user_id
+from utils.skill_files import load_skill, SkillNotFoundError
 
 CONTEXT_OVERFLOW_FALLBACK_TEXT_LIMIT = 400
 CONTEXT_OVERFLOW_RECENT_USER_TURNS = 10
@@ -1048,6 +1049,27 @@ class ContinuumOrchestrator:
                     if cache_read > 0:
                         logger.debug(f"Cache read: {cache_read} tokens")
 
+    def _ensure_voice_mode_skill(self, user_message: str | list[dict[str, object]]) -> None:
+        """Audio-origin turns get the voice-mode skill auto-activated (once per
+        segment) so brevity / TTS hygiene / screen-mirrors-speech rules are in the
+        context before the model replies, without relying on the model to invoke it."""
+        text = user_message if isinstance(user_message, str) else ""
+        if "<mira:sent_via_audio>" not in text:
+            return
+        trinket = self.working_memory.get_trinket("ActiveSkillsTrinket")
+        if trinket is None:
+            return
+        user_id = get_current_user_id()
+        if trinket.is_active(user_id, "voice-mode"):
+            return
+        try:
+            record, body = load_skill(user_id, "voice-mode")
+        except SkillNotFoundError:
+            logger.warning("voice-mode skill not found; cannot auto-activate for audio turn")
+            return
+        trinket.activate(user_id, record.name, body)
+        logger.info("Auto-activated voice-mode skill for audio turn (user=%s)", user_id)
+
     def process_message(
         self,
         continuum: Continuum,
@@ -1098,6 +1120,8 @@ class ContinuumOrchestrator:
             raise ValueError("Unit of Work is required for message persistence")
         from cns.services.follow_up_service import cancel_follow_up
         cancel_follow_up(get_current_user_id())
+
+        self._ensure_voice_mode_skill(user_message)
 
         user_metadata: MessageMetadata = {
             "turn_id": str(active_turn_id),

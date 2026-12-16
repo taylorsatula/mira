@@ -3905,3 +3905,107 @@ html[data-theme="dark"] .attachment-item img {
     font-size: var(--text-md);
   }
 }
+
+/* Experimental voice-only page (ui/browser/voicemode/): one push-to-talk
+   button, one state line, no transcript. The page carries no rail, so the
+   body's rail offset is dropped here. */
+body[data-page="voicemode"] {
+  margin-left: 0;
+}
+
+.voice-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-5);
+  padding: var(--space-6);
+  text-align: center;
+}
+
+.voice-state {
+  margin: 0;
+  color: var(--muted-ink);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-bold);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+}
+
+.voice-button {
+  width: 168px;
+  height: 168px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-bottom: 3px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  color: var(--paper);
+  background-color: var(--blue);
+  background-image: var(--grain);
+  box-shadow: var(--highlight-inset), var(--shadow-card);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color var(--motion-enter) ease, transform var(--motion-enter) ease;
+}
+
+.voice-button:active {
+  transform: scale(0.97);
+}
+
+.voice-button:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 4px;
+}
+
+.voice-button[data-state="listening"] {
+  background-color: var(--red);
+  animation: voice-pulse 1.6s ease-out infinite;
+}
+
+.voice-button[data-state="thinking"] {
+  background-color: var(--muted-ink);
+  cursor: default;
+}
+
+.voice-button[data-state="speaking"] {
+  background-color: var(--green);
+  cursor: default;
+}
+
+.voice-button:disabled {
+  cursor: default;
+}
+
+@keyframes voice-pulse {
+  0% {
+    box-shadow: var(--highlight-inset), var(--shadow-card), 0 0 0 0 color-mix(in srgb, var(--red) 40%, transparent);
+  }
+  70% {
+    box-shadow: var(--highlight-inset), var(--shadow-card), 0 0 0 26px transparent;
+  }
+  100% {
+    box-shadow: var(--highlight-inset), var(--shadow-card), 0 0 0 0 transparent;
+  }
+}
+
+.voice-hint {
+  margin: 0;
+  color: var(--faint-ink);
+  font-size: var(--text-sm);
+}
+
+.voice-error {
+  max-width: 420px;
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  color: var(--red-ink);
+  background-color: var(--red-surface);
+  font-size: var(--text-md);
+}

@@ -48,6 +48,13 @@ class ActiveSkillsTrinket(StatefulTrinket):
         """No TTL — activations live until segment collapse."""
         return False
 
+    def is_active(self, user_id: str, name: str) -> bool:
+        return name in self._active.get(user_id, {})
+
+    def activate(self, user_id: str, name: str, body: str) -> None:
+        """Programmatic activation (e.g. auto voice-mode on audio turns)."""
+        self._active.setdefault(user_id, {})[name] = body
+
     def _clear_all_state(self) -> None:
         """Segment collapse flush: all activations die with the segment."""
         self._active.clear()

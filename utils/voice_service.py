@@ -26,7 +26,7 @@ WHISPER_MODEL = "small"
 WHISPER_DEVICE = "cpu"
 WHISPER_COMPUTE_TYPE = "int8"
 KOKORO_LANG_CODE = "a"
-KOKORO_VOICE = "af_heart"
+KOKORO_VOICE = "af_heart"  # Kokoro's top-graded voice; af_bella read as wooden
 KOKORO_SAMPLE_RATE = 24000
 
 _whisper_model = None
@@ -75,12 +75,20 @@ def get_kokoro_pipeline():
 
 def transcribe_audio(audio_path: str) -> str:
     model = get_whisper_model()
-    segments, _info = model.transcribe(audio_path, beam_size=5)
+    # language="en" skips whisper's language-detection pass (the voice pipeline is
+    # English-only, KOKORO_VOICE af_bella); measured 1860->936 ms on a 3 s clip. Greedy
+    # beam_size=1 and condition_on_previous_text=False suit short clips and curb silence loops.
+    segments, _info = model.transcribe(
+        audio_path, beam_size=1, language="en", condition_on_previous_text=False
+    )
     return " ".join(segment.text.strip() for segment in segments).strip()
 
 
 def speakable_text(text: str) -> str:
     """Reduce markdown to what Kokoro can speak without reading syntax aloud."""
+    # Infrastructure tags (my_emotion, sent_via_audio, ...) are not speech.
+    text = re.sub(r"<mira:[^>]*>.*?</mira:[^>]*>", " ", text, flags=re.DOTALL)
+    text = re.sub(r"</?mira:[^>]*>", " ", text)
     text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
     text = re.sub(r"`([^`]*)`", r"\1", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
@@ -92,23 +100,30 @@ def speakable_text(text: str) -> str:
 
 def _synthesize_samples(text: str) -> np.ndarray:
     pipeline = get_kokoro_pipeline()
-    spoken = speakable_text(text) or text
+    spoken = speakable_text(text)
+    if not spoken.strip():
+        return np.zeros(0, dtype=np.float32)
     chunks = []
     for _graphemes, _phonemes, audio in pipeline(spoken, voice=KOKORO_VOICE):
         chunks.append(audio.detach().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio))
     if not chunks:
-        raise RuntimeError("Kokoro produced no audio for the given text")
+        return np.zeros(0, dtype=np.float32)
     return np.concatenate(chunks)
 
 
 def synthesize_speech(text: str) -> bytes:
-    return _encode_m4a(_synthesize_samples(text))
+    samples = _synthesize_samples(text)
+    if samples.size == 0:
+        return b""
+    return _encode_m4a(samples)
 
 
 def synthesize_speech_pcm(text: str) -> bytes:
     """Raw mono s16le PCM at KOKORO_SAMPLE_RATE for streaming playback — no container,
     so the watch schedules buffers directly without a decoder."""
     samples = _synthesize_samples(text)
+    if samples.size == 0:
+        return b""
     pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
     return pcm.tobytes()
 

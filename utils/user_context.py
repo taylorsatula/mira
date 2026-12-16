@@ -118,8 +118,9 @@ def check_cancelled() -> None:
 
 # Turn-scoped sink for display_audioscreen_tool: the HTTP chat boundary sets a
 # list on audio turns and None on text turns; the tool appends and the response
-# drains it. Presence is the audio-turn gate — WS turns and sidebar agents never
-# set it, so the tool refuses there. The list travels by reference through
+# drains it. The WebSocket and streaming-voice turns set a streaming sink on
+# audio turns only. Presence is the audio-turn gate — text turns and sidebar
+# agents never set it, so the tool refuses there. The list travels by reference through
 # tool_loop's copy_context(), so appends from parallel tool threads reach the
 # request thread. Set on EVERY HTTP turn (None for text): a reused Starlette
 # worker thread must never carry a stale sink into a text turn.
