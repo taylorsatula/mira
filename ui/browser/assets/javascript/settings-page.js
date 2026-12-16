@@ -122,7 +122,7 @@ document.addEventListener('DOMContentLoaded', () => {
 						<span class="token-meta">${escapeHtml(rule.trigger_id)} · ${rule.enabled ? 'active' : 'disabled'}</span>
 						${promptPreview}
 						<div class="rule-prompt-editor" style="display: none; margin-top: 8px;">
-							<textarea class="rule-prompt-textarea" rows="6" style="width: 100%; resize: vertical; font-size: 12px;">${rule.prompt ? escapeHtml(rule.prompt) : ''}</textarea>
+							<textarea class="rule-prompt-textarea" rows="6" style="width: 100%; resize: vertical; font-size: 16px;">${rule.prompt ? escapeHtml(rule.prompt) : ''}</textarea>
 							<div style="margin-top: 6px; display: flex; gap: 8px;">
 								<button class="btn btn-primary btn-sm save-prompt-btn" data-rule-id="${rule.id}">Save</button>
 								<button class="btn btn-ghost btn-sm cancel-prompt-btn">Cancel</button>

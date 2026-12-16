@@ -158,37 +158,39 @@
 /* Dusk is authored in the same paper language, not derived: every value below
    is a real choice about how paper reads under low light. */
 html[data-theme="dark"] {
-  --paper: rgba(32, 29, 24, 1);
-  --paper-2: rgba(38, 34, 28, 1);
-  --paper-3: rgba(46, 41, 33, 1);
-  --parchment: rgba(58, 51, 41, 1);
-  --surface-rail: rgba(41, 37, 30, 1);
+  --paper: #060505;
+  --paper-2: #100f0e;
+  --paper-3: #1a1917;
+  --parchment: #232220;
+  --surface-rail: #141312;
 
-  --ink: rgba(240, 233, 220, 0.92);
-  --ink-strong: rgba(245, 239, 228, 0.95);
-  --muted-ink: rgba(240, 233, 220, 0.64);
-  --faint-ink: rgba(240, 233, 220, 0.48);
-  --bubble-ink: rgba(240, 233, 220, 0.82);
+  --ink: #ece5d8;
+  --ink-strong: #f5efe4;
+  --muted-ink: #b9b1a3;
+  --faint-ink: #948d80;
+  --bubble-ink: #ded7ca;
 
-  --line-soft: rgba(210, 196, 168, 0.12);
-  --line: rgba(210, 196, 168, 0.18);
-  --line-strong: rgba(210, 196, 168, 0.26);
+  --line-soft: rgba(235, 225, 205, 0.16);
+  --line: rgba(235, 225, 205, 0.24);
+  --line-strong: rgba(235, 225, 205, 0.34);
 
   --focus-ring: 2px solid rgba(126, 176, 224, 0.56);
 
-  --shadow-control: 0 4px 10px rgba(0, 0, 0, 0.32);
-  --shadow-card: 0 8px 18px rgba(0, 0, 0, 0.28);
-  --shadow-shell: 2px 24px 42px rgba(0, 0, 0, 0.42);
-  --shadow-control-hover: 0 6px 12px rgba(0, 0, 0, 0.36);
-  --shadow-card-hover: 0 12px 24px rgba(0, 0, 0, 0.32);
-  --shadow-compose: 0 6px 16px rgba(0, 0, 0, 0.22);
-  --shadow-bubble: drop-shadow(0 5px 9px rgba(0, 0, 0, 0.22));
-  --highlight-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  /* Night mode: no shadows. Transparent zero-offset shadows keep the
+     comma-separated box-shadow lists valid while painting nothing. */
+  --shadow-control: 0 0 0 0 transparent;
+  --shadow-card: 0 0 0 0 transparent;
+  --shadow-shell: 0 0 0 0 transparent;
+  --shadow-control-hover: 0 0 0 0 transparent;
+  --shadow-card-hover: 0 0 0 0 transparent;
+  --shadow-compose: 0 0 0 0 transparent;
+  --shadow-bubble: none;
+  --highlight-inset: inset 0 0 0 0 transparent;
 
-  --surface-compose: rgba(52, 46, 38, 0.92);
-  --surface-bubble-assistant: rgba(49, 44, 37, 1);
-  --surface-toast: rgba(44, 41, 34, 1);
-  --surface-toast-mark: rgba(54, 50, 41, 1);
+  --surface-compose: #151412;
+  --surface-bubble-assistant: #141312;
+  --surface-toast: #131211;
+  --surface-toast-mark: #1c1b19;
 
   /* The light inks sit at L 0.38-0.43 — text for pale paper, unreadable on a
      dusk surface. These hold each hue and its chroma and lift L to 0.80-0.88,
@@ -201,16 +203,18 @@ html[data-theme="dark"] {
   --purple-ink: oklch(from var(--purple) 0.820 0.100 h / 0.95);
   --pink-ink: oklch(from var(--pink) 0.825 0.090 h / 0.95);
 
-  --emboss-text: 0 1px 0 rgba(255, 255, 255, 0.05);
-  --emboss-inset: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --emboss-text: 0 0 0 transparent;
+  --emboss-inset: inset 0 0 0 0 transparent;
   --button-border-highlight: rgba(255, 255, 255, 0.10);
-  --button-inset-highlight: rgba(255, 255, 255, 0.08);
+  --button-inset-highlight: inset 0 0 0 0 transparent;
   --button-border-shade: rgba(0, 0, 0, 0.38);
   --button-bottom-shade: rgba(0, 0, 0, 0.46);
 
-  /* multiply on near-black paper darkens to nothing; soft-light keeps the fibre. */
-  --grain-blend: soft-light;
-  --grain-opacity: 0.5;
+  /* Night mode is solid fills; the light theme keeps the grain. */
+  --grain: none;
+  --grain-strong: none;
+  --grain-blend: normal;
+  --grain-opacity: 0;
 
   --icon-brand-filter: none;
 
@@ -271,6 +275,14 @@ input,
 textarea,
 select {
   font: inherit;
+}
+
+/* iOS Safari auto-zooms a focused field whose font-size is under 16px and
+   stays zoomed. */
+input,
+textarea,
+select {
+  font-size: 16px;
 }
 
 button {
@@ -374,6 +386,19 @@ hr {
     rgb(var(--accent-rgb) / 0.14) 100%
   );
   transition: background var(--accent-transition);
+}
+
+/* Night mode drops the ambient noise/grid/vignette overlays entirely. */
+html[data-theme="dark"] .ambient-grain,
+html[data-theme="dark"] .ambient-grid,
+html[data-theme="dark"] .ambient-vignette {
+  display: none;
+}
+
+/* Hardcoded insets that no token carries. */
+html[data-theme="dark"] .app,
+html[data-theme="dark"] #response_content pre {
+  box-shadow: none;
 }
 
 .app {
@@ -1429,14 +1454,6 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   color: var(--orange-ink);
 }
 
-.loading-slow-note {
-  padding: var(--space-6);
-  color: var(--muted-ink);
-  font-size: var(--text-md);
-  line-height: var(--leading-relaxed);
-  text-align: center;
-}
-
 .tool-call {
   display: block;
   margin: var(--space-2) 0;
@@ -1715,7 +1732,7 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   background-color: var(--paper-3);
   background-image: var(--grain);
   box-shadow: var(--highlight-inset);
-  font-size: var(--text-md);
+  font-size: 16px;
   line-height: var(--leading-normal);
   scrollbar-width: thin;
   scrollbar-color: var(--line-strong) transparent;
@@ -2381,7 +2398,7 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   border-radius: var(--radius-control);
   color: var(--ink);
   background-color: var(--paper-3);
-  font-size: var(--text-sm);
+  font-size: 16px;
   line-height: var(--leading-normal);
 }
 
@@ -2644,7 +2661,7 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   background-color: var(--paper-3);
   background-image: var(--grain);
   box-shadow: var(--highlight-inset);
-  font-size: var(--text-md);
+  font-size: 16px;
   line-height: var(--leading-normal);
 }
 
@@ -2788,7 +2805,7 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   background-color: var(--paper-3);
   background-image: var(--grain);
   box-shadow: var(--highlight-inset);
-  font-size: var(--text-md);
+  font-size: 16px;
 }
 
 .modal-dialog--form textarea {
@@ -3050,7 +3067,7 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   background-color: var(--paper-3);
   background-image: var(--grain);
   box-shadow: var(--highlight-inset);
-  font-size: var(--text-md);
+  font-size: 16px;
 }
 
 .settings-table input:focus,
@@ -3151,7 +3168,7 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   border-radius: var(--radius-control);
   color: var(--ink);
   background-color: var(--paper-3);
-  font-size: var(--text-md);
+  font-size: 16px;
 }
 
 .form-group input:focus,
@@ -3232,7 +3249,7 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   border-radius: var(--radius-control);
   color: var(--ink);
   background-color: var(--paper-2);
-  font-size: var(--text-sm);
+  font-size: 16px;
 }
 
 .folder-config {
@@ -3260,7 +3277,7 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   background-image: var(--grain);
   box-shadow: var(--highlight-inset);
   font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: var(--text-sm);
+  font-size: 16px;
   line-height: var(--leading-relaxed);
 }
 
@@ -3435,7 +3452,7 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   background-color: var(--paper-3);
   background-image: var(--grain);
   box-shadow: var(--highlight-inset);
-  font-size: var(--text-md);
+  font-size: 16px;
 }
 
 .search-input {
