@@ -94,6 +94,13 @@ UI_BROWSER_FILES = (
     "manifest.json",
 )
 
+# The shell (pages, manifest, icons) carries no version in its URL, so without
+# a header browsers cache it heuristically and an installed PWA keeps launching
+# a stale shell. no-cache forces a refetch on every load; FileResponse does not
+# answer conditional requests, so this is a full GET, not a 304. /assets stays
+# on the ?v= tag instead.
+_APP_SHELL_HEADERS = {"Cache-Control": "no-cache"}
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -588,45 +595,45 @@ def create_app() -> FastAPI:
     @app.get("/chat", include_in_schema=False, dependencies=page_dependencies)
     @app.get("/chat/", include_in_schema=False, dependencies=page_dependencies)
     async def serve_chat():
-        return FileResponse(UI_BROWSER_DIR / "chat" / "index.html")
+        return FileResponse(UI_BROWSER_DIR / "chat" / "index.html", headers=_APP_SHELL_HEADERS)
 
     @app.get("/memories", include_in_schema=False, dependencies=page_dependencies)
     @app.get("/memories/", include_in_schema=False, dependencies=page_dependencies)
     async def serve_memories():
-        return FileResponse(UI_BROWSER_DIR / "memories" / "index.html")
+        return FileResponse(UI_BROWSER_DIR / "memories" / "index.html", headers=_APP_SHELL_HEADERS)
 
     @app.get("/domaindocs", include_in_schema=False, dependencies=page_dependencies)
     @app.get("/domaindocs/", include_in_schema=False, dependencies=page_dependencies)
     async def serve_domaindocs():
-        return FileResponse(UI_BROWSER_DIR / "domaindocs" / "index.html")
+        return FileResponse(UI_BROWSER_DIR / "domaindocs" / "index.html", headers=_APP_SHELL_HEADERS)
 
     @app.get("/settings", include_in_schema=False, dependencies=page_dependencies)
     @app.get("/settings/", include_in_schema=False, dependencies=page_dependencies)
     async def serve_settings():
-        return FileResponse(UI_BROWSER_DIR / "settings" / "index.html")
+        return FileResponse(UI_BROWSER_DIR / "settings" / "index.html", headers=_APP_SHELL_HEADERS)
 
     # Ungated: the multi-mode email sign-in lands here before any session exists.
     @app.get("/verify-magic-link", include_in_schema=False)
     @app.get("/verify-magic-link/", include_in_schema=False)
     async def serve_verify_magic_link():
-        return FileResponse(UI_BROWSER_DIR / "verify-magic-link" / "index.html")
+        return FileResponse(UI_BROWSER_DIR / "verify-magic-link" / "index.html", headers=_APP_SHELL_HEADERS)
 
     @app.get("/voicemode", include_in_schema=False, dependencies=page_dependencies)
     @app.get("/voicemode/", include_in_schema=False, dependencies=page_dependencies)
     async def serve_voicemode():
-        return FileResponse(UI_BROWSER_DIR / "voicemode" / "index.html")
+        return FileResponse(UI_BROWSER_DIR / "voicemode" / "index.html", headers=_APP_SHELL_HEADERS)
 
     @app.get("/apple-touch-icon.png", include_in_schema=False)
     async def serve_apple_touch_icon():
-        return FileResponse(UI_BROWSER_DIR / "apple-touch-icon.png")
+        return FileResponse(UI_BROWSER_DIR / "apple-touch-icon.png", headers=_APP_SHELL_HEADERS)
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def serve_favicon():
-        return FileResponse(UI_BROWSER_DIR / "favicon.ico")
+        return FileResponse(UI_BROWSER_DIR / "favicon.ico", headers=_APP_SHELL_HEADERS)
 
     @app.get("/manifest.json", include_in_schema=False)
     async def serve_manifest():
-        return FileResponse(UI_BROWSER_DIR / "manifest.json")
+        return FileResponse(UI_BROWSER_DIR / "manifest.json", headers=_APP_SHELL_HEADERS)
 
     # Static assets (JS/CSS/fonts/images) — mounted after page routes.
     # StaticFiles raises at construction when the directory is missing.
