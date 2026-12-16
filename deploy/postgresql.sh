@@ -621,6 +621,14 @@ fi
 # never mira_admin (BYPASSRLS). Readable by the MIRA account, not by other
 # local users. RLS still applies to this role, so a caller sets
 # app.current_user_id before querying user tables.
+# DECLINED-ALTERNATIVE (2026-12-15): dropping this file so a shell reads
+# secret/mira/database from Vault, and keeping the file while chowning it away
+# from the MIRA group, were both considered and rejected.
+# ACCEPTED-RESIDUAL: a shell holding this password can set app.current_user_id
+# to any user id and read that user's rows — RLS scopes an accidental unscoped
+# query, not the holder. It grants no path that account lacks: the AppRole
+# files in /opt/vault are 0600 and owned by the account the app and its shells
+# run as, so the same shell can already read secret/mira/database.
 DB_CREDENTIALS_FILE=/opt/mira/db-credentials.env
 if printf '%s\n' \
     "# MIRA database access for local tools and agents - written $(date)" \
