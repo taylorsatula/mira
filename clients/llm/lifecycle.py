@@ -202,6 +202,7 @@ class LLMLifecycle:
                 abort = getattr(dialect, "abort_active_stream", None)
                 if abort is not None:
                     abort()
+                worker.join(timeout=self._ABORT_JOIN_SECONDS)
                 raise ProviderStallError(self._endpoint_label(endpoint), self.response_timeout_seconds, mode)
         if errors:
             raise errors[0]

@@ -33,7 +33,7 @@ The installer asks about this (question 11, default no; `remote_gate:` in a
 or another device. When enabled, it generates the secret — four EFF
 large-wordlist words separated by hyphens, about 52 bits, chosen to be
 typable on a phone keyboard — writes it to `secret/mira/gate`, and copies it
-into the credential dump (`~/MIRA_credentials.txt`). Re-running the installer
+into the recovery record (`/opt/mira/recovery.txt`, root only). Re-running the installer
 keeps an existing secret rather than rotating it. If you want more entropy,
 set your own token instead: any string works, e.g. a longer diceware run or a
 hashed random key — `vault kv put secret/mira/gate token="$(diceware -n 7 --no-caps -d '-')"`.
@@ -74,6 +74,15 @@ Restart MIRA.
 - The submit endpoint is rate-limited per client IP (10 attempts per 5
   minutes) and both success and failure are logged as `auth.remote_gate_*`
   security events.
+- Behind a proxy every client shares ONE bucket, because the limiter keys on
+  the peer address and a loopback proxy is the peer for all of them. That means
+  10 attempts per 5 minutes across everyone reaching MIRA through
+  `tailscale serve`, and a successful unlock spends from it too: one person
+  mistyping, or one attacker trying tokens, can hold every remote client at 429
+  for up to five minutes. It fails closed and recovers on its own. Across a
+  tailnet this is usually acceptable — a healthy unlock needs one attempt and
+  the window clears in minutes — but do not rely on the gate to slow down a
+  determined attacker; put Tailscale ACLs in front of it.
 - If Vault cannot be read at request time, the gate fails closed: remote
   access is denied rather than opened.
 - The token is compared in constant time. Rotating it invalidates all

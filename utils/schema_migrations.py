@@ -1833,6 +1833,35 @@ def superuser_prefix() -> list[str]:
     return ["sudo", "-n", "-u", "postgres"]
 
 
+def _copy_privileged(source: Path, destination: Path) -> bool:
+    """Copy a file that may need root to read, into a 0600 backup member.
+
+    Returns False when the file cannot be read even with `sudo -n` — the caller
+    decides whether that is fatal. Never raises PermissionError at the caller:
+    a root-owned config file is normal (the unit carries the AppRole) and must
+    not be able to block a data backup.
+    """
+    try:
+        shutil.copy2(source, destination)
+    except PermissionError:
+        try:
+            raised = subprocess.run(
+                ["sudo", "-n", "cat", str(source)],
+                capture_output=True, text=True, timeout=SEAM_TIMEOUT_SECONDS,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return False
+        if raised.returncode != 0:
+            return False
+        fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(raised.stdout)
+            handle.flush()
+            os.fsync(handle.fileno())
+    os.chmod(destination, 0o600)
+    return True
+
+
 def run_as_superuser(argv: list[str], timeout: int, stdin_text: str | None = None) -> subprocess.CompletedProcess:
     """
     The superuser seam — the only place the runner acts as the PostgreSQL superuser.
@@ -1901,6 +1930,11 @@ class BackupManifest(BaseModel):
     env_file_present: bool
     supervisor_file: str
     supervisor_file_present: bool
+    # False when the file exists but could not be read even with elevation —
+    # the unit is root-only because it carries the AppRole, and a copy of it is
+    # not worth blocking an upgrade over: the installer regenerates it, and the
+    # AppRole values ride vault.json. Recorded so the omission is visible.
+    supervisor_file_copied: bool = True
     database_size_bytes: int
     version: str
     ledger_head: int
@@ -2019,10 +2053,27 @@ def take_backup(
             _fsync_path(target / "systemone.env")
         supervisor = next((p for p in SUPERVISOR_FILES if p.is_file()), SUPERVISOR_FILES[0])
         supervisor_present = supervisor.is_file()
+        supervisor_copied = False
         if supervisor_present:
-            shutil.copy2(supervisor, target / supervisor.name)
-            os.chmod(target / supervisor.name, 0o600)
-            _fsync_path(target / supervisor.name)
+            # The unit carries the Vault AppRole in its Environment= lines, so
+            # the installer installs it 0640 root:root and the account running
+            # this migration cannot read it. A plain copy raised PermissionError
+            # into the handler below, which turned every upgrade into "backup
+            # blocked" — observed on a clean install once that tightening landed.
+            # Elevate to root for it (sudo -n, the same non-interactive contract
+            # the superuser seam uses); the superuser seam itself elevates to
+            # postgres, which cannot read a root-only file either.
+            supervisor_copied = _copy_privileged(supervisor, target / supervisor.name)
+            if supervisor_copied:
+                _fsync_path(target / supervisor.name)
+            else:
+                logger.warning(
+                    "%s could not be copied into the backup (root-owned and no "
+                    "non-interactive elevation). The restore regenerates it from "
+                    "the installer's template and its AppRole values are in "
+                    "vault.json, so the backup is usable; the manifest records it.",
+                    supervisor,
+                )
 
         manifest = BackupManifest(
             stamp=stamp,
@@ -2035,6 +2086,7 @@ def take_backup(
             env_file_present=env_present,
             supervisor_file=str(supervisor),
             supervisor_file_present=supervisor_present,
+            supervisor_file_copied=supervisor_copied,
             database_size_bytes=size,
             version=version,
             ledger_head=ledger_head(rows),

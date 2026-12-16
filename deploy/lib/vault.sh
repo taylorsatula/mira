@@ -121,7 +121,9 @@ vault_initialize() {
 
             # Create policy if needed
             if ! vault policy read mira-policy > /dev/null 2>&1; then
-                cat > /tmp/mira-policy.hcl <<'EOF'
+                local policy_file
+                policy_file="$(mktemp)"
+                cat > "$policy_file" <<'EOF'
 path "secret/*" {
   capabilities = ["create", "read", "update", "delete", "list"]
 }
@@ -129,8 +131,11 @@ path "secret/metadata/*" {
   capabilities = ["list", "read", "delete"]
 }
 EOF
+                local policy_rc=0
                 run_with_status "Writing policy to Vault" \
-                    vault policy write mira-policy /tmp/mira-policy.hcl
+                    vault policy write mira-policy "$policy_file" || policy_rc=$?
+                rm -f "$policy_file"
+                [ "$policy_rc" -eq 0 ] || exit 1
             fi
 
             run_with_status "Creating AppRole" \
@@ -175,7 +180,9 @@ EOF
         vault auth enable approle
 
     # Create policy
-    cat > /tmp/mira-policy.hcl <<'EOF'
+    local policy_file
+    policy_file="$(mktemp)"
+    cat > "$policy_file" <<'EOF'
 path "secret/*" {
   capabilities = ["create", "read", "update", "delete", "list"]
 }
@@ -184,8 +191,11 @@ path "secret/metadata/*" {
 }
 EOF
 
+    local policy_rc=0
     run_with_status "Writing policy to Vault" \
-        vault policy write mira-policy /tmp/mira-policy.hcl
+        vault policy write mira-policy "$policy_file" || policy_rc=$?
+    rm -f "$policy_file"
+    [ "$policy_rc" -eq 0 ] || exit 1
 
     run_with_status "Creating AppRole" \
         vault write auth/approle/role/mira policies="mira-policy" token_ttl=1h token_max_ttl=4h
@@ -201,15 +211,30 @@ EOF
 # Usage: vault_put_if_not_exists SECRET_PATH KEY1=VALUE1 KEY2=VALUE2 ...
 #
 # Reserved for secret/mira/database. It is the one entry that must NOT be
-# overwritten on a re-run: when a re-run leaves CONFIG_DB_PASSWORD at the
-# sentinel default, the ALTER USER block is skipped, so the roles keep the
-# previous custom password and the matching Vault entry has to survive
-# untouched. Every other entry belongs on vault_put_with_backup.
+# overwritten on a re-run: when the resolved password already matches what
+# Vault holds, the ALTER USER block is skipped, so the roles keep the previous
+# password and the matching Vault entry has to survive untouched. Every other
+# entry belongs on vault_put_with_backup.
 vault_put_if_not_exists() {
     local secret_path="$1"
     shift
 
-    if vault kv get "$secret_path" &> /dev/null; then
+    # Reachability first: `vault kv get` answers 2 both for "absent" and for
+    # "unreachable", and treating an unreadable existing secret as absent
+    # would overwrite the operator's only credential with no backup.
+    if ! vault status > /dev/null 2>&1; then
+        print_error "Vault unreachable or sealed - cannot check ${secret_path}; refusing to overwrite"
+        exit 1
+    fi
+
+    local get_rc=0
+    vault kv get "$secret_path" > /dev/null 2>&1 || get_rc=$?
+    if [ "$get_rc" -eq 2 ]; then
+        : # no previous value at this path — safe to write
+    elif [ "$get_rc" -ne 0 ]; then
+        print_error "Could not read ${secret_path} (vault kv get exit ${get_rc}) - aborting before it is overwritten"
+        exit 1
+    else
         print_info "Secret already exists at $secret_path (preserving existing values)"
         return 0
     fi

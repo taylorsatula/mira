@@ -38,7 +38,7 @@ yaml_store() {
         *",$key,"*) yaml_fail "Duplicate key in config file: '$key'" ;;
     esac
     YAML_SEEN_KEYS="$YAML_SEEN_KEYS,$key"
-    eval "YAML_$key=\"\$value\""
+    printf -v "YAML_$key" '%s' "$value"
 }
 
 parse_yaml_config() {
@@ -264,8 +264,8 @@ apply_yaml_config() {
         STATUS_SYSTEMONE="${DIM}Disabled${RESET}"
     fi
     if [ -z "$YAML_db_password" ]; then
-        CONFIG_DB_PASSWORD="changethisifdeployingpwd"
-        STATUS_DB_PASSWORD="${DIM}Using default password${RESET}"
+        CONFIG_DB_PASSWORD=""
+        STATUS_DB_PASSWORD="${DIM}Random password, written at database setup${RESET}"
     else
         CONFIG_DB_PASSWORD="$YAML_db_password"
         STATUS_DB_PASSWORD="${CHECKMARK} Custom password set"

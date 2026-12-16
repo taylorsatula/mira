@@ -256,6 +256,54 @@ def _is_covered_ordinary_message(
     return artifact.covered_start < message.created_at <= artifact.covered_end
 
 
+def _coalesce_adjacent_user_turns(
+    formatted: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    """Merge consecutive user-role turns into one before the request is sent.
+
+    Two user turns in a row is the shape a crash mid-turn leaves behind: the
+    turn now commits the accepted user message before any model work
+    (orchestrator.process_message), so a turn that dies before its reply
+    leaves an unanswered user message in the segment. Anthropic rejects
+    consecutive user turns outright, which would turn one crash into a 400 on
+    every later turn until the segment collapses. The merge is the request's
+    only repair: the stored rows stay exactly as written, so history still
+    shows the user's message and the reply they never got.
+    """
+    merged: list[dict[str, object]] = []
+    for message in formatted:
+        previous = merged[-1] if merged else None
+        if (
+            previous is not None
+            and previous.get("role") == "user"
+            and message.get("role") == "user"
+            and "_is_scaffold" not in previous
+            and "_is_scaffold" not in message
+        ):
+            merged[-1] = {
+                **previous,
+                "content": _merge_user_content(previous.get("content"), message.get("content")),
+            }
+            continue
+        merged.append(message)
+    return merged
+
+
+def _merge_user_content(earlier: object, later: object) -> object:
+    """Concatenate two user turns' content, keeping text as text when both are."""
+    if isinstance(earlier, str) and isinstance(later, str):
+        return f"{earlier}\n\n{later}"
+    blocks: list[dict[str, object]] = []
+    for content in (earlier, later):
+        if isinstance(content, str):
+            blocks.append({"type": "text", "text": content})
+        elif isinstance(content, list):
+            blocks.extend(content)
+        elif content:
+            blocks.append({"type": "text", "text": str(content)})
+    return blocks
+
+
 @dataclass(frozen=True)
 class LiveCompactionRange:
     """Selected DB-backed range for one live compaction run."""
@@ -523,7 +571,7 @@ class LiveContextCompactionService:
         """
         artifact = self._current_artifact()
         visible_messages = filter_messages_for_live_context(continuum.messages, artifact)
-        formatted = format_messages_for_api(visible_messages)
+        formatted = _coalesce_adjacent_user_turns(format_messages_for_api(visible_messages))
         if artifact is None:
             return formatted
         report_message: dict[str, object] = {

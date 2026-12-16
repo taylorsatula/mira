@@ -193,18 +193,10 @@ def _auth_http_exception(error: AuthError, status_code: int) -> HTTPException:
     return HTTPException(status_code=status_code, detail=error_response)
 
 
-# Dependency for getting current user from session token
-#
-# KNOWN, DELIBERATELY UNFIXED (census-20260930b, kata ticket hs02): this async
-# dependency — and the async auth handlers below — run synchronous Valkey/Postgres
-# IO directly on the event loop on every authenticated request. In the default
-# single-worker process one infrastructure stall (Valkey/Postgres) freezes the
-# whole server, streaming included, until the socket/pool bound. Not observed in
-# production (Taylor, 2026-09-30); left as-is. If a whole-server freeze under an
-# infra stall is ever investigated, reference kata ticket hs02 before redesigning —
-# note the trap: converting to plain `def` runs the body in a worker thread whose
-# ContextVar mutations (set_current_user_id below) do NOT propagate back to the
-# request context, silently dropping user context.
+# Dependency for getting current user from session token.
+# All Valkey/Postgres IO here crosses run_in_threadpool. The ContextVar
+# mutations below stay in the async body on purpose: writes made inside a
+# threadpool copy do not propagate back to the request context.
 async def get_current_user(
     request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
@@ -655,9 +647,10 @@ def logout(
 
         success = False
         if header_token:
+            # The header is the caller's explicit credential; an invalid one
+            # fails the request rather than falling back to the cookie session.
             success = auth_service.logout(header_token)
-
-        if not success and cookie_token:
+        elif cookie_token:
             _validate_cookie_csrf(request, cookie_token, auth_service)
             success = auth_service.logout(cookie_token)
 
@@ -675,18 +668,21 @@ def logout(
             )
             response.status_code = 404
 
+        # Only the cookie path revokes the cookie session; a Bearer-header
+        # client keeps its cookie (its server-side session is untouched too).
         # Attributes mirror every set path (`get_cookie_settings`) so the
         # deletion cannot drift from it: under single-mode plain HTTP the
         # browser drops a deletion carrying `Secure` (RFC 6265), leaving the
         # revoked cookie alive through logout.
-        cookie_settings = auth_service.get_cookie_settings()
-        response.delete_cookie(
-            key="session",
-            path="/",
-            httponly=cookie_settings.httponly,
-            secure=cookie_settings.secure,
-            samesite=cookie_settings.samesite
-        )
+        if not header_token:
+            cookie_settings = auth_service.get_cookie_settings()
+            response.delete_cookie(
+                key="session",
+                path="/",
+                httponly=cookie_settings.httponly,
+                secure=cookie_settings.secure,
+                samesite=cookie_settings.samesite
+            )
         return api_response.to_dict()
 
     except AuthError as e:

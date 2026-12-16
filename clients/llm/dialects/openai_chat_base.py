@@ -516,8 +516,8 @@ class OpenAIChatBase(Dialect):
             raise ProviderRetryableError(
                 self.endpoint_url, None, "streaming", f"Transport error: {error}"
             ) from error
-
-        self._active_response = None
+        finally:
+            self._active_response = None
 
         # A stream that ends without [DONE] and without a finish_reason was cut
         # mid-response (connection close, gateway fault). Parsing the partial
@@ -1366,7 +1366,7 @@ def parse_error_body(
     try:
         decoded = json.loads(raw_text)
     except json.JSONDecodeError:
-        return ProviderErrorEnvelope(message=raw_text)
+        return ProviderErrorEnvelope(message=raw_text[:200])
     if not isinstance(decoded, dict):
         raise ProviderProtocolError(
             endpoint,

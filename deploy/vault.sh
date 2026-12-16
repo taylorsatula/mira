@@ -227,9 +227,21 @@ if [ "$OS" = "linux" ] && [ -f /etc/systemd/system/mira.service ]; then
     NEW_SECRET_ID=$(cat /opt/vault/secret-id.txt 2>/dev/null)
 
     if [ -n "$NEW_ROLE_ID" ] && [ -n "$NEW_SECRET_ID" ]; then
+        # AppRole ids are UUIDs in practice; refuse anything outside that
+        # alphabet rather than corrupt the Environment= line.
+        for _v in "$NEW_ROLE_ID" "$NEW_SECRET_ID"; do
+            case "$_v" in
+                *[!A-Za-z0-9-]*)
+                    print_error "AppRole id contains characters outside [A-Za-z0-9-]; refusing to write it into mira.service"
+                    exit 1
+                    ;;
+            esac
+        done
         # Update the Environment lines in the existing service file
-        sudo sed -i "s|^Environment=\"VAULT_ROLE_ID=.*\"|Environment=\"VAULT_ROLE_ID=$NEW_ROLE_ID\"|" /etc/systemd/system/mira.service
-        sudo sed -i "s|^Environment=\"VAULT_SECRET_ID=.*\"|Environment=\"VAULT_SECRET_ID=$NEW_SECRET_ID\"|" /etc/systemd/system/mira.service
+        # Escape sed replacement metacharacters (& and |) in the AppRole values.
+        _esc_sed_repl() { printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'; }
+        sudo sed -i "s|^Environment=\"VAULT_ROLE_ID=.*\"|Environment=\"VAULT_ROLE_ID=$(_esc_sed_repl "$NEW_ROLE_ID")\"|" /etc/systemd/system/mira.service
+        sudo sed -i "s|^Environment=\"VAULT_SECRET_ID=.*\"|Environment=\"VAULT_SECRET_ID=$(_esc_sed_repl "$NEW_SECRET_ID")\"|" /etc/systemd/system/mira.service
         sudo systemctl daemon-reload
         echo -e "${CHECKMARK}"
     else

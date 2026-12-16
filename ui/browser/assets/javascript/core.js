@@ -117,7 +117,7 @@ async function restoreInterruptedResponse() {
 		}
 	}
 	const turnMessages = messages.slice(lastUserIndex + 1).filter(msg =>
-		(msg.role === 'assistant' || msg.role === 'tool') && !msg.metadata.is_segment_boundary
+		(msg.role === 'assistant' || msg.role === 'tool') && !(msg.metadata && msg.metadata.is_segment_boundary)
 	);
 	if (turnMessages.some(msg => msg.role === 'assistant')) {
 		window.showResponse(window.assembleTurnContent(turnMessages));

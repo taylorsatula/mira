@@ -30,7 +30,7 @@ new ones.
 import copy
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 from typing import Dict, Any, Optional, List
 from uuid import UUID, uuid4
@@ -55,6 +55,10 @@ logger = logging.getLogger(__name__)
 
 PENDING_MEMORIES_KEY_PREFIX = "pending_memories"
 PENDING_MEMORIES_TTL = 86400
+
+# Ceiling on one memory search's two concurrent halves (lt_memory/hybrid_search.py
+# carries the same bound for the searcher's own pair).
+MEMORY_SEARCH_CEILING_SECONDS = 120
 
 
 class MemoryToolConfig(BaseModel):
@@ -413,14 +417,38 @@ class MemoryTool(Tool):
                 top_n=limit * 2
             )
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        # Constructed, not used as a context manager: __exit__ shuts down with
+        # wait=True, which would block on the very thread the ceiling stops
+        # waiting for. Both pools are required, so a stall is an error, never an
+        # empty half-result — "no memories" and "the store never answered" are
+        # different answers and only one of them is true.
+        executor = ThreadPoolExecutor(max_workers=2)
+        try:
             ctx_similarity = copy_context()
             ctx_hub = copy_context()
             similarity_future = executor.submit(ctx_similarity.run, _fetch_similarity_pool)
             hub_future = executor.submit(ctx_hub.run, _fetch_hub_pool)
 
+            _, not_done = wait([similarity_future, hub_future], timeout=MEMORY_SEARCH_CEILING_SECONDS)
+            if not_done:
+                stalled = ", ".join(
+                    name
+                    for future, name in (
+                        (similarity_future, "similarity search"),
+                        (hub_future, "entity hub discovery"),
+                    )
+                    if future in not_done
+                )
+                raise RuntimeError(
+                    f"Memory search gave no answer within "
+                    f"{MEMORY_SEARCH_CEILING_SECONDS}s waiting on {stalled}. That is "
+                    "an unresponsive database or embedding provider, not an empty "
+                    "result set."
+                )
             similarity_pool: List[Memory] = similarity_future.result()
             hub_pool: List[Memory] = hub_future.result()
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
         # Merge pools (deduplicate, similarity pool takes precedence)
         merged_results = self._merge_memory_pools(similarity_pool, hub_pool)

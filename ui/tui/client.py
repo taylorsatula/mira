@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -22,7 +24,10 @@ import httpx
 import websockets
 
 from .endpoints import EndpointConfig, HISTORY_FETCH_MODES
+
+logger = logging.getLogger(__name__)
 from .protocol import (
+    MAX_CONTENT_LENGTH,
     AuthFrame,
     HaltFrame,
     HistoryMessage,
@@ -35,6 +40,7 @@ from .protocol import (
 # Bounded-wait constants; no unbounded await anywhere in this module.
 
 WS_OPEN_TIMEOUT = 15.0  # prompt-pinned: 15 s to establish the socket
+AUTH_OVERALL_TIMEOUT = 30.0
 AUTH_WAIT_TIMEOUT = 12.0  # server closes with AUTH_TIMEOUT at 10 s; cover it
 SEND_TIMEOUT = 10.0
 CLOSE_TIMEOUT = 5.0
@@ -332,10 +338,10 @@ class MiraClient:
         """Send one user message; returns its message_id."""
         if not content:
             raise ClientError("EMPTY_MESSAGE", "Message content is empty")
-        if len(content) > 100_000:
+        if len(content) > MAX_CONTENT_LENGTH:
             raise ClientError(
                 "MESSAGE_TOO_LONG",
-                f"Message is {len(content)} characters; the maximum is 100_000",
+                f"Message is {len(content)} characters; the maximum is {MAX_CONTENT_LENGTH}",
             )
         message_id = uuid.uuid4()
         frame = MessageFrame(
@@ -543,8 +549,9 @@ class MiraClient:
             return
         try:
             await asyncio.wait_for(conn.close(), timeout=CLOSE_TIMEOUT)
-        except Exception:
-            pass  # socket already gone; run() handles the fallout
+        except Exception as error:
+            # Usually the socket is already gone; anything else leaves no trace without this.
+            logger.debug(f"WebSocket close failed: {error!r}")
         self._conn = None
 
 
@@ -580,9 +587,15 @@ class MiraClient:
             ),
             timeout=SEND_TIMEOUT,
         )
+        auth_deadline = time.monotonic() + AUTH_OVERALL_TIMEOUT
         while True:
+            remaining = auth_deadline - time.monotonic()
+            if remaining <= 0:
+                raise ClientError(
+                    "AUTH_TIMEOUT", "Server did not complete authentication within 30 s"
+                )
             try:
-                raw = await asyncio.wait_for(conn.recv(), timeout=AUTH_WAIT_TIMEOUT)
+                raw = await asyncio.wait_for(conn.recv(), timeout=min(AUTH_WAIT_TIMEOUT, remaining))
             except asyncio.TimeoutError:
                 raise ClientError(
                     "AUTH_TIMEOUT", "Server did not answer authentication within 12 s"

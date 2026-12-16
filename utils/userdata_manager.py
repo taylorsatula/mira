@@ -40,6 +40,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -51,6 +52,8 @@ from cryptography.fernet import Fernet
 from utils.userdata_migrations import run_userdata_migrations, stamp_userdata_head
 
 logger = logging.getLogger(__name__)
+
+_COLUMN_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 
 if TYPE_CHECKING:
     from cns.integration.event_bus import EventBus
@@ -536,9 +539,20 @@ class UserDataManager:
             self.connection.commit()
             return str(cursor.lastrowid)
 
-    def select(self, table_name: str, where: str = None, params: Optional[Dict] = None, order_by: str = None) -> List[Dict[str, Any]]:
-        """Select and decrypt rows from table."""
-        query = f"SELECT * FROM {table_name}"
+    def select(self, table_name: str, where: str = None, params: Optional[Dict] = None, order_by: str = None, columns: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        """Select and decrypt rows from table.
+
+        columns restricts the projected columns; rows with no encrypted__
+        columns among them are returned without any decryption.
+        """
+        if columns:
+            for col in columns:
+                if not _COLUMN_NAME_RE.match(col):
+                    raise ValueError(f"Invalid column name in select(): {col!r}")
+            col_list = ", ".join(columns)
+        else:
+            col_list = "*"
+        query = f"SELECT {col_list} FROM {table_name}"
         if where:
             query += f" WHERE {where}"
         if order_by:

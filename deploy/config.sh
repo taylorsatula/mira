@@ -716,12 +716,12 @@ else
 fi
 fi   # end injection screen (skipped under LunaRoute)
 
-# Database Password (optional - defaults to changethisifdeployingpwd)
-echo -e "${BOLD}${BLUE}6. Database Password${RESET} ${DIM}(OPTIONAL - default: changethisifdeployingpwd)${RESET}"
-read -p "$(echo -e ${CYAN}Enter password${RESET}) (or Enter for default): " DB_PASSWORD_INPUT
+# Database Password (optional - a random one is generated when left empty)
+echo -e "${BOLD}${BLUE}6. Database Password${RESET} ${DIM}(OPTIONAL - Enter generates a random one)${RESET}"
+read -p "$(echo -e ${CYAN}Enter password${RESET}) (or Enter to generate): " DB_PASSWORD_INPUT
 if [ -z "$DB_PASSWORD_INPUT" ]; then
-    CONFIG_DB_PASSWORD="changethisifdeployingpwd"
-    STATUS_DB_PASSWORD="${DIM}Using default password${RESET}"
+    CONFIG_DB_PASSWORD=""
+    STATUS_DB_PASSWORD="${DIM}Random password, written at database setup${RESET}"
 else
     CONFIG_DB_PASSWORD="$DB_PASSWORD_INPUT"
     STATUS_DB_PASSWORD="${CHECKMARK} Custom password set"
@@ -798,7 +798,7 @@ fi
 # Remote access gate (optional): one shared secret required from any peer that
 # is not loopback — browsers, PWAs, and API clients connecting over e.g.
 # Tailscale. Local access is unaffected. The secret is written to Vault
-# (secret/mira/gate) by finalize.sh and copied into the credential dump.
+# (secret/mira/gate) by finalize.sh and copied into the recovery record.
 echo -e "${BOLD}${BLUE}11. Remote Access Gate${RESET} ${DIM}(recommended — takes 5 seconds, off by default)${RESET}"
 echo -e "${DIM}    If you ever want to open MIRA from your phone or another device (e.g. over${RESET}"
 echo -e "${DIM}    Tailscale), this is the one thing standing between that and full access for${RESET}"

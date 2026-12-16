@@ -42,7 +42,6 @@ config.sidebar_dispatcher.poll_interval_minutes, and both the job's
 registration and check_for_new_items re-check config.heartbeat.enabled.
 """
 import logging
-from typing import Any
 
 from agents.sidebar import SidebarTrigger, WorkItem
 from agents.triggers.rule_filter import apply_trigger_rules
@@ -111,42 +110,62 @@ class HeartbeatTrigger(SidebarTrigger):
         minute_key = due[0]["next_wake_at"][:16]  # 'YYYY-MM-DDTHH:MM'
         item_id = f"brf_{user_id}_{minute_key}"
 
-        # Dispatch stamp: marks these briefs as handed to this run. The
-        # HeartbeatAgent compares against it on failure to find briefs that
-        # never received a report; every report overwrites it.
-        dispatch_stamp = format_utc_iso(now)
-        for r in due:
-            db.execute(
-                "UPDATE briefs SET last_wake_at = :stamp WHERE id = :id",
-                {"stamp": dispatch_stamp, "id": r["id"]},
-            )
-
-        context: dict[str, Any] = {
-            "briefs": [
-                {
-                    "id": r["id"],
-                    "type": r["type"],
-                    "mission": _decrypt_field(r.get("encrypted__mission")),
-                    "condition_check": _decrypt_field(r.get("encrypted__condition_check")),
-                    "bail_if": _decrypt_field(r.get("encrypted__bail_if")),
-                    "schedule": r.get("schedule"),
-                    "interval_seconds": r.get("interval_seconds"),
-                    "last_result": _decrypt_field(r.get("encrypted__last_result")),
-                    "agent_id": r.get("agent_id"),
-                    "dispatch_stamp": dispatch_stamp,
-                }
-                for r in due
-            ],
-        }
-
+        # Rules filter first: a dropped item means no dispatch, so the
+        # briefs must not be stamped as handed out.
         items = [
             WorkItem(
                 item_id=item_id,
                 interface_name=self.interface_name,
-                context=context,
+                context={"briefs": []},
             )
         ]
-        return apply_trigger_rules(user_id, self.trigger_id, items)
+        items = apply_trigger_rules(user_id, self.trigger_id, items)
+        if not items:
+            return []
+
+        # Dispatch stamp: marks these briefs as handed to this run. The
+        # HeartbeatAgent compares against it on failure to find briefs that
+        # never received a report; every report overwrites it. A brief
+        # already stamped in this poll minute is left alone — re-stamping
+        # would overwrite the stamp an in-flight run's completion sweep
+        # compares against, and the sweep would never fire.
+        dispatch_stamp = format_utc_iso(now)
+        window_start = now.replace(second=0, microsecond=0)
+        for r in due:
+            last = r.get("last_wake_at")
+            try:
+                last_dt = parse_utc_time_string(last) if last else None
+            except (ValueError, TypeError):
+                logger.warning(
+                    "Unparseable last_wake_at %r on brief %s; treating it as unstamped",
+                    last, r.get("id"),
+                )
+                last_dt = None
+            if last_dt is not None and last_dt >= window_start:
+                r["dispatch_stamp"] = last
+                continue
+            db.execute(
+                "UPDATE briefs SET last_wake_at = :stamp WHERE id = :id",
+                {"stamp": dispatch_stamp, "id": r["id"]},
+            )
+            r["dispatch_stamp"] = dispatch_stamp
+
+        items[0].context["briefs"] = [
+            {
+                "id": r["id"],
+                "type": r["type"],
+                "mission": _decrypt_field(r.get("encrypted__mission")),
+                "condition_check": _decrypt_field(r.get("encrypted__condition_check")),
+                "bail_if": _decrypt_field(r.get("encrypted__bail_if")),
+                "schedule": r.get("schedule"),
+                "interval_seconds": r.get("interval_seconds"),
+                "last_result": _decrypt_field(r.get("encrypted__last_result")),
+                "agent_id": r.get("agent_id"),
+                "dispatch_stamp": r["dispatch_stamp"],
+            }
+            for r in due
+        ]
+        return items
 
 
 def publish_device_wake_aggregate() -> None:

@@ -97,7 +97,11 @@ class VaultClient:
                 path=path, raise_on_deleted_version=True
             )
         except (Unauthorized, Forbidden):
-            logger.warning("Vault token expired or was revoked; re-authenticating AppRole")
+            # Vault reports token expiry as 403, not 401 — hvac maps both to
+            # these two, and Vault has no distinct code for a dead token.
+            # Re-authenticate once either way; a policy denial costs one
+            # pointless AppRole login, a dead token would otherwise fail hard.
+            logger.warning("Vault denied the request (token may be expired or policy denial); re-authenticating AppRole and retrying once")
             self._authenticate_approle()
             return self.client.secrets.kv.v2.read_secret_version(
                 path=path, raise_on_deleted_version=True

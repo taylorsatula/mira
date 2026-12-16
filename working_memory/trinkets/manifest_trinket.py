@@ -12,6 +12,7 @@ safe for a label the model reads as context and unsafe anywhere a timestamp
 feeds a decision: the fallback turns an unparsed time into a plausible one
 with no error.
 """
+import html
 import logging
 from collections import OrderedDict
 from datetime import timedelta
@@ -95,7 +96,7 @@ class ManifestTrinket(EventAwareTrinket):
                     user_tz
                 )
 
-                display_title = segment['display_title']
+                display_title = html.escape(segment['display_title'])
                 status = segment['status']
                 lines.append(f'<segment time="{time_range}" status="{status}">{display_title}</segment>')
 

@@ -241,6 +241,10 @@ document.addEventListener('DOMContentLoaded', () => {
         return sorted;
     }
 
+    function escapeAttr(value) {
+        return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    }
+
     function renderList(items) {
         if (!listEl) return;
         listEl.innerHTML = '';
@@ -250,7 +254,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const li = document.createElement('li');
             li.innerHTML = `
                 <label style="display:flex;align-items:flex-start;gap:10px;flex:1;">
-                    <input type="checkbox" class="mem-select" data-id="${m.id}">
+                    <input type="checkbox" class="mem-select" data-id="${escapeAttr(m.id)}">
                     <div class="memory-details">
                         <span class="memory-text"></span>
                         <div class="memory-meta hidden"></div>
@@ -258,8 +262,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     </div>
                 </label>
                 <div class="memory-actions">
-                    <span class="muted">imp: ${(m.importance_score ?? 0).toFixed(2)}</span>
-                    <button type="button" title="Delete" class="indicator red active delete-memory" data-id="${m.id}"><img src="/assets/images/icons/x.png?v=ui-20261204" alt="Delete"></button>
+                    <span class="muted">imp: ${(Number(m.importance_score) || 0).toFixed(2)}</span>
+                    <button type="button" title="Delete" class="indicator red active delete-memory" data-id="${escapeAttr(m.id)}"><img src="/assets/images/icons/x.png?v=ui-20261204" alt="Delete"></button>
                 </div>
             `;
 

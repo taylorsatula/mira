@@ -8,7 +8,8 @@
 #
 # What it does, in order: locate a superuser (the invoking role when it is one,
 # else the first superuser in pg_roles); refuse if mira_service already exists;
-# create mira_admin (LOGIN, BYPASSRLS) and mira_dbuser at the sentinel password;
+# generate a one-time password, create mira_admin (LOGIN, BYPASSRLS) and
+# mira_dbuser with it;
 # create mira_service owned by mira_admin; build the schema's five embedding
 # variables through deploy/lib/embedding_config.sh (interpreting
 # MIRA_EMBEDDING_PROVIDER/ENDPOINT/MODEL, reading a remote bearer token from the
@@ -16,9 +17,9 @@
 # mira_service_schema.sql; apply bootstrap_adopt.sql so later steps run as
 # mira_admin; then verify and print the next steps.
 #
-# It writes no Vault entries and runs no database steps. Roles keep the sentinel
-# password and the ledger stays empty until the operator follows the printed
-# instructions (ALTER ROLE + `vault kv put secret/mira/database` +
+# It writes no Vault entries and runs no database steps. The generated password
+# is printed once and the ledger stays empty until the operator follows the
+# printed instructions (`vault kv put secret/mira/database` +
 # `scripts.migrate migrate`). Skipped, the app has no credential to authenticate
 # with and the ledger reports no install commit.
 
@@ -74,16 +75,21 @@ fi
 echo ""
 echo "Step 3: Provisioning roles and database..."
 
+# One generated password for both roles, printed once at the end. Nothing here
+# can read Vault, so this tool never carries a password forward; re-running it
+# against an existing cluster is already refused.
+MIRA_DB_PASSWORD="${MIRA_DB_PASSWORD:-$(openssl rand -hex 24)}"
+
 # The schema is a pure DDL contract: it creates no roles and no database, and
 # refuses to run against a database that already has tables. Provision both
 # here, then apply the schema to the empty mira_service database.
 psql -U $SUPERUSER -h localhost -d postgres -v ON_ERROR_STOP=1 -c "\
 DO \$roles\$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_admin') THEN
-        CREATE ROLE mira_admin LOGIN PASSWORD 'changethisifdeployingpwd' BYPASSRLS;
+        CREATE ROLE mira_admin LOGIN PASSWORD '${MIRA_DB_PASSWORD}' BYPASSRLS;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_dbuser') THEN
-        CREATE ROLE mira_dbuser LOGIN PASSWORD 'changethisifdeployingpwd';
+        CREATE ROLE mira_dbuser LOGIN PASSWORD '${MIRA_DB_PASSWORD}';
     END IF;
 END \$roles\$;"
 
@@ -206,12 +212,13 @@ echo "==================================================================="
 echo "✓ Database deployment complete!"
 echo ""
 echo "Next steps:"
-echo "1. Both roles were created with the sentinel password 'changethisifdeployingpwd'."
-echo "   Set real passwords (ALTER ROLE mira_admin/mira_dbuser WITH PASSWORD ...), then add them to Vault (mira/database):"
-echo "   admin_url: postgresql://mira_admin:<mira_admin password>@localhost:5432/mira_service"
-echo "   service_url: postgresql://mira_dbuser:<mira_dbuser password>@localhost:5432/mira_service"
+echo "1. Both roles were created with this generated password (the only place it is shown):"
+echo "     ${MIRA_DB_PASSWORD}"
+echo "   Add it to Vault (mira/database):"
+echo "   admin_url: postgresql://mira_admin:${MIRA_DB_PASSWORD}@localhost:5432/mira_service"
+echo "   service_url: postgresql://mira_dbuser:${MIRA_DB_PASSWORD}@localhost:5432/mira_service"
 echo "   username: mira_dbuser"
-echo "   password: <mira_dbuser password>"
+echo "   password: ${MIRA_DB_PASSWORD}"
 echo ""
 echo "2. Update application config to use mira_service"
 echo "3. Record the database's upgrade steps (from the code root, AppRole env exported):"

@@ -77,7 +77,16 @@ def _is_content_caused_extraction_failure(error: Exception) -> bool:
     # re-run the segment, not spend its abandonment budget.
     if isinstance(error, (GlobalMemoryStoreError, GlobalMemoryStoreMismatch)):
         return False
-    return isinstance(error, (RuntimeError, ValueError))
+    content_caused = isinstance(error, (RuntimeError, ValueError))
+    if content_caused:
+        # The fallthrough classifies by type alone; a future infra exception
+        # subclassing RuntimeError/ValueError lands here and spends the
+        # abandonment budget. Name the type so the exclusion list can grow.
+        logger.warning(
+            "Extraction failure classified as content-caused by type fallthrough: %s: %s",
+            type(error).__name__, error,
+        )
+    return content_caused
 
 
 class ExtractionOrchestrator:
@@ -386,8 +395,13 @@ class ExtractionOrchestrator:
 
         memory_texts = {}
         if referenced_ids:
-            memory_uuids = [UUID(ref_id) for ref_id in referenced_ids]
-            memories = self.db.get_memories_by_ids(memory_uuids, user_id=user_id)
+            memory_uuids = []
+            for ref_id in referenced_ids:
+                try:
+                    memory_uuids.append(UUID(ref_id))
+                except ValueError:
+                    logger.warning(f"Skipping malformed referenced_memories id {ref_id!r}")
+            memories = self.db.get_memories_by_ids(memory_uuids, user_id=user_id) if memory_uuids else []
             for mem in memories:
                 memory_texts[str(mem.id)] = mem.text
 
@@ -410,5 +424,6 @@ class ExtractionOrchestrator:
             try:
                 return json.loads(raw_metadata) if raw_metadata else {}
             except json.JSONDecodeError:
+                logger.warning(f"Unparseable message metadata JSON ({raw_metadata[:200]!r}); treating as empty")
                 return {}
         return dict(raw_metadata) if isinstance(raw_metadata, dict) else {}

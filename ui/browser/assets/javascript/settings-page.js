@@ -864,14 +864,16 @@ document.addEventListener('DOMContentLoaded', () => {
 	const daysInput = document.getElementById('new-token-days');
 	const daysLabel = document.getElementById('new-token-days-label');
 
-	expiresCheckbox.addEventListener('change', () => {
-		const show = expiresCheckbox.checked;
-		daysInput.style.display = show ? 'block' : 'none';
-		daysLabel.style.display = show ? 'inline' : 'none';
-	});
+	if (expiresCheckbox) {
+		expiresCheckbox.addEventListener('change', () => {
+			const show = expiresCheckbox.checked;
+			daysInput.style.display = show ? 'block' : 'none';
+			daysLabel.style.display = show ? 'inline' : 'none';
+		});
+	}
 
 	const createTokenBtn = document.getElementById('create-token-btn');
-	createTokenBtn.addEventListener('click', async () => {
+	if (createTokenBtn) createTokenBtn.addEventListener('click', async () => {
 		const nameInput = document.getElementById('new-token-name');
 		const newTokenDisplay = document.getElementById('new-token-display');
 		const newTokenValue = document.getElementById('new-token-value');
@@ -913,7 +915,7 @@ document.addEventListener('DOMContentLoaded', () => {
 	});
 
 	const copyTokenBtn = document.getElementById('copy-token-btn');
-	copyTokenBtn.addEventListener('click', async () => {
+	if (copyTokenBtn) copyTokenBtn.addEventListener('click', async () => {
 		const newTokenValue = document.getElementById('new-token-value');
 		try {
 			await navigator.clipboard.writeText(newTokenValue.value);
@@ -941,12 +943,15 @@ document.addEventListener('DOMContentLoaded', () => {
 	navigateToPage(initialHash);
 
 	const appearanceSelect = document.getElementById('appearance-theme');
-	appearanceSelect.value = window.miraGetTheme();
-	appearanceSelect.addEventListener('change', () => {
-		window.miraSetTheme(appearanceSelect.value);
-	});
+	if (appearanceSelect) {
+		appearanceSelect.value = window.miraGetTheme();
+		appearanceSelect.addEventListener('change', () => {
+			window.miraSetTheme(appearanceSelect.value);
+		});
+	}
 
-	document.getElementById('btn-edit-memories').addEventListener('click', () => {
+	const btnEditMemories = document.getElementById('btn-edit-memories');
+	if (btnEditMemories) btnEditMemories.addEventListener('click', () => {
 		window.location.href = '/memories';
 	});
 });

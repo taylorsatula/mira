@@ -21,8 +21,8 @@ deployment as every user's client error. The check matches the library's message
 text; wording drift in a future `webauthn` release silently reclassifies a server
 fault as `invalid_credential` rather than crashing.
 
-`rp_id` and the expected origin both derive from `config.APP_URL` (`localhost`
-special-cased), so both move together with that one Vault value.
+`rp_id` and the expected origin both derive from `config.APP_URL` (the parsed
+hostname), so both move together with that one Vault value.
 """
 
 import json
@@ -82,9 +82,6 @@ class WebAuthnService:
 
     def _get_rp_id(self) -> str:
         """Extract RP ID from app URL."""
-        if "localhost" in config.APP_URL or "127.0.0.1" in config.APP_URL:
-            return "localhost"
-
         from urllib.parse import urlparse
         parsed = urlparse(config.APP_URL)
         if not parsed.hostname:
@@ -133,16 +130,29 @@ class WebAuthnService:
         challenge_user_id = user_id or get_current_user_id()
         valkey = get_valkey()
         key = self._challenge_key(challenge_user_id, operation)
-        data = valkey.getdel_json(key)
-
-        if not data or len(data) == 0:
+        try:
+            data = valkey.getdel_json(key)
+        except json.JSONDecodeError:
+            # Only a corrupt payload is an "expired challenge"; Valkey outages
+            # must propagate so callers see infrastructure failure, not 4xx.
+            logger.warning("Corrupt WebAuthn challenge payload in Valkey; treating as expired", exc_info=True)
             return None
 
-        challenge_hex = data[0].get("challenge")
-        if not challenge_hex:
+        if not isinstance(data, list) or not data:
+            return None
+        entry = data[0]
+        if not isinstance(entry, dict):
+            logger.warning("WebAuthn challenge payload was not an object; treating as expired")
+            return None
+        challenge_hex = entry.get("challenge")
+        if not isinstance(challenge_hex, str) or not challenge_hex:
             return None
 
-        return bytes.fromhex(challenge_hex)
+        try:
+            return bytes.fromhex(challenge_hex)
+        except (TypeError, ValueError):
+            logger.warning("Corrupt WebAuthn challenge hex in Valkey; treating as expired")
+            return None
 
     def generate_registration_options(self, email: str) -> Dict[str, Any]:
         """Generate WebAuthn registration options."""
@@ -356,16 +366,29 @@ class WebAuthnService:
 
         valkey = get_valkey()
         key = self._discoverable_challenge_key(challenge_id)
-        data = valkey.getdel_json(key)
-
-        if not data or len(data) == 0:
+        try:
+            data = valkey.getdel_json(key)
+        except json.JSONDecodeError:
+            # Only a corrupt payload is an "expired challenge"; Valkey outages
+            # must propagate so callers see infrastructure failure, not 4xx.
+            logger.warning("Corrupt discoverable WebAuthn challenge payload in Valkey; treating as expired", exc_info=True)
             return None
 
-        challenge_hex = data[0].get("challenge")
-        if not challenge_hex:
+        if not isinstance(data, list) or not data:
+            return None
+        entry = data[0]
+        if not isinstance(entry, dict):
+            logger.warning("Discoverable WebAuthn challenge payload was not an object; treating as expired")
+            return None
+        challenge_hex = entry.get("challenge")
+        if not isinstance(challenge_hex, str) or not challenge_hex:
             return None
 
-        return bytes.fromhex(challenge_hex)
+        try:
+            return bytes.fromhex(challenge_hex)
+        except (TypeError, ValueError):
+            logger.warning("Corrupt discoverable WebAuthn challenge hex in Valkey; treating as expired")
+            return None
 
     def _verify_credential_response(
         self,

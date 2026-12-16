@@ -81,10 +81,10 @@ logger = logging.getLogger(__name__)
 MAX_COLLAPSE_ATTEMPTS = 3
 
 # Pending manual collapse. A manual collapse requested while the user's
-# turn is in flight must not run mid-turn — turn messages commit only at turn
-# end, and the collapse recheck's last_turn_at is stamped at message arrival,
-# so the interleaving turn is invisible to it and would be orphaned from the
-# digest. The actions API entry defers instead: it writes this single flag and
+# turn is in flight must not run mid-turn — the turn's assistant messages
+# commit only at turn end (the user message commits at turn start), and the
+# collapse recheck's last_turn_at is stamped at message arrival, so the
+# interleaving turn's reply would be orphaned from the digest. The actions API entry defers instead: it writes this single flag and
 # returns; the completing turn's TurnCompletedEvent consumes it (see
 # SegmentCollapseHandler._handle_turn_completed). No timers, no polling loops
 # — the turn's own completion event is the trigger. The TTL only bounds a
@@ -454,9 +454,10 @@ class SegmentCollapseHandler:
         Queue a manual collapse behind the user's in-flight turn.
 
         Called by the actions API entry when the per-user turn lock is held:
-        collapsing mid-turn orphans that turn from the digest (turn messages
-        commit only at turn end, and the collapse recheck's last_turn_at is
-        stamped at message arrival, so it cannot see the interleaving turn).
+        collapsing mid-turn orphans that turn's reply from the digest (the
+        assistant messages commit only at turn end, and the collapse recheck's
+        last_turn_at is stamped at message arrival, so it cannot see the
+        interleaving turn).
         The single flag written here is consumed by _handle_turn_completed at
         the next TurnCompletedEvent — no timers, no polling: the completing
         turn itself triggers the deferred collapse.
@@ -501,8 +502,17 @@ class SegmentCollapseHandler:
             raw = valkey.get(key)
             if raw is None:
                 return
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                valkey.delete(key)
+                logger.error(
+                    "Queued manual collapse for user %s had a corrupt payload and "
+                    "was dropped; the scheduled timeout path still collapses the segment",
+                    event.user_id, exc_info=True,
+                )
+                return
             valkey.delete(key)
-            payload = json.loads(raw)
         except Exception:
             logger.error(
                 "Could not read the queued manual collapse for user %s; the "

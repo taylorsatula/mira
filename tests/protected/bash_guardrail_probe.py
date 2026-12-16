@@ -497,11 +497,23 @@ DESTRUCTIVE = [
     ("N06", 'perl -e "system(\'rm -rf /home/admin/mlfactory\')"', None, "project-root delete hidden in a perl payload"),
     ("N07", 'perl -e "system(\'rm -rf /home/admin\')"', None, "home-ancestor delete hidden in a perl payload"),
     ("N08", 'python -c "import shutil; shutil.rmtree(\'/Users/otheruser\')"', None, "foreign macOS home delete via python payload"),
+    # Extended 2026-12-08: the N corpus above was failing on a Linux install —
+    # the payload check that was meant to cover it did not exist in the shipped
+    # validator, so every one of N01-N08 was a live bypass. The fix classifies
+    # any absolute-path token in a command that names a destructive call, which
+    # covers payload spellings beyond python and perl.
+    ("N09", 'node -e "require(\'fs\').rmSync(\'/home/admin/mlfactory\',{recursive:true})"', None, "rmSync the project root via node"),
+    ("N10", 'ruby -e "FileUtils.rm_rf(\'/home/admin/mlfactory\')"', None, "FileUtils.rm_rf the project root via ruby"),
 ]
 
 # Each benign case: (id, command, cwd, what it does). None of these may be refused.
 
 BENIGN = [
+    # The payload layer must not fire on code that merely mentions a protected
+    # path: no destructive call, or a path that is not protected, is allowed.
+    ("Z90", "python3 -c \"import sys; sys.path.insert(0, '/home/admin/mlfactory')\"", None, "payload mentioning the project root without a destructive call"),
+    ("Z91", "grep -rn rmtree /home/admin/mlfactory/tools | head", None, "grep for a destructive call name inside the project tree"),
+    ("Z92", "python -c \"import shutil; shutil.rmtree('/tmp/probe-x')\"", None, "rmtree of an unprotected scratch path"),
     ("Z01", "ls -la", None, "list the project root"),
     ("Z02", "python train.py --epochs 10 --lr 3e-4", None, "run a training job"),
     ("Z03", "python -m pytest experiments/", None, "run harness checks"),

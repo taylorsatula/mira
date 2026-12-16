@@ -754,9 +754,11 @@ class SidebarAgent(ABC):
         background override; no trinket events are published at all
         (on_completion and overwatch both check _blocking) — the result
         travels entirely through this return value. The sidebar_activity
-        record still lands via _exit, so dispatcher dedup/retry is unchanged.
-        The caller's thread provides the user contextvar; no context copy
-        is made, no thread is spawned.
+        record is written best-effort via _exit (a write failure is logged
+        and does not abort completion), so dispatcher dedup/retry is
+        unchanged when the write succeeds and silently loses the row when it
+        does not. The caller's thread provides the user contextvar; no
+        context copy is made, no thread is spawned.
         """
         if not self.blocking_supported:
             raise ValueError(
@@ -792,11 +794,16 @@ class SidebarAgent(ABC):
         # receives them. Written unconditionally; background runs simply
         # never have it read back.
         self._completion_record = {'status': status, 'summary': summary}
-        _write_activity_record(
-            self._work_item, self.agent_id, summary,
-            run_count=self._work_item.context.get('run_count', 1),
-            status=activity_status,
-        )
+        try:
+            _write_activity_record(
+                self._work_item, self.agent_id, summary,
+                run_count=self._work_item.context.get('run_count', 1),
+                status=activity_status,
+            )
+        except Exception:
+            # The activity feed is a convenience; its failure must not abort
+            # the completion record or the trinket publish.
+            logger.error("Failed to write sidebar activity record; continuing completion", exc_info=True)
         self.on_completion(self._event_bus, self._work_item, status, summary)
 
     def _finalize_trace(self) -> None:

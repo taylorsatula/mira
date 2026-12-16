@@ -29,6 +29,11 @@ HYBRID_DEFAULT_LIMIT = 20
 HYBRID_DEFAULT_SIMILARITY_THRESHOLD = 0.5
 HYBRID_DEFAULT_MIN_IMPORTANCE = 0.1
 HYBRID_OVERSAMPLE_MULTIPLIER = 2
+# Ceiling on one search's two concurrent halves. A memory search is interactive:
+# a healthy one answers in well under a second, and a stalled database or
+# embedding provider never answers at all. The bound turns the second case into
+# a named error instead of a turn that hangs with no diagnostic.
+SEARCH_FUTURE_CEILING_SECONDS = 120
 
 # Intent-based weights: (bm25_weight, vector_weight)
 INTENT_RECALL_BM25 = 0.6
@@ -89,7 +94,7 @@ class HybridSearcher:
         # are independent Postgres round-trips; each opens its own pooled
         # session, so no shared-connection hazard. Context is copied so RLS
         # user scoping travels into the worker threads.
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, wait
         from contextvars import copy_context
 
         def _run_bm25():
@@ -107,11 +112,30 @@ class HybridSearcher:
                 min_importance=min_importance
             )
 
-        with ThreadPoolExecutor(max_workers=2) as executor:
+        # Constructed, not used as a context manager: __exit__ shuts down with
+        # wait=True, which would block on the very thread the ceiling stops
+        # waiting for.
+        executor = ThreadPoolExecutor(max_workers=2)
+        try:
             bm25_future = executor.submit(copy_context().run, _run_bm25)
             vector_future = executor.submit(copy_context().run, _run_vector)
+            _, not_done = wait([bm25_future, vector_future], timeout=SEARCH_FUTURE_CEILING_SECONDS)
+            if not_done:
+                stalled = ", ".join(
+                    name
+                    for future, name in ((bm25_future, "BM25"), (vector_future, "vector"))
+                    if future in not_done
+                )
+                raise RuntimeError(
+                    f"Hybrid search gave no answer within "
+                    f"{SEARCH_FUTURE_CEILING_SECONDS}s waiting on {stalled}. That is "
+                    "an unresponsive database or embedding provider, not an empty "
+                    "result set."
+                )
             bm25_results = bm25_future.result()
             vector_results = vector_future.result()
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
         weights = {
             "recall": (INTENT_RECALL_BM25, INTENT_RECALL_VECTOR),

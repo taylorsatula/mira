@@ -131,7 +131,7 @@ def check_remote_update(request: Request) -> UpdateCheckResponse:
                 checked_at=format_utc_iso(utc_now())
             )
     except Exception:
-        pass
+        logger.warning("check_remote_update: upstream miraos.org check failed; reporting no update", exc_info=True)
 
     return UpdateCheckResponse(
         update_available=False,

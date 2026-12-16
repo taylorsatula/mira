@@ -11,13 +11,14 @@ inline only for `INLINE_IMAGE_MIME_TYPES` and sends `nosniff`, while any other
 stored type is forced to an octet-stream attachment, so a stored `text/html`
 cannot execute as stored XSS. `/files` is always an attachment.
 
-The provider-supplied filename passes through `FILENAME_SAFE_PATTERN` before it
-reaches a `Content-Disposition` header, and both routes send
+The provider-supplied filename is emitted as a latin-1-safe ASCII fallback in
+`filename=` plus an RFC 5987 `filename*` carrying the real name, and both routes send
 `Cache-Control: no-store`.
 """
 import json
 import re
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
@@ -37,8 +38,18 @@ INLINE_IMAGE_MIME_TYPES = frozenset({
     "image/webp",
 })
 
-# Strips quotes/newlines from the provider-supplied filename to prevent header injection.
-FILENAME_SAFE_PATTERN = re.compile(r'[^\w.()\- ]')
+# Content-Disposition is built for latin-1 transport: an ASCII fallback in
+# filename= plus an RFC 5987 filename* carrying the real name. The fallback
+# strips quotes and non-latin-1 chars; filename* percent-encodes UTF-8.
+_FILENAME_FALLBACK_PATTERN = re.compile(r'[^\x20-\x7e]')
+
+
+def _content_disposition(disposition_type: str, filename: str) -> str:
+    fallback = _FILENAME_FALLBACK_PATTERN.sub('_', filename).replace('"', '_').replace('\\', '_') or 'download'
+    # A lone surrogate in the provider-supplied name would make quote() raise
+    # UnicodeEncodeError; replace it with U+FFFD so the header always builds.
+    safe_name = filename.encode('utf-8', errors='replace').decode('utf-8')
+    return f"{disposition_type}; filename=\"{fallback}\"; filename*=UTF-8''{quote(safe_name, safe='')}"
 
 
 @router.get("/files/{file_id}")
@@ -70,13 +81,14 @@ def download_file(
 
     meta: dict[str, str] = json.loads(meta_files[0].read_text())
     original_filename = meta.get("filename", "download")
+    if not isinstance(original_filename, str) or not original_filename:
+        original_filename = "download"
 
     return FileResponse(
         path=file_path,
-        filename=original_filename,
         media_type="application/octet-stream",
         headers={
-            "Content-Disposition": f'attachment; filename="{original_filename}"',
+            "Content-Disposition": _content_disposition("attachment", original_filename),
             "Cache-Control": "no-store",
         }
     )
@@ -113,12 +125,14 @@ def view_image(
     meta: dict[str, str] = json.loads(meta_files[0].read_text())
     mime_type = (meta.get("mime_type") or "").strip().lower()
     # Never trust the stored MIME for inline rendering: only whitelisted image types stay inline; everything else is a forced download.
-    safe_filename = FILENAME_SAFE_PATTERN.sub("_", meta.get("filename", "image"))
+    raw_filename = meta.get("filename", "image")
+    if not isinstance(raw_filename, str) or not raw_filename:
+        raw_filename = "image"
     if mime_type in INLINE_IMAGE_MIME_TYPES:
-        disposition = f'inline; filename="{safe_filename}"'
+        disposition = _content_disposition("inline", raw_filename)
     else:
         mime_type = "application/octet-stream"
-        disposition = f'attachment; filename="{safe_filename}"'
+        disposition = _content_disposition("attachment", raw_filename)
 
     return FileResponse(
         path=file_path,

@@ -239,6 +239,7 @@
 	var pauseLabel = document.getElementById('sidebar-pause-label');
 
 	function updateSidebarPauseUI(isPaused, hasSegment) {
+		if (!pauseBtn || !pauseLabel) return;
 		pauseBtn.style.display = hasSegment ? '' : 'none';
 		if (isPaused) {
 			pauseBtn.classList.add('paused');
@@ -254,10 +255,10 @@
 	var collapseBtn = document.getElementById('sidebar-collapse-btn');
 
 	if (isOnChatPage()) {
-		pauseBtn.addEventListener('click', function() {
+		if (pauseBtn) pauseBtn.addEventListener('click', function() {
 			window.inactivityWarningManager.togglePause();
 		});
-		collapseBtn.addEventListener('click', function() {
+		if (collapseBtn) collapseBtn.addEventListener('click', function() {
 			window.Functions.collapseSegment();
 		});
 
@@ -269,7 +270,7 @@
 			});
 			updateSidebarPauseUI(manager.isPaused, manager.hasActiveSegment);
 		});
-	} else {
+	} else if (collapseBtn) {
 		collapseBtn.style.display = 'none';
 	}
 })();

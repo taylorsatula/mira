@@ -25,6 +25,8 @@ one extra synthesis per user. `synthesize_and_store` does raise on
 infrastructure failure and on an empty result, so the collapse handler logs a
 real error instead of silently storing nothing.
 """
+import hashlib
+import json
 import logging
 from typing import Optional
 from uuid import UUID, uuid4
@@ -245,9 +247,18 @@ def refine_portrait(user_id: str, instructions: str) -> dict[str, str]:
     preview_id = str(uuid4())
     valkey_key = f"{_PORTRAIT_PREVIEW_PREFIX}:{user_id}:{preview_id}"
 
+    # The preview carries a marker of the portrait it was built from. An
+    # automatic synthesis can rewrite the stored portrait while a preview sits
+    # in Valkey, and accepting then would silently discard the newer text — the
+    # same compare-and-set Persona's revisions use.
+    payload = json.dumps({
+        "text": proposed,
+        "parent": _parent_marker(current),
+    })
+
     from clients.valkey_client import get_valkey_client
     valkey = get_valkey_client()
-    valkey.setex(valkey_key, PREVIEW_TTL_SECONDS, proposed)
+    valkey.setex(valkey_key, PREVIEW_TTL_SECONDS, payload)
 
     logger.info(
         "Portrait preview created for user %s: preview_id=%s, %d chars",
@@ -268,7 +279,13 @@ def accept_portrait(user_id: str, preview_id: str) -> None:
         user_id: UUID string for the user
         preview_id: Opaque ID returned by refine_portrait()
     """
-    proposed = _pop_preview(user_id, preview_id)
+    proposed, parent = _pop_preview(user_id, preview_id)
+
+    current = _read_portrait_strict(user_id)
+    if _parent_marker(current) != parent:
+        raise ValueError(
+            "The portrait changed after this preview was created; generate a new preview"
+        )
 
     _save_portrait(user_id, proposed)
     _invalidate_portrait_cache(user_id)
@@ -302,13 +319,19 @@ def decline_portrait(user_id: str, preview_id: str) -> None:
     )
 
 
-def _pop_preview(user_id: str, preview_id: str, required: bool = True) -> Optional[str]:
+def _pop_preview(
+    user_id: str, preview_id: str, required: bool = True
+) -> Optional[tuple[str, str]]:
     """
     Fetch and delete a portrait preview from Valkey (single-consume).
 
     Validates that the preview belongs to the requesting user and hasn't expired.
-    Returns the portrait text, or None when the key is missing and required is
-    False. Raises ValueError if not found and required is True.
+    Returns (text, parent_marker), or None when the key is missing and required
+    is False. Raises ValueError if not found and required is True.
+
+    A payload that is not the current JSON shape is treated as expired: the only
+    way to see one is a preview written before this contract existed, and
+    accepting it would skip the parent check this function exists to supply.
 
     Args:
         user_id: UUID string for the user
@@ -322,8 +345,8 @@ def _pop_preview(user_id: str, preview_id: str, required: bool = True) -> Option
     from clients.valkey_client import get_valkey_client
     valkey = get_valkey_client()
 
-    proposed = valkey.getdel(valkey_key)
-    if proposed is None:
+    payload = valkey.getdel(valkey_key)
+    if payload is None:
         if not required:
             return None
         raise ValueError(
@@ -331,10 +354,35 @@ def _pop_preview(user_id: str, preview_id: str, required: bool = True) -> Option
             "Please generate a new preview."
         )
 
-    if isinstance(proposed, bytes):
-        proposed = proposed.decode("utf-8")
+    if isinstance(payload, bytes):
+        payload = payload.decode("utf-8")
 
-    return proposed
+    try:
+        decoded = json.loads(payload)
+        return decoded["text"], decoded["parent"]
+    except (TypeError, ValueError, KeyError) as error:
+        raise ValueError(
+            "Portrait preview is not readable and may have expired; generate a new preview."
+        ) from error
+
+
+def _parent_marker(portrait: str) -> str:
+    """Identity of the portrait text a preview was built from."""
+    return hashlib.sha256(portrait.encode("utf-8")).hexdigest()
+
+
+def _read_portrait_strict(user_id: str) -> str:
+    """Read the stored portrait, raising rather than reporting empty on failure.
+
+    `read_portrait` returns "" for a database failure, which is right for working
+    memory and wrong here: an unreadable parent would let a stale preview through
+    the compare-and-set.
+    """
+    from clients.postgres_client import PostgresClient
+
+    db = PostgresClient('mira_service', user_id=user_id)
+    row = db.execute_single("SELECT portrait FROM users WHERE id = %s", (user_id,))
+    return (row.get("portrait") or "") if row else ""
 
 
 def _load_prompt_file(filename: str) -> str:

@@ -142,7 +142,7 @@ list_cleared_files() {
     # "./" keeps a top-level name that starts with "-" from reading as a find
     # option; it is stripped again before printing.
     while IFS= read -r -d '' name; do
-        names=(${names[@]+"${names[@]}"} "./${name}")
+        names+=("./${name}")
     done < <(_cleared_top_level_names "$dir")
     [ "${#names[@]}" -gt 0 ] || return 0
     (

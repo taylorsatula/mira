@@ -80,7 +80,7 @@ setup_from_env_vars() {
     export CONFIG_GLOBAL_MEMORY_STORE_TOKEN="${MIRA_GLOBAL_MEMORY_STORE_TOKEN:-}"
     export CONFIG_PROVIDER_NAME="${MIRA_PROVIDER_NAME:-Lunaroute}"
     export CONFIG_KAGI_KEY="${MIRA_KAGI_KEY:-}"
-    export CONFIG_DB_PASSWORD="${MIRA_DB_PASSWORD:-changethisifdeployingpwd}"
+    export CONFIG_DB_PASSWORD="${MIRA_DB_PASSWORD:-}"
     export CONFIG_OFFLINE_MODE="no"
 
     # Set provider endpoint based on name if not explicitly provided
@@ -138,6 +138,11 @@ setup_from_env_vars() {
     print_info "  Provider Key: ****${CONFIG_PROVIDER_KEY: -4}"
 }
 
+# Escape a value for interpolation into a single-quoted SQL literal ('' doubling).
+_sql_escape() {
+    printf '%s' "$1" | sed "s/'/''/g"
+}
+
 # Service Initialization
 
 init_postgresql() {
@@ -147,16 +152,36 @@ init_postgresql() {
     chown -R postgres:postgres /var/lib/postgresql
     chmod 700 /var/lib/postgresql/17/main
 
-    # Initialize PostgreSQL data directory if empty or missing config
+    # Initialize PostgreSQL data directory for the s6 runner, which starts
+    # `postgres -D <pgdata>` and therefore needs the config INSIDE the data
+    # directory. The image ships one from the distro package that
+    # `apt-get install postgresql-17` created: its postgresql.conf lives in
+    # /etc/postgresql/17/main (Debian layout) and its cluster is a build
+    # artifact, not user data.
     if [ ! -f /var/lib/postgresql/17/main/postgresql.conf ]; then
         print_step "Initializing PostgreSQL data directory..."
 
-        # Clear any partial state from previous failed attempts
-        rm -rf /var/lib/postgresql/17/main/*
+        # A cluster this script did not create is data. Vault's init-keys file
+        # is the first-boot gate (see the caller): when it exists this is not a
+        # first boot, so a data directory without our postgresql.conf is
+        # damage, and destroying it would take the operator's database with it.
+        # A PG_VERSION alone is not evidence either way — the image ships one,
+        # and initdb writes it before anything else — so the gate decides.
+        if [ -f /opt/vault/init-keys.txt ]; then
+            print_error "/var/lib/postgresql/17/main has no postgresql.conf but Vault is already initialized, so this is not a first boot; refusing to destroy a cluster this script did not create. Inspect it, or start from an empty pgdata volume."
+            exit 1
+        fi
+        # Not a first boot's data: empty it so the package cluster's layout
+        # cannot leave entries behind and make initdb refuse a non-empty
+        # target. The contents, not the directory — this path is the pgdata
+        # volume's mount point, and removing it fails with "Device or resource
+        # busy". find -mindepth 1 also takes the dot entries `rm *` misses.
+        find /var/lib/postgresql/17/main -mindepth 1 -delete \
+            || find /var/lib/postgresql/17/main -mindepth 1 -exec rm -rf {} +
+        chown postgres:postgres /var/lib/postgresql/17/main
+        chmod 700 /var/lib/postgresql/17/main
 
-        sudo -u postgres /usr/lib/postgresql/17/bin/initdb -D /var/lib/postgresql/17/main
-
-        if [ $? -ne 0 ]; then
+        if ! sudo -u postgres /usr/lib/postgresql/17/bin/initdb -D /var/lib/postgresql/17/main; then
             print_error "initdb failed"
             exit 1
         fi
@@ -194,11 +219,17 @@ EOF
 
     # Provision roles and database. The schema is a pure DDL contract that
     # assumes both already exist and targets an empty database. The roles are
-    # created with the default sentinel password because pg_hba below uses
+    # created with the resolved password because pg_hba below uses
     # scram-sha-256 for TCP: a passwordless role could never authenticate the
-    # postgresql:// URLs that init_vault stores in Vault.
+    # postgresql:// URLs that init_vault stores in Vault. An install that never
+    # set MIRA_DB_PASSWORD gets a generated one here — this function runs only
+    # on the first boot, so the value is generated exactly once.
+    if [ -z "$CONFIG_DB_PASSWORD" ]; then
+        CONFIG_DB_PASSWORD=$(generate_db_password) || exit 1
+        print_info "Generated a random database password"
+    fi
     print_step "Provisioning database roles and database..."
-    sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 -c "DO \$roles\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_admin') THEN CREATE ROLE mira_admin LOGIN PASSWORD 'changethisifdeployingpwd' BYPASSRLS; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_dbuser') THEN CREATE ROLE mira_dbuser LOGIN PASSWORD 'changethisifdeployingpwd'; END IF; END \$roles\$;"
+    sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 -c "DO \$roles\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_admin') THEN CREATE ROLE mira_admin LOGIN PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")' BYPASSRLS; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_dbuser') THEN CREATE ROLE mira_dbuser LOGIN PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")'; END IF; END \$roles\$;"
     # Guard so a first boot that crashed before the schema ran resumes instead
     # of dying on "database already exists" (matches deploy/postgresql.sh). A
     # crash mid-schema still fails fast on the schema's emptiness guard.
@@ -227,7 +258,7 @@ EOF
         exit 1
     fi
     print_step "Routing all five model_configs at $CONFIG_PROVIDER_NAME..."
-    sudo -u postgres psql -d mira_service -v ON_ERROR_STOP=1 -c "UPDATE model_configs SET dialect_name = 'openai', endpoint_url = '$CONFIG_PROVIDER_ENDPOINT', model = '$CONFIG_PROVIDER_MODEL', api_key_name = 'subcortical_key' WHERE name IN ('primary', 'fast', 'batch', 'assessment', 'other');"
+    sudo -u postgres psql -d mira_service -v ON_ERROR_STOP=1 -c "UPDATE model_configs SET dialect_name = 'openai', endpoint_url = '$(_sql_escape "$CONFIG_PROVIDER_ENDPOINT")', model = '$(_sql_escape "$CONFIG_PROVIDER_MODEL")', api_key_name = 'subcortical_key' WHERE name IN ('primary', 'fast', 'batch', 'assessment', 'other');"
 
     # One provider model serves all five routes here, so one read of its limits
     # states both the window the app is told about (written to systemone.env by
@@ -255,12 +286,11 @@ EOF
         print_warning "Provider limits unreadable (reason above); the app falls back to its own window defaults and the seeded route ceilings stand"
     fi
 
-    # Update passwords if custom password provided
-    if [ "$CONFIG_DB_PASSWORD" != "changethisifdeployingpwd" ]; then
-        print_step "Setting custom database password..."
-        sudo -u postgres psql -c "ALTER ROLE mira_admin WITH PASSWORD '$CONFIG_DB_PASSWORD';"
-        sudo -u postgres psql -c "ALTER ROLE mira_dbuser WITH PASSWORD '$CONFIG_DB_PASSWORD';"
-    fi
+    # ALTER is unconditional and idempotent: the roles may predate this boot
+    # (a resumed first boot), and an existing role is skipped by the guard above.
+    print_step "Setting the database password on both roles..."
+    sudo -u postgres psql -c "ALTER ROLE mira_admin WITH PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")';"
+    sudo -u postgres psql -c "ALTER ROLE mira_dbuser WITH PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")';"
 
     # Stop PostgreSQL (s6 will manage it from here)
     print_step "Stopping temporary PostgreSQL instance..."
@@ -351,15 +381,9 @@ init_vault() {
 
     # Percent-encode reserved characters so the embedded password forms
     # a valid URL credential (standard URL parsers percent-decode userinfo).
-    DB_PASSWORD_URL_ENC=""
-    local _pw="${CONFIG_DB_PASSWORD}" _i _c
-    for ((_i = 0; _i < ${#_pw}; _i++)); do
-        _c=${_pw:_i:1}
-        case "$_c" in
-            [A-Za-z0-9._~-]) DB_PASSWORD_URL_ENC+="$_c" ;;
-            *) printf -v _c '%%%02X' "'$_c"; DB_PASSWORD_URL_ENC+="$_c" ;;
-        esac
-    done
+    # Byte-wise percent-encoding of the UTF-8 bytes (python3 is guaranteed
+    # in the image); a non-ASCII password must not encode code points.
+    DB_PASSWORD_URL_ENC=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-"))' "$CONFIG_DB_PASSWORD") || { print_error "Failed to percent-encode the database password (python3 unavailable or failed); aborting before Vault is written"; exit 1; }
     vault kv put secret/mira/database \
         admin_url="postgresql://mira_admin:${DB_PASSWORD_URL_ENC}@localhost:5432/mira_service" \
         service_url="postgresql://mira_dbuser:${DB_PASSWORD_URL_ENC}@localhost:5432/mira_service" \

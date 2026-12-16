@@ -61,7 +61,8 @@ class UserCredentialService:
         existing = dm.select(
             'credentials',
             'credential_type = :ctype AND service_name = :service',
-            {'ctype': credential_type, 'service': service_name}
+            {'ctype': credential_type, 'service': service_name},
+            columns=['credential_type', 'service_name', 'created_at', 'updated_at', 'metadata'],
         )
 
         from utils.timezone_utils import utc_now, format_utc_iso
@@ -117,7 +118,8 @@ class UserCredentialService:
         results = dm.select(
             'credentials',
             'credential_type = :ctype AND service_name = :service',
-            {'ctype': credential_type, 'service': service_name}
+            {'ctype': credential_type, 'service': service_name},
+            columns=['credential_type', 'service_name', 'created_at', 'updated_at', 'metadata'],
         )
         if not results:
             return {}
@@ -145,7 +147,10 @@ class UserCredentialService:
         dm = get_user_data_manager(self.user_id)
         dm._ensure_credentials_table()
 
-        results = dm.select('credentials')
+        results = dm.select(
+            'credentials',
+            columns=['credential_type', 'service_name', 'created_at', 'updated_at', 'metadata'],
+        )
 
         credentials = {}
         for row in results:

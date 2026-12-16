@@ -66,7 +66,7 @@ sudo -n systemctl start vault vault-unseal
 echo "== 6. home (instance credentials; remapped to $VM_USER) =="
 TMP=$(mktemp -d)
 tar -C "$TMP" -xzf "$SRC/home-ubuntu.tar.gz"
-for f in MIRA_credentials.txt .vault-token; do
+for f in .vault-token; do
   [ -f "$TMP"/*/$f ] && sudo -n cp "$TMP"/*/$f "/home/$VM_USER/" && sudo -n chown "$VM_USER:$VM_USER" "/home/$VM_USER/$f"
 done
 rm -rf "$TMP"

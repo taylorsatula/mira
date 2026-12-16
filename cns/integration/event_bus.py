@@ -70,7 +70,7 @@ class EventBus:
             event: Domain event object to publish
         """
         event_type = event.__class__.__name__
-        logger.debug(f"Publishing event: {event_type} - {event}")
+        logger.debug(f"Publishing event: {event_type}")
         
         if event_type in self._subscribers:
             # Delivery is at-most-once by design: subscriber failures are

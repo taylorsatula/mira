@@ -108,9 +108,36 @@ def _extract_json(text: str) -> Dict:
     fenced = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.DOTALL)
     if fenced:
         return json.loads(fenced.group(1))
-    match = re.search(r'\{.*\}', text, re.DOTALL)
-    if match:
-        return json.loads(match.group(0))
+    # First balanced {...} block, string-aware; a greedy regex spans multiple
+    # objects and fails json.loads on the whole blob.
+    start = text.find('{')
+    while start != -1:
+        depth = 0
+        in_str = False
+        escape = False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if in_str:
+                if escape:
+                    escape = False
+                elif ch == '\\':
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(text[start:i + 1])
+                    except json.JSONDecodeError:
+                        # Balanced but not JSON; keep scanning for the next object.
+                        break
+        start = text.find('{', start + 1)
     raise ValueError(f"No JSON object found in LLM response: {text[:200]!r}")
 
 

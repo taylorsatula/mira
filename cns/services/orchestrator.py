@@ -1,8 +1,10 @@
 """
 The turn engine: one user message in, a streamed model turn out.
 
-`process_message` is the entry both transports call. It stages the accepted
-user message in the `UnitOfWork` before any model work, surfaces memories,
+`process_message` is the entry both transports call. It commits the accepted
+user message before any model work — a crash mid-turn must not erase what the
+user typed, and the assistant rows still commit as one batch at turn end —
+surfaces memories,
 composes the system prompt, runs the model behind the `primary` route plus the
 local tool loop, and then persists one assistant message per provider step,
 under that step's own `entry_id`. Timestamps are monotonic microsecond offsets
@@ -488,7 +490,8 @@ class ContinuumOrchestrator:
 
             if not persisted_tool_ids or TOMBSTONE_MODE:
                 continue
-            assert result is not None
+            if result is None:
+                raise RuntimeError("tool-loop step missing its CompleteEvent result at persist time")
             for tool_call in result.tool_calls:
                 interaction = completed_by_tool_id.get(tool_call.id)
                 if interaction is None or tool_call.id not in persisted_tool_ids:
@@ -600,11 +603,7 @@ class ContinuumOrchestrator:
         ]
 
         # The notification center changes every turn, so it sits after the
-        # last stable assistant message.
-        for i in range(len(stable_messages) - 1, -1, -1):
-            if stable_messages[i].get("role") == "assistant":
-                break
-
+        # stable prefix and immediately before the current user message.
         complete_messages = [
             *stable_messages,
             {"role": "assistant", "content": [{"type": "text", "text": notification_center, "cache": "1h"}]},
@@ -1133,6 +1132,15 @@ class ContinuumOrchestrator:
             metadata=user_msg_obj.metadata,
         )
         unit_of_work.add_messages(persist_user_msg)
+        # Commit it now, not at turn end. A crash or a database failure mid-turn
+        # used to erase the user's message with no server-side record; the
+        # assistant rows still commit as one batch at turn end, so a dead turn
+        # leaves an unanswered user message that history shows and the user can
+        # resend. The request's consecutive-user-turn merge
+        # (live_context_compaction_service._coalesce_adjacent_user_turns) is
+        # what keeps that orphan from wedging every later turn on providers
+        # that reject two user turns in a row.
+        unit_of_work.commit()
 
         text_for_context = user_message
         if isinstance(user_message, list):
@@ -1197,7 +1205,7 @@ class ContinuumOrchestrator:
                     logger.info(f"Effort override active: {effort_str}")
             except Exception:
                 # The override is optional — a Valkey outage must not stop the turn.
-                pass
+                logger.warning("effort override read failed; proceeding without it", exc_info=True)
 
             def compose_messages() -> list[dict[str, object]]:
                 return self._compose_llm_messages(continuum, system_prompt)

@@ -14,6 +14,14 @@ halt stops later parallel calls from starting but never abandons one already
 running: the batch drains every started sibling's terminal event, then
 re-raises the deferred cancel.
 
+The parallel batch is bounded: `as_completed` carries `TOOL_BATCH_CEILING_SECONDS`,
+a ceiling above the longest legitimate single tool call, so a wedged dependency
+cannot hold the turn forever. A tool that outlives it is reported to the model
+as an error result — the provider conversation still needs a terminal result for
+every call it issued — and the executor is shut down without waiting, because
+`shutdown(wait=True)` would block on the very thread the ceiling exists to stop
+waiting for.
+
 `CircuitBreaker.should_continue` trips only when the same tool fails twice on
 the same input hash. `ToolReportedError.from_result` is what makes a tool's
 structured `success: False` count as that failure; without it the breaker sees
@@ -46,6 +54,11 @@ from tools.repo import ParameterError
 from utils.user_context import check_cancelled, get_cancel_event
 
 logger = logging.getLogger(__name__)
+
+# Ceiling on one parallel tool batch. bash_tool's own maximum run is 3601s, so
+# anything shorter turns a legitimate long command into a false failure; this
+# sits above it and exists only to end an unwinnable wait.
+TOOL_BATCH_CEILING_SECONDS = 3700
 
 
 class ToolReportedError(RuntimeError):
@@ -172,7 +185,12 @@ class ToolLoopExecutor:
             check_cancelled()
             context = copy_context()
             deferred_cancel: GenerationCancelled | None = None
-            with concurrent.futures.ThreadPoolExecutor() as executor:
+            finished: set[concurrent.futures.Future] = set()
+            # Constructed, never used as a context manager: __exit__ shuts down
+            # with wait=True, which blocks on the wedged thread the ceiling
+            # below exists to stop waiting for.
+            executor = concurrent.futures.ThreadPoolExecutor()
+            try:
                 futures = {}
                 for tool_call in parallel:
                     # A halt must stop later calls from starting, but never
@@ -188,7 +206,9 @@ class ToolLoopExecutor:
                         tool_id=tool_call.id,
                         arguments=dict(tool_call.input),
                     )
-                for future in concurrent.futures.as_completed(futures):
+                for future in concurrent.futures.as_completed(
+                    futures, timeout=TOOL_BATCH_CEILING_SECONDS
+                ):
                     try:
                         execution = future.result()
                     except GenerationCancelled as cancelled:
@@ -199,9 +219,45 @@ class ToolLoopExecutor:
                         # re-raised after the batch (the aborted tool has no
                         # result of its own to report).
                         deferred_cancel = cancelled
+                        finished.add(future)
                         continue
+                    finished.add(future)
                     self._emit_tool_result(execution, breaker, results)
                     yield from self._events_for_tool_execution(execution)
+            except concurrent.futures.TimeoutError:
+                logger.error(
+                    "Parallel tool batch exceeded its %ds ceiling; reporting the "
+                    "unfinished calls as errors so the turn can end",
+                    TOOL_BATCH_CEILING_SECONDS,
+                )
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
+
+            # Every call the provider issued needs a terminal result, including
+            # one that never finished — an unanswered tool_call id is a request
+            # the next provider would reject.
+            for future, tool_call in futures.items():
+                if future in finished:
+                    continue
+                logger.error(
+                    "Tool %s (call %s) did not finish within %ds; reporting it as an error",
+                    tool_call.tool_name, tool_call.id, TOOL_BATCH_CEILING_SECONDS,
+                )
+                abandoned = ToolExecutionResult(
+                    tool_call,
+                    f"Error: {tool_call.tool_name} did not finish within "
+                    f"{TOOL_BATCH_CEILING_SECONDS} seconds and was abandoned. "
+                    "The dependency it waits on is unresponsive; retry later "
+                    "or use a different approach.",
+                    None,
+                    None,
+                    TimeoutError(
+                        f"{tool_call.tool_name} exceeded "
+                        f"{TOOL_BATCH_CEILING_SECONDS}s"
+                    ),
+                )
+                self._emit_tool_result(abandoned, breaker, results)
+                yield from self._events_for_tool_execution(abandoned)
             if deferred_cancel is not None:
                 raise deferred_cancel
             check_cancelled()

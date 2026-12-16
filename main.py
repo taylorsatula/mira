@@ -604,6 +604,7 @@ def create_app() -> FastAPI:
 
     # Ungated: the multi-mode email sign-in lands here before any session exists.
     @app.get("/verify-magic-link", include_in_schema=False)
+    @app.get("/verify-magic-link/", include_in_schema=False)
     async def serve_verify_magic_link():
         return FileResponse(UI_BROWSER_DIR / "verify-magic-link" / "index.html")
 

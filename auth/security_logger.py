@@ -2,7 +2,7 @@
 
 `SecurityLogger.log_event` is the single place that decides what identifying data
 leaves the process for an auth event: the email is partially masked by
-`_sanitize_email` (enough of the local part to spot a pattern, never the whole
+`sanitize_email` (enough of the local part to spot a pattern, never the whole
 address), the user agent is truncated, and fields the caller left unset are
 dropped instead of being logged as `None`. Success logs at info, failure at
 warning.
@@ -21,6 +21,24 @@ from utils.timezone_utils import utc_now
 logger = logging.getLogger(__name__)
 
 
+def sanitize_email(email: str) -> str:
+    """Mask an address to enough of the local part to spot a pattern, never the whole value."""
+    if not email or '@' not in email:
+        return "***"
+
+    local, domain = email.split('@', 1)
+
+    if len(local) <= 5:
+        if len(local) <= 2:
+            sanitized_local = "*" * len(local)
+        else:
+            sanitized_local = local[0] + "*" * (len(local) - 2) + local[-1]
+    else:
+        sanitized_local = local[:2] + "*" * (len(local) - 5) + local[-3:]
+
+    return f"{sanitized_local}@{domain}"
+
+
 class SecurityLogger:
     """Log security events without exposing sensitive data."""
 
@@ -29,20 +47,7 @@ class SecurityLogger:
 
     def _sanitize_email(self, email: str) -> str:
         """Sanitize email showing partial info for pattern detection."""
-        if not email or '@' not in email:
-            return "***"
-
-        local, domain = email.split('@', 1)
-
-        if len(local) <= 5:
-            if len(local) <= 2:
-                sanitized_local = "*" * len(local)
-            else:
-                sanitized_local = local[0] + "*" * (len(local) - 2) + local[-1]
-        else:
-            sanitized_local = local[:2] + "*" * (len(local) - 5) + local[-3:]
-
-        return f"{sanitized_local}@{domain}"
+        return sanitize_email(email)
 
     def log_event(
         self,

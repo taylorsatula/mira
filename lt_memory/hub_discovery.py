@@ -23,7 +23,7 @@ as "this arm had nothing", so a broken match is indistinguishable from a quiet
 turn and belongs in the logs, not in an exception.
 """
 import logging
-from typing import List, Set
+from typing import Dict, List, Set
 from uuid import UUID
 
 import numpy as np
@@ -95,10 +95,12 @@ class HubDiscoveryService:
             logger.debug("No matching entities found in database")
             return []
 
-        # Cap matched entities to prevent explosion
+        # Cap matched entities to prevent explosion; the list is in extraction
+        # order, so the cap keeps the entities the extractor named first.
         if len(matched_entity_ids) > max_matched_entities:
-            matched_entity_ids = set(list(matched_entity_ids)[:max_matched_entities])
+            matched_entity_ids = matched_entity_ids[:max_matched_entities]
             logger.debug(f"Capped matched entities to {max_matched_entities}")
+        matched_entity_ids = set(matched_entity_ids)
 
         logger.debug(f"Matched {len(matched_entity_ids)} entities from {len(extracted_entities)} extracted")
 
@@ -131,7 +133,7 @@ class HubDiscoveryService:
         self,
         entity_names: List[str],
         similarity_threshold: float
-    ) -> Set[UUID]:
+    ) -> List[UUID]:
         """
         Match extracted entity names to database entities using pg_trgm fuzzy matching.
 
@@ -142,9 +144,18 @@ class HubDiscoveryService:
             similarity_threshold: Minimum trigram similarity (0.0-1.0)
 
         Returns:
-            Set of matched entity UUIDs
+            List of matched entity UUIDs, in extraction order (exact matches
+            first, then fuzzy matches, each in the order the names were
+            extracted).
         """
-        matched_ids: Set[UUID] = set()
+        matched_ids: List[UUID] = []
+        seen: Set[UUID] = set()
+
+        def _add(entity_id: UUID) -> None:
+            if entity_id not in seen:
+                seen.add(entity_id)
+                matched_ids.append(entity_id)
+
         if not entity_names:
             return matched_ids
 
@@ -153,21 +164,27 @@ class HubDiscoveryService:
         # set_config RLS round-trip per name.
         with self.db.session_manager.get_session(get_current_user_id()) as session:
             # DISTINCT ON keeps one row per name when duplicate names exist.
+            lowered = [n.lower() for n in entity_names]
             exact_rows = session.execute_query("""
-                SELECT DISTINCT ON (name) id, name
+                SELECT DISTINCT ON (lower(name)) id, name
                 FROM entities
-                WHERE name = ANY(%(names)s)
+                WHERE lower(name) = ANY(%(names)s)
                   AND is_archived = FALSE
-            """, {'names': list(entity_names)})
-            exact_names: Set[str] = set()
+            """, {'names': lowered})
+            exact_by_lower: Dict[str, UUID] = {}
             for row in exact_rows:
-                matched_ids.add(row['id'])
-                exact_names.add(row['name'])
-                logger.debug(f"Exact matched entity '{row['name']}'")
+                exact_by_lower[row['name'].lower()] = row['id']
+            exact_names: Set[str] = set()
+            for name in entity_names:
+                entity_id = exact_by_lower.get(name.lower())
+                if entity_id is not None:
+                    _add(entity_id)
+                    exact_names.add(name.lower())
+                    logger.debug(f"Exact matched entity '{name}'")
 
             # Trigram similarity fallback: best match per unmatched name via
             # a lateral join — one statement instead of one query per name.
-            remaining = [n for n in entity_names if n not in exact_names]
+            remaining = [n for n in entity_names if n.lower() not in exact_names]
             if remaining:
                 fuzzy_rows = session.execute_query("""
                     SELECT n.name AS query_name, e.id, e.name,
@@ -185,12 +202,17 @@ class HubDiscoveryService:
                     'names': remaining,
                     'threshold': similarity_threshold
                 })
+                fuzzy_by_query: Dict[str, UUID] = {}
                 for row in fuzzy_rows:
-                    matched_ids.add(row['id'])
+                    fuzzy_by_query[row['query_name']] = row['id']
                     logger.debug(
                         f"Fuzzy matched '{row['query_name']}' → '{row['name']}' "
                         f"(similarity: {row['sim_score']:.3f})"
                     )
+                for name in remaining:
+                    entity_id = fuzzy_by_query.get(name)
+                    if entity_id is not None:
+                        _add(entity_id)
 
         return matched_ids
 

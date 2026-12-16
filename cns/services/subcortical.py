@@ -498,8 +498,13 @@ class SubcorticalLayer:
         Persist raw prompt/response pairs for fine-tuning curation.
 
         Saves to data/users/{user_id}/subcortical_debuglogs/{YYYY-MM-DD}.jsonl
-        with '------------------' delimiters between invocations.
+        with '------------------' delimiters between invocations. Off unless
+        config.api.subcortical_debug_dumps is set: the record carries the
+        user's message and the surfaced memory text verbatim.
         """
+        from config import config
+        if not config.api.subcortical_debug_dumps:
+            return
         try:
             from utils.user_context import get_current_user_id
             user_id = get_current_user_id()

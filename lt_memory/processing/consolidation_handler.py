@@ -15,8 +15,15 @@ link bundles pointing at the sources are rewritten onto the new id, and every
 memory that linked to a source — inbound or outbound — is re-read and rewritten
 on its own side. When several sources collapse onto the one new target, a side
 keeps the most recent entry (compared by ``created_at``), the same dedupe rule
-the bundle collection uses. Sources are archived last, so a failure before that
-point leaves both the new memory and the old ones readable.
+the bundle collection uses.
+
+Every write lands in one transaction: the rollup, its entity links, the
+counters, the annotation, the rewritten neighbours and the source archives.
+A failure anywhere rolls all of it back, so a failed merge leaves the sources
+unarchived and readable with no half-built rollup beside them. The reads and the
+embedding call happen before the transaction opens — they run on their own
+connections or over the network, and neither belongs inside it. Dead-link
+cleanup runs after the commit, for the same reason.
 """
 import logging
 import statistics
@@ -107,6 +114,17 @@ class ConsolidationHandler:
             all_inbound_links.extend(memory.inbound_links)
             all_outbound_links.extend(memory.outbound_links)
 
+        # Validate every link uuid before the first write; a malformed one
+        # discovered after the store would leave a partial consolidation.
+        for link in all_inbound_links + all_outbound_links:
+            try:
+                UUID(link['uuid'])
+            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                raise ValueError(
+                    f"Consolidation aborted before any writes: malformed link uuid "
+                    f"{link.get('uuid') if isinstance(link, dict) else link!r} in source memories: {e}"
+                ) from e
+
         old_memory_id_strs = {str(mid) for mid in old_memory_ids}
 
         unique_inbound = {}
@@ -158,67 +176,9 @@ class ConsolidationHandler:
             source_segment_id=earliest_segment_id,
         )
 
-        new_ids = self.vector_ops.store_memories_with_embeddings(
-            [consolidated_memory]
-        )
-
-        if not new_ids:
-            raise RuntimeError("Failed to store consolidated memory")
-
-        new_memory_id = new_ids[0]
-        new_memory_id_str = str(new_memory_id)
-
-        copied_entity_links = self.db.copy_entity_links(
-            new_memory_id, list(old_memory_ids), user_id=user_id
-        )
-
-        if unique_inbound or unique_outbound:
-            self.db.update_memory(new_memory_id, {
-                'inbound_links': list(unique_inbound.values()),
-                'outbound_links': list(unique_outbound.values())
-            }, user_id=user_id)
-
-        logger.info(
-            f"Transferred links to consolidated memory {new_memory_id}: "
-            f"{len(unique_inbound)} inbound, {len(unique_outbound)} outbound, "
-            f"{copied_entity_links} entities"
-        )
-
-        # Min activity-days is the most conservative decay position
-        last_accessed = max(
-            (m.last_accessed for m in old_memories if m.last_accessed),
-            default=None
-        )
-        activity_days = min(
-            (m.activity_days_at_last_access for m in old_memories
-             if m.activity_days_at_last_access is not None),
-            default=None
-        )
-        self.db.update_memory(new_memory_id, {
-            'access_count': sum(m.access_count for m in old_memories),
-            'mention_count': sum(m.mention_count for m in old_memories),
-            'last_accessed': last_accessed,
-            'activity_days_at_last_access': activity_days,
-        }, user_id=user_id)
-
-        if merge_note:
-            source_uuids = [str(mid) for mid in old_memory_ids]
-            annotation: Dict[str, Any] = {
-                'text': merge_note,
-                'created_at': utc_now().isoformat(),
-                'source': 'consolidation',
-                'archived_source_ids': source_uuids,
-            }
-            # Preserve all source segment IDs for full lineage tracing
-            if source_segment_ids:
-                annotation['source_segment_ids'] = list({str(sid) for sid in source_segment_ids})
-            self.db.update_memory(new_memory_id, {
-                'annotations': [annotation]
-            }, user_id=user_id)
-
-        # Outbound side: memories that linked TO old memories.
-        # Inbound side: targets of the old memories' outbound links still
-        # record the old (soon-archived) ids in their inbound_links.
+        # Everything the merge rewrites is resolved BEFORE the transaction
+        # opens: each of these is a read, and a read travels over its own pooled
+        # connection, so it cannot ride the transaction below.
         affected_ids = {
             UUID(link['uuid']) for link in all_inbound_links
             if link['uuid'] not in old_memory_id_strs
@@ -226,74 +186,151 @@ class ConsolidationHandler:
         affected_ids.update(
             UUID(link['uuid']) for link in unique_outbound.values()
         )
-
+        affected_memories = {}
         for affected_id in affected_ids:
             affected = self.db.get_memory(affected_id, user_id=user_id)
-            if not affected:
-                continue
+            if affected:
+                affected_memories[affected_id] = affected
 
-            updates = {}
+        # Embeddings are an outbound provider call; generating them inside the
+        # transaction would hold it open across the network for no gain.
+        embeddings = self.vector_ops.generate_embeddings_batch([consolidated_text])
 
-            rewritten_outbound = []
-            for link in affected.outbound_links:
-                if link['uuid'] in old_memory_id_strs:
-                    updated_link = link.copy()
-                    updated_link['uuid'] = new_memory_id_str
-                    rewritten_outbound.append(updated_link)
-                else:
-                    rewritten_outbound.append(link)
-            if rewritten_outbound != affected.outbound_links:
-                # Links to multiple consolidated sources collapse onto the single
-                # new target; keep the most recent link (mirrors the Step 4 dedupe).
-                deduped_outbound = []
-                for link in rewritten_outbound:
-                    if link['uuid'] == new_memory_id_str:
-                        existing = next(
-                            (l for l in deduped_outbound if l['uuid'] == new_memory_id_str),
-                            None
-                        )
-                        if existing is None:
+        # One transaction for every write: the rollup, its entity links, the
+        # counters, the annotation, the rewritten neighbours and the source
+        # archives. A failure anywhere rolls all of it back, leaving the sources
+        # untouched and readable — the only acceptable failed-merge state.
+        with self.db.transaction(user_id) as session:
+            new_ids = self.db.store_memories(
+                [consolidated_memory], embeddings, user_id=user_id, session=session
+            )
+
+            if not new_ids:
+                raise RuntimeError("Failed to store consolidated memory")
+
+            new_memory_id = new_ids[0]
+            new_memory_id_str = str(new_memory_id)
+
+            copied_entity_links = self.db.copy_entity_links(
+                new_memory_id, list(old_memory_ids), user_id=user_id, session=session
+            )
+
+            if unique_inbound or unique_outbound:
+                self.db.update_memory(new_memory_id, {
+                    'inbound_links': list(unique_inbound.values()),
+                    'outbound_links': list(unique_outbound.values())
+                }, user_id=user_id, session=session)
+
+            logger.info(
+                f"Transferred links to consolidated memory {new_memory_id}: "
+                f"{len(unique_inbound)} inbound, {len(unique_outbound)} outbound, "
+                f"{copied_entity_links} entities"
+            )
+
+            # Min activity-days is the most conservative decay position
+            last_accessed = max(
+                (m.last_accessed for m in old_memories if m.last_accessed),
+                default=None
+            )
+            activity_days = min(
+                (m.activity_days_at_last_access for m in old_memories
+                 if m.activity_days_at_last_access is not None),
+                default=None
+            )
+            self.db.update_memory(new_memory_id, {
+                'access_count': sum(m.access_count for m in old_memories),
+                'mention_count': sum(m.mention_count for m in old_memories),
+                'last_accessed': last_accessed,
+                'activity_days_at_last_access': activity_days,
+            }, user_id=user_id, session=session)
+
+            if merge_note:
+                source_uuids = [str(mid) for mid in old_memory_ids]
+                annotation: Dict[str, Any] = {
+                    'text': merge_note,
+                    'created_at': utc_now().isoformat(),
+                    'source': 'consolidation',
+                    'archived_source_ids': source_uuids,
+                }
+                # Preserve all source segment IDs for full lineage tracing
+                if source_segment_ids:
+                    annotation['source_segment_ids'] = list({str(sid) for sid in source_segment_ids})
+                self.db.update_memory(new_memory_id, {
+                    'annotations': [annotation]
+                }, user_id=user_id, session=session)
+
+            # Outbound side: memories that linked TO old memories.
+            # Inbound side: targets of the old memories' outbound links still
+            # record the old (soon-archived) ids in their inbound_links.
+            for affected_id, affected in affected_memories.items():
+                updates = {}
+
+                rewritten_outbound = []
+                for link in affected.outbound_links:
+                    if link['uuid'] in old_memory_id_strs:
+                        updated_link = link.copy()
+                        updated_link['uuid'] = new_memory_id_str
+                        rewritten_outbound.append(updated_link)
+                    else:
+                        rewritten_outbound.append(link)
+                if rewritten_outbound != affected.outbound_links:
+                    # Links to multiple consolidated sources collapse onto the single
+                    # new target; keep the most recent link (mirrors the Step 4 dedupe).
+                    deduped_outbound = []
+                    for link in rewritten_outbound:
+                        if link['uuid'] == new_memory_id_str:
+                            existing = next(
+                                (l for l in deduped_outbound if l['uuid'] == new_memory_id_str),
+                                None
+                            )
+                            if existing is None:
+                                deduped_outbound.append(link)
+                            elif link.get('created_at', '') > existing.get('created_at', ''):
+                                deduped_outbound[deduped_outbound.index(existing)] = link
+                        else:
                             deduped_outbound.append(link)
-                        elif link.get('created_at', '') > existing.get('created_at', ''):
-                            deduped_outbound[deduped_outbound.index(existing)] = link
-                    else:
-                        deduped_outbound.append(link)
-                updates['outbound_links'] = deduped_outbound
+                    updates['outbound_links'] = deduped_outbound
 
-            rewritten_inbound = []
-            for link in affected.inbound_links:
-                if link['uuid'] in old_memory_id_strs:
-                    updated_link = link.copy()
-                    updated_link['uuid'] = new_memory_id_str
-                    rewritten_inbound.append(updated_link)
-                else:
-                    rewritten_inbound.append(link)
-            if rewritten_inbound != affected.inbound_links:
-                # Same dedupe as the outbound side: two old memories both
-                # linking here collapse to one inbound entry for the target.
-                deduped_inbound = []
-                for link in rewritten_inbound:
-                    if link['uuid'] == new_memory_id_str:
-                        existing = next(
-                            (l for l in deduped_inbound if l['uuid'] == new_memory_id_str),
-                            None
-                        )
-                        if existing is None:
+                rewritten_inbound = []
+                for link in affected.inbound_links:
+                    if link['uuid'] in old_memory_id_strs:
+                        updated_link = link.copy()
+                        updated_link['uuid'] = new_memory_id_str
+                        rewritten_inbound.append(updated_link)
+                    else:
+                        rewritten_inbound.append(link)
+                if rewritten_inbound != affected.inbound_links:
+                    # Same dedupe as the outbound side: two old memories both
+                    # linking here collapse to one inbound entry for the target.
+                    deduped_inbound = []
+                    for link in rewritten_inbound:
+                        if link['uuid'] == new_memory_id_str:
+                            existing = next(
+                                (l for l in deduped_inbound if l['uuid'] == new_memory_id_str),
+                                None
+                            )
+                            if existing is None:
+                                deduped_inbound.append(link)
+                            elif link.get('created_at', '') > existing.get('created_at', ''):
+                                deduped_inbound[deduped_inbound.index(existing)] = link
+                        else:
                             deduped_inbound.append(link)
-                        elif link.get('created_at', '') > existing.get('created_at', ''):
-                            deduped_inbound[deduped_inbound.index(existing)] = link
-                    else:
-                        deduped_inbound.append(link)
-                updates['inbound_links'] = deduped_inbound
+                    updates['inbound_links'] = deduped_inbound
 
-            if updates:
-                self.db.update_memory(affected_id, updates, user_id=user_id)
+                if updates:
+                    self.db.update_memory(affected_id, updates, user_id=user_id, session=session)
 
-        if affected_ids:
-            logger.debug(f"Rewrote links for {len(affected_ids)} affected memories")
+            if affected_memories:
+                logger.debug(f"Rewrote links for {len(affected_memories)} affected memories")
 
+            for old_id in old_memory_ids:
+                self.db.archive_memory(old_id, user_id=user_id, session=session)
+
+        # Dead-link cleanup commits its own transactions, so it runs after the
+        # merge commits — inside the block it would write through a second
+        # connection and outlive a rollback.
         for old_id in old_memory_ids:
-            self.db.archive_memory(old_id, user_id=user_id)
+            self.db.remove_dead_links([old_id], user_id=user_id)
 
         logger.info(
             f"Consolidated {len(old_memory_ids)} memories into {new_memory_id} "

@@ -316,11 +316,14 @@ def _clear_retry(user_id: str, job: Dict[str, Any]) -> None:
 def _announce(user_id: str, job: Dict[str, Any]) -> bool:
     """Write one notice and one reply for a finished job, then push the reply.
 
-    Returns True only when both rows committed and the reply was pushed, which
-    is the caller's licence to forget the job. False means "not now": a turn
-    holds the lock, the user paused the session, the provider failed, or the
-    write failed. Nothing is lost either way, because the row survives to the
-    next pass.
+    Returns True when both rows committed — that is the caller's licence to
+    forget the job, and it does not depend on the push, which is at-most-once:
+    the rows are the notice, the push is only the live delivery of it. A failed
+    push logs and returns True, because retrying would write a second
+    notice-and-reply pair and the user would see the same "job finished" twice.
+    False means "not now": a turn holds the lock, the user paused the session,
+    the provider failed, or the write failed. Nothing is lost either way,
+    because the row survives to the next pass.
 
     The provider call runs without the turn lock; the lock guards only the
     write and push. The early paused read is an optimization that may race
@@ -401,19 +404,32 @@ def _announce(user_id: str, job: Dict[str, Any]) -> bool:
         uow.mark_metadata_updated()
         uow.commit()
 
-        push_proactive_message_sync(
-            user_id=user_id,
-            message_id=str(reply.id),
-            turn_id=str(turn_id),
-            content=reply_text,
-            created_at=format_utc_iso(reply.created_at),
-        )
-        logger.info(
-            "Noticed background job %s (exit %s) to user %s",
-            job["pid"],
-            job["exit_code"],
-            user_id,
-        )
+        try:
+            push_proactive_message_sync(
+                user_id=user_id,
+                message_id=str(reply.id),
+                turn_id=str(turn_id),
+                content=reply_text,
+                created_at=format_utc_iso(reply.created_at),
+            )
+        except Exception:
+            # Deliberately not deferred: the rows are committed, so the notice
+            # is in the user's history and appears on the next page load. A
+            # deferral here would re-announce the same job and duplicate it.
+            logger.error(
+                "Background job %s was noticed to user %s but the live push "
+                "failed; the notice is in history and was not retried",
+                job["pid"],
+                user_id,
+                exc_info=True,
+            )
+        else:
+            logger.info(
+                "Noticed background job %s (exit %s) to user %s",
+                job["pid"],
+                job["exit_code"],
+                user_id,
+            )
         return True
     except Exception as exc:
         _defer_without_budget(user_id, job, exc)

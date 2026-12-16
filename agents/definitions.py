@@ -260,27 +260,49 @@ def record_run_outcome(
     auto-pause budget, which exists for data/logic failures — does not move.
     """
     ensure_definitions_table(db)
-    row = db.fetchone(
-        "SELECT consecutive_failures, state FROM agent_definitions WHERE agent_id = :id",
-        {"id": agent_id},
-    )
-    if not row:
-        return None
-    prior = int(row.get("consecutive_failures") or 0)
-    if success:
-        failures = 0
-    elif infra_failure:
-        failures = prior
-    else:
-        failures = prior + 1
-    state = row.get("state") or "active"
-    paused_now = False
-    if not success and not infra_failure and failures >= max_consecutive_failures and state == "active":
-        state = "paused"
-        paused_now = True
-    db.execute(
-        "UPDATE agent_definitions SET run_count = run_count + 1, last_run_at = :now, "
-        "consecutive_failures = :cf, state = :state, updated_at = :now WHERE agent_id = :id",
-        {"now": _now(), "cf": failures, "state": state, "id": agent_id},
-    )
-    return {"consecutive_failures": failures, "state": state, "auto_paused": paused_now}
+    # One critical section: the read, the atomic increment/pause, and the
+    # read-back must not interleave with another completion's, or both
+    # report the same auto-pause.
+    with db.lock:
+        row = db.fetchone(
+            "SELECT consecutive_failures, state FROM agent_definitions WHERE agent_id = :id",
+            {"id": agent_id},
+        )
+        if not row:
+            return None
+        prior_state = row.get("state") or "active"
+        if success:
+            db.execute(
+                "UPDATE agent_definitions SET run_count = run_count + 1, last_run_at = :now, "
+                "consecutive_failures = 0, updated_at = :now WHERE agent_id = :id",
+                {"now": _now(), "id": agent_id},
+            )
+            return {"consecutive_failures": 0, "state": prior_state, "auto_paused": False}
+        if infra_failure:
+            db.execute(
+                "UPDATE agent_definitions SET run_count = run_count + 1, last_run_at = :now, "
+                "updated_at = :now WHERE agent_id = :id",
+                {"now": _now(), "id": agent_id},
+            )
+            return {
+                "consecutive_failures": int(row.get("consecutive_failures") or 0),
+                "state": prior_state,
+                "auto_paused": False,
+            }
+        # Atomic increment and conditional pause in one statement; the guard
+        # lives in the write, so concurrent completions cannot lose an increment.
+        db.execute(
+            "UPDATE agent_definitions SET run_count = run_count + 1, last_run_at = :now, "
+            "consecutive_failures = consecutive_failures + 1, "
+            "state = CASE WHEN consecutive_failures + 1 >= :maxf AND state = 'active' THEN 'paused' ELSE state END, "
+            "updated_at = :now WHERE agent_id = :id",
+            {"now": _now(), "id": agent_id, "maxf": max_consecutive_failures},
+        )
+        updated = db.fetchone(
+            "SELECT consecutive_failures, state FROM agent_definitions WHERE agent_id = :id",
+            {"id": agent_id},
+        )
+        failures = int(updated.get("consecutive_failures") or 0) if updated else 0
+        state = (updated.get("state") if updated else prior_state) or "active"
+        paused_now = prior_state == "active" and state == "paused"
+        return {"consecutive_failures": failures, "state": state, "auto_paused": paused_now}

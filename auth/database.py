@@ -290,7 +290,6 @@ class AuthDatabase:
         """
         from cns.infrastructure.continuum_repository import get_continuum_repository
         from cns.infrastructure.continuum_pool import get_continuum_pool
-        from uuid import uuid4
 
         continuum_repo = get_continuum_repository()
         continuum = continuum_repo.get_continuum(user_id)
@@ -300,12 +299,19 @@ class AuthDatabase:
 
         pool = get_continuum_pool()
 
-        from cns.core.message import Message
-        import time
-        from utils.user_context import set_current_user_id
+        from utils.user_context import set_current_user_id, clear_user_context
 
         # User context is required: save_messages_batch increments the activity day.
         set_current_user_id(user_id)
+        try:
+            self._prepopulate_welcome_messages(continuum, pool, first_name, current_focus)
+        finally:
+            clear_user_context()
+
+    def _prepopulate_welcome_messages(self, continuum, pool, first_name: str, current_focus: str) -> None:
+        from cns.core.message import Message
+        from uuid import uuid4
+        import time
 
         msg1 = Message(
             content=".. this is the beginning of the conversation. there are no messages older than this one ..",
@@ -384,9 +390,6 @@ So, now that that's out of the way: What do you want to chat about first? I can 
         uow = pool.begin_work(continuum)
         uow.add_messages(msg5)
         uow.commit()
-
-        from utils.user_context import clear_user_context
-        clear_user_context()
 
         logger.debug("Prepopulated welcome content: 5 messages")
 

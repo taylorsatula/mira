@@ -2386,9 +2386,10 @@ class ContinuumDomainHandler(BaseDomainHandler):
             # A live turn holds the per-user request lock (module-level in
             # chat.py, renewed in the background for the turn's lifetime — the WS
             # transport probes the same Valkey key). Collapsing under it orphans
-            # the in-flight turn from the digest: turn messages commit only at
-            # turn end, and the collapse recheck's last_turn_at is stamped at
-            # message arrival, so the interleaving turn is invisible to it.
+            # the in-flight turn's reply from the digest: the assistant messages
+            # commit only at turn end (the user message commits at turn start),
+            # and the collapse recheck's last_turn_at is stamped at message
+            # arrival, so it cannot see the interleaving turn.
             # Defer instead — queue behind the lock and let the turn's completion
             # path run the collapse (SegmentCollapseHandler._handle_turn_completed).
             from cns.api.chat import _user_request_lock

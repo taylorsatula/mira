@@ -11,8 +11,9 @@ process (a probe, a CLI) still has ``logger.toast``.
 Two filters are wired into root logging by ``setup_colored_root_logging``:
 ``UserContextFilter`` injects ``user_id`` from the contextvar into every record,
 and ``CredentialRedactionFilter`` scrubs passwords and credential-bearing
-conninfo out of ``psycopg.pool`` log messages on the logger itself, so no handler
-(journal, file, stdout) ever sees plaintext. Message content and full SDK request
+conninfo from records before they reach the console handler (and from the
+``psycopg.pool`` logger for defense in depth); the Anthropic SDK file handler
+and the update log do not carry it. Message content and full SDK request
 bodies are logged only when ``config.system.anthropic_sdk_content_logging`` is
 enabled — default OFF attaches no file handler and creates no log file.
 """
@@ -86,10 +87,14 @@ class CredentialRedactionFilter(logging.Filter):
 
     def filter(self, record):
         msg = record.getMessage()
-        if 'password' in msg or 'unexpected spaces' in msg or 'postgresql://' in msg:
+        # The quoted-secret catch-all blanks every quoted substring, so it is
+        # scoped to the psycopg.pool records it was written for; the password
+        # and conninfo redactions apply to any record carrying those markers.
+        pool_record = record.name == 'psycopg.pool'
+        if 'password' in msg or 'postgresql://' in msg or (pool_record and 'unexpected spaces' in msg):
             msg = _CONNINFO_PASSWORD_RE.sub("password='***'", msg)
             msg = _URI_CREDS_RE.sub(r'\1***@', msg)
-            if 'unexpected spaces' in msg:
+            if pool_record and 'unexpected spaces' in msg:
                 msg = _QUOTED_SECRET_RE.sub('"***"', msg)
             record.msg = msg
             record.args = None
@@ -156,7 +161,10 @@ def setup_colored_root_logging(log_level=logging.INFO,
     root_logger.addHandler(console_handler)
     root_logger.setLevel(log_level)
 
-    # Redact credentials at the logger level so no handler ever sees plaintext passwords
+    # Redact credentials at the handler level so the console handler never
+    # sees plaintext passwords. Handler filters see propagated records from
+    # every logger, unlike logger filters.
+    console_handler.addFilter(CredentialRedactionFilter())
     psycopg_pool_logger = logging.getLogger('psycopg.pool')
     psycopg_pool_logger.addFilter(CredentialRedactionFilter())
 

@@ -14,7 +14,7 @@
 # images (only ss is guaranteed), a bare `timeout` does not exist on macOS, a
 # bare `pg_dump` is missing or older than the server (the macOS keg is not on
 # PATH; a Debian host can carry several majors), and a distro-named systemd
-# unit breaks `Requires=` on any host that spells it differently. A caller
+# unit misorders the boot on any host that spells it differently. A caller
 # that hand-rolls its own probe reintroduces exactly those failures.
 #
 # acquire_sudo, ensure_sudo, and require_pg_floor exit 1 instead of returning
@@ -52,14 +52,15 @@ run_bounded() {
     local secs="$1"
     shift
     if command -v timeout > /dev/null 2>&1; then
-        timeout "$secs" "$@"
+        timeout -k 5 "$secs" "$@"
         return $?
     fi
     "$@" &
     local pid=$!
     # The watcher's stdio goes to /dev/null so a caller capturing output with
-    # $(...) does not wait on the watcher's sleep.
-    ( sleep "$secs"; kill -TERM "$pid" 2>/dev/null ) > /dev/null 2>&1 &
+    # $(...) does not wait on the watcher's sleep. TERM first, KILL after a
+    # grace period: a child that ignores TERM must not outlive the bound.
+    ( sleep "$secs"; kill -TERM "$pid" 2>/dev/null; sleep 5; kill -KILL "$pid" 2>/dev/null ) > /dev/null 2>&1 &
     local watcher=$!
     local rc=0
     wait "$pid" || rc=$?
@@ -176,6 +177,22 @@ ensure_sudo() {
     print_error "sudo credentials were lost (Homebrew clears the ticket) and could not be re-established."
     print_info "Re-run from a terminal, or configure passwordless sudo for unattended installs."
     exit 1
+}
+
+# Generate a random database password for an install that did not set one.
+# Hex only, so the value needs no URL-encoding and carries no shell or SQL
+# metacharacter. Fails loudly: an install that silently kept a known default
+# password would hand localhost TCP a publicly documented credential.
+# Usage: generate_db_password  (echoes 48 hex characters)
+generate_db_password() {
+    if command -v openssl > /dev/null 2>&1; then
+        openssl rand -hex 24
+    elif command -v python3 > /dev/null 2>&1; then
+        python3 -c 'import secrets; print(secrets.token_hex(24))'
+    else
+        print_error "Cannot generate a database password: neither openssl nor python3 is available"
+        return 1
+    fi
 }
 
 # (Re)load a per-user LaunchAgent idempotently — the one sanctioned launchd

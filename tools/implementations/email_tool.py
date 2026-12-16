@@ -1280,8 +1280,8 @@ class EmailTool(Tool):
                     raise ValueError(f"Failed to select folder '{email_folder}'")
 
                 try:
-                    # BODY.PEEK[] does not set \Seen; the explicit mark-read branch
-                    # below is the only thing that marks this message read.
+                    # BODY.PEEK[] does not set \Seen; marking read is the
+                    # separate, audited mark_as_read operation.
                     typ, data = self.connection.uid("FETCH", str(uid), "(BODY.PEEK[])")
                     if typ != "OK" or not data or not data[0]:
                         self.logger.error(f"Failed to fetch email content for ID {email_id} in email_tool")
@@ -1294,12 +1294,6 @@ class EmailTool(Tool):
 
                     flags = self._get_message_flags(uid)
 
-                    if "unread" in flags:
-                        if not self._set_flag(email_id, "\\Seen", True):
-                            self.logger.warning(f"Failed to mark email {email_id} as read")
-                        flags = [flag for flag in flags if flag != "unread"]
-                        flags.append("read")
-
                     result = {
                         "id": email_id,
                         "from": wrap_untrusted(self._decode_header(msg.get("From", "")), "email_header"),
@@ -1309,7 +1303,11 @@ class EmailTool(Tool):
                         "date": wrap_untrusted(self._decode_header(msg.get("Date", "")), "email_header"),
                         "body_text": wrap_untrusted(body["text"], "email_body"),
                         "has_attachments": body["has_attachments"],
-                        "flags": flags
+                        "flags": flags,
+                        # _parse_flags always yields at least unread/read, so
+                        # an empty list means the flags fetch failed, not that
+                        # the message is flagless.
+                        **({"flags_error": "flags fetch failed; read state unknown"} if not flags else {}),
                     }
 
                     if body["has_attachments"]:

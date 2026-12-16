@@ -83,6 +83,8 @@ def _envelope(response: httpx.Response, step: str) -> dict:
         payload = {}  # a malformed envelope cannot claim success
     if payload.get("error"):
         error = payload["error"]
+        if not isinstance(error, dict):
+            raise LoginError(f"{step}: malformed error object in envelope: {error!r}")
         raise LoginError(f"{step}: [{error.get('code')}] {error.get('message')}")
     data = payload.get("data")
     if data is None:

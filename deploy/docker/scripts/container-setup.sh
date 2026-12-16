@@ -206,12 +206,12 @@ else
     print_success "Kagi key configured"
 fi
 
-# Database Password (optional)
-echo -e "${BOLD}${BLUE}3. Database Password${RESET} ${DIM}(OPTIONAL - for internal PostgreSQL)${RESET}"
-read -p "$(echo -e ${CYAN}Enter password${RESET}) (or Enter for default): " DB_PASSWORD_INPUT
+# Database Password (optional - a random one is generated when left empty)
+echo -e "${BOLD}${BLUE}3. Database Password${RESET} ${DIM}(OPTIONAL - Enter generates a random one)${RESET}"
+read -p "$(echo -e ${CYAN}Enter password${RESET}) (or Enter to generate): " DB_PASSWORD_INPUT
 if [ -z "$DB_PASSWORD_INPUT" ]; then
-    CONFIG_DB_PASSWORD="changethisifdeployingpwd"
-    print_info "Using default database password"
+    CONFIG_DB_PASSWORD=$(generate_db_password) || exit 1
+    print_info "Generated a random database password"
 else
     CONFIG_DB_PASSWORD="$DB_PASSWORD_INPUT"
     print_success "Custom database password set"

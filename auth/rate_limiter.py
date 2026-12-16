@@ -27,14 +27,34 @@ logger = logging.getLogger(__name__)
 class RateLimiter:
     """Rate limiter using Valkey for distributed rate limiting."""
 
-    def __init__(self, max_requests: int = None, window_seconds: int = None):
+    def __init__(
+        self,
+        max_requests: int = None,
+        window_seconds: int = None,
+        ip_max_requests: int = None,
+        ip_window_seconds: int = None,
+        namespace: str = "",
+    ):
+        """Build a limiter.
+
+        Args:
+            max_requests: Per-email budget per window.
+            window_seconds: Email window length.
+            ip_max_requests: Per-IP budget per window (default 10 per 300s,
+                looser than the email budget because one host legitimately
+                fronts several mailboxes).
+            ip_window_seconds: IP window length.
+            namespace: Key segment that separates one limiter's counters from
+                another's. Empty keeps the historical keys; two limiters that
+                share a namespace share their budgets, so a stricter surface
+                gets its own.
+        """
         self.max_requests = max_requests or config.RATE_LIMIT_REQUESTS
         self.window_seconds = window_seconds or config.RATE_LIMIT_WINDOW
-        self.key_prefix = "rate_limit:"
+        self.key_prefix = f"rate_limit:{namespace}:" if namespace else "rate_limit:"
 
-        # IP-based rate limiting (more permissive than email-based)
-        self.ip_max_requests = 10
-        self.ip_window_seconds = 300
+        self.ip_max_requests = ip_max_requests or 10
+        self.ip_window_seconds = ip_window_seconds or 300
 
     def _get_key(self, identifier: str, key_type: str = "email") -> str:
         """Get Valkey key for identifier."""
@@ -62,16 +82,8 @@ class RateLimiter:
         """
         valkey = get_valkey()
 
-        email_key = self._get_key(email, "email")
-        email_count = valkey.increment_with_expiry(email_key, self.window_seconds)
-
-        if email_count > self.max_requests:
-            ttl = valkey.ttl(email_key)
-            seconds_until_reset = ttl if ttl > 0 else self.window_seconds
-            email_hash = hashlib.sha256(email.encode()).hexdigest()[:16]
-            logger.warning(f"Rate limit exceeded for email {email_hash} (retry after {seconds_until_reset}s)")
-            return False, seconds_until_reset
-
+        # IP check first: a request rejected here must not consume the
+        # target address's email quota.
         if ip_address:
             ip_key = self._get_key(ip_address, "ip")
             ip_count = valkey.increment_with_expiry(ip_key, self.ip_window_seconds)
@@ -81,6 +93,16 @@ class RateLimiter:
                 seconds_until_reset = ttl if ttl > 0 else self.ip_window_seconds
                 logger.warning(f"Rate limit exceeded for IP {ip_address} (retry after {seconds_until_reset}s)")
                 return False, seconds_until_reset
+
+        email_key = self._get_key(email, "email")
+        email_count = valkey.increment_with_expiry(email_key, self.window_seconds)
+
+        if email_count > self.max_requests:
+            ttl = valkey.ttl(email_key)
+            seconds_until_reset = ttl if ttl > 0 else self.window_seconds
+            email_hash = hashlib.sha256(email.encode()).hexdigest()[:16]
+            logger.warning(f"Rate limit exceeded for email {email_hash} (retry after {seconds_until_reset}s)")
+            return False, seconds_until_reset
 
         return True, 0
 

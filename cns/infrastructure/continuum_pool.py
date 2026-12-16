@@ -170,10 +170,11 @@ class UnitOfWork:
         
     def commit(self) -> None:
         """
-        Persist all accumulated changes atomically.
+        Persist all accumulated changes atomically, then clear the staged state.
 
         Saves messages to database, updates cache, and persists metadata changes.
         Segment sentinel creation happens inside repository.save_messages_batch().
+        Safe to call again for the rows staged after a previous call.
         """
         if self.pending_messages:
             # One transaction so a mid-batch failure rolls back atomically — and the
@@ -234,6 +235,14 @@ class UnitOfWork:
         if self.metadata_updated:
             self.pool.repository.update_continuum_metadata(self.continuum)
             logger.debug(f"Updated metadata for continuum {self.continuum.id}")
+
+        # One turn commits more than once: the accepted user message commits
+        # before any model work, the assistant rows when the turn ends, and the
+        # transport commits whatever is left. Clearing the staged state is what
+        # makes the second call a commit of new rows instead of a re-insert of
+        # the first's — observed live as a messages_pkey duplicate key.
+        self.pending_messages.clear()
+        self.metadata_updated = False
 
         callbacks = tuple(self._post_commit_callbacks)
         self._post_commit_callbacks.clear()

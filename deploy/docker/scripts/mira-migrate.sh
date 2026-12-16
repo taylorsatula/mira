@@ -30,8 +30,15 @@ for i in $(seq 1 60); do
     [ "$i" -eq 60 ] && { echo "mira-migrate: PostgreSQL not ready after 60 s"; exit 3; }
     sleep 1
 done
-export VAULT_ROLE_ID="$(cat /opt/vault/role-id.txt)"
-export VAULT_SECRET_ID="$(cat /opt/vault/secret-id.txt)"
+if ! VAULT_ROLE_ID="$(cat /opt/vault/role-id.txt)" || [ -z "$VAULT_ROLE_ID" ]; then
+    echo "mira-migrate: /opt/vault/role-id.txt unreadable or empty; refusing to run with empty credentials"
+    exit 3
+fi
+if ! VAULT_SECRET_ID="$(cat /opt/vault/secret-id.txt)" || [ -z "$VAULT_SECRET_ID" ]; then
+    echo "mira-migrate: /opt/vault/secret-id.txt unreadable or empty; refusing to run with empty credentials"
+    exit 3
+fi
+export VAULT_ROLE_ID VAULT_SECRET_ID
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 cd /opt/mira/app

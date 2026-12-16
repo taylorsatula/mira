@@ -282,7 +282,13 @@ class ValkeyClient:
         return self.json_set(key, path, value, ex=ex)
 
     def json_get(self, key: str, path: str) -> Optional[list[Dict[str, Any]]]:
-        """Get JSON data (returns list format for JSONPath compatibility)."""
+        """Get JSON data (returns list format for JSONPath compatibility).
+
+        Only '$' is supported; any other path raises rather than silently
+        returning the whole document.
+        """
+        if path != "$":
+            raise ValueError(f"Unsupported path: {path}. Only '$' is supported")
         json_str = self._client.get(key)
         if json_str is None:
             return None

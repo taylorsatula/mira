@@ -173,8 +173,9 @@ class GlobalMemoryStoreClient:
             memory_count=memory_count,
         )
 
-    def iter_memories(self, page_size: int = 500) -> Iterator[StoredGlobalMemory]:
+    def iter_memories(self, page_size: int = 500, max_rows: int = 100_000) -> Iterator[StoredGlobalMemory]:
         after = 0
+        yielded = 0
         while True:
             body = self._request("GET", "/v1/memories", params={"after": after, "limit": page_size})
             if not isinstance(body, dict):
@@ -184,6 +185,11 @@ class GlobalMemoryStoreClient:
             if not isinstance(memories, list):
                 raise GlobalMemoryStoreError("store memories page is missing the memories list")
             for raw in memories:
+                yielded += 1
+                if yielded > max_rows:
+                    raise GlobalMemoryStoreError(
+                        f"store served more than {max_rows} memories; refusing to page further"
+                    )
                 yield _parse_memory(raw)
             if next_after is None:
                 return

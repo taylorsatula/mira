@@ -5,10 +5,36 @@
 # Requires: lib/output.sh, lib/services.sh, lib/vault.sh, lib/context_window_config.sh sourced first
 # Requires: OS, DISTRO, CONFIG_*, LOUD_MODE variables set
 
+# Escape a value for interpolation into a single-quoted SQL literal ('' doubling).
+_sql_escape() {
+    printf '%s' "$1" | sed "s/'/''/g"
+}
+
 # Validate required variables
 : "${OS:?Error: OS must be set}"
-: "${CONFIG_DB_PASSWORD:?Error: CONFIG_DB_PASSWORD must be set}"
+: "${CONFIG_DB_PASSWORD-}"
 : "${CONFIG_ANTHROPIC_KEY:?Error: CONFIG_ANTHROPIC_KEY must be set}"
+
+# Resolve the database password before any role is provisioned: an empty
+# CONFIG_DB_PASSWORD means the install never set one. Carry forward the
+# password Vault already holds so a re-run never rotates the credential the
+# running instance uses, and generate one only on a first install. Vault must
+# be reachable either way — a generated password written to an unreachable
+# Vault would leave the roles holding a value nothing can read.
+if ! vault status > /dev/null 2>&1; then
+    print_error "Vault unreachable - cannot resolve the database credential"
+    exit 1
+fi
+DB_EXISTING_PASSWORD=$(vault kv get -field=password secret/mira/database 2>/dev/null || true)
+if [ -z "$CONFIG_DB_PASSWORD" ]; then
+    if [ -n "$DB_EXISTING_PASSWORD" ]; then
+        CONFIG_DB_PASSWORD="$DB_EXISTING_PASSWORD"
+        print_info "Database password carried forward from Vault"
+    else
+        CONFIG_DB_PASSWORD=$(generate_db_password) || exit 1
+        print_info "Generated a random database password for this install"
+    fi
+fi
 
 if [ "$OS" = "macos" ]; then
     print_header "Step 12: Starting Services"
@@ -97,15 +123,15 @@ print_header "Step 13: PostgreSQL Configuration"
 # schema deliberately assumes these contracts already exist and targets an
 # empty database, so provision them before applying it.
 echo -ne "${DIM}${ARROW}${RESET} Provisioning database roles and database... "
-# Roles are created with the default sentinel password because the Vault URLs
+# Roles are created with the resolved password (above) because the Vault URLs
 # stored in Step 14 are postgresql://mira_dbuser:<password>@localhost:5432/… —
 # libpq always presents a password. On Linux, pg_hba uses scram-sha-256 for
 # TCP connections, so the password is verified; a role without one could
 # never authenticate. Homebrew's macOS pg_hba defaults to trust for
-# localhost, so the password is carried but not challenged there. The
-# custom-password block further down replaces the sentinel when
-# CONFIG_DB_PASSWORD differs.
-ROLE_SQL="DO \$roles\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_admin') THEN CREATE ROLE mira_admin LOGIN PASSWORD 'changethisifdeployingpwd' BYPASSRLS; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_dbuser') THEN CREATE ROLE mira_dbuser LOGIN PASSWORD 'changethisifdeployingpwd'; END IF; END \$roles\$;"
+# localhost, so the password is carried but not challenged there. An existing
+# role keeps its password: IF NOT EXISTS skips it, and the ALTER block below
+# brings it in line with the resolved value.
+ROLE_SQL="DO \$roles\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_admin') THEN CREATE ROLE mira_admin LOGIN PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")' BYPASSRLS; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_dbuser') THEN CREATE ROLE mira_dbuser LOGIN PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")'; END IF; END \$roles\$;"
 if [ "$OS" = "linux" ]; then
     if ! sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 -c "$ROLE_SQL" > /dev/null 2>&1; then
         echo -e "${ERROR}"
@@ -349,7 +375,7 @@ apply_route_output_ceilings() {
         fi
 
         if "${psql_cmd[@]}" -d mira_service -v ON_ERROR_STOP=1 \
-                -c "UPDATE model_configs SET max_tokens = ${reserve} WHERE name = '${name}';" > /dev/null 2>&1; then
+                -c "UPDATE model_configs SET max_tokens = ${reserve} WHERE name = '$(_sql_escape "$name")';" > /dev/null 2>&1; then
             print_info "Route ${name} (${model}): output ceiling ${current} -> ${reserve}"
         else
             print_error "Failed to set max_tokens=${reserve} on route ${name}"
@@ -384,7 +410,7 @@ apply_model_config_routes() {
         LLAMA_SMALL_URL="${MIRA_LLAMA_SMALL_URL:-http://localhost:3092/v1/chat/completions}"
         LLAMA_MAIN_MODEL="${MIRA_LLAMA_MAIN_MODEL:-${CONFIG_LLAMA_MAIN_MODEL:-local-main}}"
         LLAMA_SMALL_MODEL="${MIRA_LLAMA_SMALL_MODEL:-${CONFIG_LLAMA_SMALL_MODEL:-local-small}}"
-        OFFLINE_SQL="UPDATE model_configs SET dialect_name = 'openai', endpoint_url = '$LLAMA_MAIN_URL', model = '$LLAMA_MAIN_MODEL', api_key_name = '' WHERE name IN ('primary', 'batch', 'assessment'); UPDATE model_configs SET dialect_name = 'openai', endpoint_url = '$LLAMA_SMALL_URL', model = '$LLAMA_SMALL_MODEL', api_key_name = '' WHERE name IN ('fast', 'other');"
+        OFFLINE_SQL="UPDATE model_configs SET dialect_name = 'openai', endpoint_url = '$(_sql_escape "$LLAMA_MAIN_URL")', model = '$(_sql_escape "$LLAMA_MAIN_MODEL")', api_key_name = '' WHERE name IN ('primary', 'batch', 'assessment'); UPDATE model_configs SET dialect_name = 'openai', endpoint_url = '$(_sql_escape "$LLAMA_SMALL_URL")', model = '$(_sql_escape "$LLAMA_SMALL_MODEL")', api_key_name = '' WHERE name IN ('fast', 'other');"
         if [ "$OS" = "linux" ]; then
             # NOTE: like the hosted chat-tier branch below, the failure is handled
             # inside the if/else so set -e cannot abort before this report.
@@ -423,7 +449,7 @@ apply_model_config_routes() {
                 print_info "Set chat_model and chat_endpoint in deploy-config.yml and re-run."
                 exit 1
             fi
-            CHAT_SQL="UPDATE model_configs SET dialect_name = 'openai', endpoint_url = '$CONFIG_CHAT_ENDPOINT', model = '$CONFIG_CHAT_MODEL', api_key_name = 'provider_key' WHERE name = 'primary';"
+            CHAT_SQL="UPDATE model_configs SET dialect_name = 'openai', endpoint_url = '$(_sql_escape "$CONFIG_CHAT_ENDPOINT")', model = '$(_sql_escape "$CONFIG_CHAT_MODEL")', api_key_name = 'provider_key' WHERE name = 'primary';"
         else
             # Anthropic chat mode. The seed 'primary' row is an openai/lunaroute row
             # whose 'provider_key' Vault name Step 14 never stores in Anthropic mode,
@@ -436,7 +462,7 @@ apply_model_config_routes() {
                 print_info "Set chat_model to an Anthropic model (e.g. claude-opus-4-6) in deploy-config.yml and re-run."
                 exit 1
             fi
-            CHAT_SQL="UPDATE model_configs SET dialect_name = 'anthropic', endpoint_url = 'https://api.anthropic.com/v1/messages', model = '$CONFIG_CHAT_MODEL', api_key_name = 'anthropic_key' WHERE name = 'primary';"
+            CHAT_SQL="UPDATE model_configs SET dialect_name = 'anthropic', endpoint_url = 'https://api.anthropic.com/v1/messages', model = '$(_sql_escape "$CONFIG_CHAT_MODEL")', api_key_name = 'anthropic_key' WHERE name = 'primary';"
         fi
         echo -ne "${DIM}${ARROW}${RESET} Configuring chat tier (${CONFIG_CHAT_MODEL})... "
         # NOTE: the psql calls are captured as `VAR="$(cmd || echo failed)"` so a
@@ -462,10 +488,10 @@ apply_model_config_routes() {
         DEF_SUB_MODEL="glm-5.3-flash"
         SUB_SQL=""
         if [ -n "$CONFIG_SUBCORTICAL_ENDPOINT" ] && [ "$CONFIG_SUBCORTICAL_ENDPOINT" != "$DEF_SUB_ENDPOINT" ]; then
-            SUB_SQL="${SUB_SQL}UPDATE model_configs SET endpoint_url = '$CONFIG_SUBCORTICAL_ENDPOINT' WHERE name IN ('fast', 'batch', 'assessment', 'other');"
+            SUB_SQL="${SUB_SQL}UPDATE model_configs SET endpoint_url = '$(_sql_escape "$CONFIG_SUBCORTICAL_ENDPOINT")' WHERE name IN ('fast', 'batch', 'assessment', 'other');"
         fi
         if [ -n "$CONFIG_SUBCORTICAL_MODEL" ] && [ "$CONFIG_SUBCORTICAL_MODEL" != "$DEF_SUB_MODEL" ]; then
-            SUB_SQL="${SUB_SQL}UPDATE model_configs SET model = '$CONFIG_SUBCORTICAL_MODEL' WHERE name IN ('fast', 'batch', 'assessment', 'other');"
+            SUB_SQL="${SUB_SQL}UPDATE model_configs SET model = '$(_sql_escape "$CONFIG_SUBCORTICAL_MODEL")' WHERE name IN ('fast', 'batch', 'assessment', 'other');"
         fi
         if [ -n "$SUB_SQL" ]; then
             echo -ne "${DIM}${ARROW}${RESET} Configuring subcortical tier (${CONFIG_SUBCORTICAL_MODEL:-glm-5.3-flash})... "
@@ -492,7 +518,8 @@ if [ "$MIRA_DB_PATH" = "fresh" ]; then
 fi
 
 
-# Update PostgreSQL passwords if custom password was set
+# Update PostgreSQL passwords when the resolved password differs from the one
+# Vault holds (a re-run with an unchanged credential skips this entirely).
 # NOTE: the ALTER pairs run as `if` conditions so a failure reaches the
 # explicit error report below (and its exit 1) instead of aborting silently
 # under set -e before the operator sees why the install stopped.
@@ -503,30 +530,20 @@ fi
 # rule, or the app authenticates with the literal %XX sequence as password.
 # The roles themselves keep the raw password (ALTER USER below, and the
 # password="..." Vault fields).
-DB_PASSWORD_URL_ENC=""
-_pw="${CONFIG_DB_PASSWORD}"
-for ((_i = 0; _i < ${#_pw}; _i++)); do
-    _c=${_pw:_i:1}
-    case "$_c" in
-        [A-Za-z0-9._~-]) DB_PASSWORD_URL_ENC+="$_c" ;;
-        *) printf -v _c '%%%02X' "'$_c"; DB_PASSWORD_URL_ENC+="$_c" ;;
-    esac
-done
-if [ "$CONFIG_DB_PASSWORD" != "changethisifdeployingpwd" ]; then
+# Byte-wise percent-encoding of the UTF-8 bytes (python3 is guaranteed in
+# the install environment); a non-ASCII password must not encode code points.
+DB_PASSWORD_URL_ENC=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-"))' "$CONFIG_DB_PASSWORD") || { print_error "Failed to percent-encode the database password (python3 unavailable or failed); aborting before Vault is written"; exit 1; }
+if [ "$CONFIG_DB_PASSWORD" != "$DB_EXISTING_PASSWORD" ]; then
     # On a re-run with a changed password, preserve the existing
     # Vault entry under a suffixed legacy key and write an access guide
     # BEFORE either store is updated. The old credential is never
     # overwritten in place - it is the operator's only fallback if the
     # database update fails or the new value is wrong.
-    # Fail fast on an unreachable Vault: `vault kv get ... || true` below
-    # cannot distinguish "no entry yet" from "Vault down", and a silent
-    # no-op here would let the ALTER run without the legacy preservation.
-    if ! vault status > /dev/null 2>&1; then
-        print_error "Vault unreachable - cannot verify existing database credential for preservation"
-        exit 1
-    fi
-    DB_EXISTING_PASSWORD=$(vault kv get -field=password secret/mira/database 2>/dev/null || true)
-    if [ -n "$DB_EXISTING_PASSWORD" ] && [ "$DB_EXISTING_PASSWORD" != "$CONFIG_DB_PASSWORD" ]; then
+    # DB_EXISTING_PASSWORD is read once, at the top of this file, past a
+    # Vault reachability check: `vault kv get ... || true` alone cannot
+    # distinguish "no entry yet" from "Vault down", and a silent no-op would
+    # let the ALTER run without the legacy preservation.
+    if [ -n "$DB_EXISTING_PASSWORD" ]; then
         DB_LEGACY_KEY="secret/mira/database_legacy_$(date +%Y%m%d%H%M%S)"
         OLD_ADMIN_URL=$(vault kv get -field=admin_url secret/mira/database 2>/dev/null || true)
         OLD_USERNAME=$(vault kv get -field=username secret/mira/database 2>/dev/null || true)
@@ -580,8 +597,8 @@ EOF
     # would seed Vault with a credential the roles never received. The
     # `if`-shape is kept so the failure reaches this report under set -e.
     if [ "$OS" = "linux" ]; then
-        if sudo -u postgres psql -c "ALTER USER mira_admin WITH PASSWORD '${CONFIG_DB_PASSWORD}';" > /dev/null 2>&1 && \
-           sudo -u postgres psql -c "ALTER USER mira_dbuser WITH PASSWORD '${CONFIG_DB_PASSWORD}';" > /dev/null 2>&1; then
+        if sudo -u postgres psql -c "ALTER USER mira_admin WITH PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")';" > /dev/null 2>&1 && \
+           sudo -u postgres psql -c "ALTER USER mira_dbuser WITH PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")';" > /dev/null 2>&1; then
             echo -e "${CHECKMARK}"
         else
             echo -e "${ERROR}"
@@ -589,8 +606,8 @@ EOF
             exit 1
         fi
     elif [ "$OS" = "macos" ]; then
-        if psql postgres -c "ALTER USER mira_admin WITH PASSWORD '${CONFIG_DB_PASSWORD}';" > /dev/null 2>&1 && \
-           psql postgres -c "ALTER USER mira_dbuser WITH PASSWORD '${CONFIG_DB_PASSWORD}';" > /dev/null 2>&1; then
+        if psql postgres -c "ALTER USER mira_admin WITH PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")';" > /dev/null 2>&1 && \
+           psql postgres -c "ALTER USER mira_dbuser WITH PASSWORD '$(_sql_escape "$CONFIG_DB_PASSWORD")';" > /dev/null 2>&1; then
             echo -e "${CHECKMARK}"
         else
             echo -e "${ERROR}"
@@ -598,6 +615,23 @@ EOF
             exit 1
         fi
     fi
+fi
+
+# Local access for a shell or agent that needs psql: the service role only,
+# never mira_admin (BYPASSRLS). Readable by the MIRA account, not by other
+# local users. RLS still applies to this role, so a caller sets
+# app.current_user_id before querying user tables.
+DB_CREDENTIALS_FILE=/opt/mira/db-credentials.env
+if printf '%s\n' \
+    "# MIRA database access for local tools and agents - written $(date)" \
+    "# Service role only (RLS applies); set app.current_user_id to query user tables." \
+    "MIRA_DB_PASSWORD=$(printf '%q' "$CONFIG_DB_PASSWORD")" \
+    "MIRA_DB_SERVICE_URL=postgresql://mira_dbuser:${DB_PASSWORD_URL_ENC}@localhost:5432/mira_service" \
+    > "$DB_CREDENTIALS_FILE" 2>/dev/null; then
+    chown "root:${MIRA_GROUP}" "$DB_CREDENTIALS_FILE" 2>/dev/null || chown "${MIRA_USER}:${MIRA_GROUP}" "$DB_CREDENTIALS_FILE"
+    chmod 640 "$DB_CREDENTIALS_FILE"
+else
+    print_warning "Could not write ${DB_CREDENTIALS_FILE}; read the credential from Vault with: vault kv get -field=password secret/mira/database"
 fi
 
 print_success "PostgreSQL configured"
@@ -636,11 +670,10 @@ if [ -n "${MIRA_GLOBAL_MEMORY_STORE_TOKEN:-}" ]; then
 fi
 vault_put_with_backup "${API_KEYS_ARGS[@]}"
 
-# Preserved, never overwritten — see vault_put_if_not_exists: on a re-run that
-# leaves the password at the sentinel default, the ALTER USER block above is
-# skipped, so the roles still hold the previous custom password and this entry
-# must stay in step with them. A changed password was already written above,
-# together with its own legacy copy.
+# Preserved, never overwritten — see vault_put_if_not_exists: on a re-run whose
+# resolved password equals the one already in Vault, the ALTER USER block above
+# is skipped, so this entry must stay in step with the roles. A changed password
+# was already written above, together with its own legacy copy.
 vault_put_if_not_exists secret/mira/database \
     admin_url="postgresql://mira_admin:${DB_PASSWORD_URL_ENC}@localhost:5432/mira_service" \
     password="${CONFIG_DB_PASSWORD}" \

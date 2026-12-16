@@ -43,6 +43,10 @@ def _display_text(content: object) -> str:
         return content
     if not isinstance(parsed, list):
         return content
+    # Only a non-empty list of typed blocks is provider content; anything
+    # else is the user's own text that happens to parse as JSON.
+    if not parsed or not all(isinstance(block, dict) and isinstance(block.get("type"), str) for block in parsed):
+        return content
     parts = [
         block.get("text", "")
         for block in parsed

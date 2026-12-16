@@ -85,8 +85,26 @@ def _download(url: str, destination: Path, name: str) -> Path:
     request = urllib.request.Request(
         url, headers={"User-Agent": "mira-update"}
     )
-    with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
-        tarball.write_bytes(response.read())
+    # Cap the asset size; the timeout bounds stalls, not bytes.
+    max_bytes = 512 * 1024 * 1024
+    try:
+        with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+            content_length = response.headers.get("Content-Length")
+            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                raise OSError(f"download announced {content_length} bytes; the cap is {max_bytes}")
+            with tarball.open("wb") as handle:
+                remaining = max_bytes
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise OSError(f"download exceeded {max_bytes} bytes")
+                    handle.write(chunk)
+    except OSError:
+        tarball.unlink(missing_ok=True)
+        raise
     return tarball
 
 

@@ -37,6 +37,7 @@ class ApiConfig(BaseModel):
     """LLM API and provider dialect configuration."""
 
     subcortical_prefill_warmup: bool = Field(default=False, description="Pre-warm subcortical KV cache after each turn (vLLM prefix-cache deployments only — wastes billed tokens on cloud providers)")
+    subcortical_debug_dumps: bool = Field(default=False, description="Write every subcortical prompt and raw response to data/users/{user_id}/subcortical_debuglogs/{date}.jsonl for fine-tuning curation. Off by default: the prompts carry the user's own messages and surfaced memory text, so leaving it on stores conversation content on disk unbounded.")
     show_openai_compat_thinking: bool = Field(default=True, description="Show thinking blocks from OpenAI-compatible dialects to end user")
 
     # Both bounds sit at 15 minutes: a large non-streaming completion (segment

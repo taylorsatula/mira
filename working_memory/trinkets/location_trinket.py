@@ -7,9 +7,8 @@ does no fetching of its own. A missing key, or one carrying no location name,
 no forecast, and no sunrise, renders nothing and the slot is absent from the
 prompt.
 
-Known defect in the rendering: every UV index below 11 is labelled "(Very
-High)", so a low index reaches the model as a high one and nothing downstream
-corrects the label.
+UV index renders with the standard WHO bands (0-2 Low, 3-5 Moderate, 6-7 High,
+8-10 Very High, 11+ Extreme).
 """
 import html
 import json
@@ -63,8 +62,14 @@ class LocationTrinket(EventAwareTrinket):
         if uv_index is not None:
             if uv_index >= 11:
                 lines.append(f"⚠️ UV INDEX: {uv_index} (EXTREME) — Dangerous sun exposure levels")
-            else:
+            elif uv_index >= 8:
                 lines.append(f"UV Index: {uv_index} (Very High)")
+            elif uv_index >= 6:
+                lines.append(f"UV Index: {uv_index} (High)")
+            elif uv_index >= 3:
+                lines.append(f"UV Index: {uv_index} (Moderate)")
+            else:
+                lines.append(f"UV Index: {uv_index} (Low)")
 
         if forecast:
             lines.append("Forecast (next 2 hours):")

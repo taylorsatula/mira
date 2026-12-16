@@ -571,7 +571,7 @@ rollback_install() {
         install_host_file "${WORK_DIR}/mira-cli.old" "$MIRA_CLI_PATH" || problems=$((problems + 1))
     fi
     if [ "$UNIT_REWRITTEN" = "yes" ]; then
-        { install_host_file "${WORK_DIR}/mira-unit.old" "$MIRA_UNIT_PATH" 644 && sudo systemctl daemon-reload; } \
+        { install_host_file "${WORK_DIR}/mira-unit.old" "$MIRA_UNIT_PATH" 640 && sudo systemctl daemon-reload; } \
             || problems=$((problems + 1))
     fi
     if [ "$MIGRATE_STARTED" = "yes" ] && [ -f "${WORK_DIR}/systemone.env.pre-update" ]; then
@@ -760,7 +760,7 @@ if [ "$CANONICAL" = "yes" ] && [ "$(uname)" != "Darwin" ] && [ -f "$MIRA_UNIT_PA
     if render_current_mira_unit > "${WORK_DIR}/mira-unit.new" 2>/dev/null; then
         cmp -s "${WORK_DIR}/mira-unit.new" "$MIRA_UNIT_PATH" || UNIT_REWRITE="yes"
     else
-        print_warning "MIRA could not read what its service file needs (/opt/vault/*.txt or ${MIRA_UNIT_PATH}), so it will leave the service file as it is."
+        print_warning "MIRA could not render the service file (unreadable /opt/vault/*.txt or ${MIRA_UNIT_PATH}, or a PostgreSQL/Valkey unit it could not resolve), so it will leave the service file as it is."
     fi
 fi
 
@@ -1036,7 +1036,7 @@ fi
 if [ "$UNIT_REWRITE" = "yes" ]; then
     cp -p "$MIRA_UNIT_PATH" "${WORK_DIR}/mira-unit.old"
     UNIT_REWRITTEN="yes"
-    run_with_status "Updating the MIRA service file" install_host_file "${WORK_DIR}/mira-unit.new" "$MIRA_UNIT_PATH" 644
+    run_with_status "Updating the MIRA service file" install_host_file "${WORK_DIR}/mira-unit.new" "$MIRA_UNIT_PATH" 640
     sudo systemctl daemon-reload
 fi
 

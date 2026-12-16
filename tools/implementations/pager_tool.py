@@ -1128,13 +1128,32 @@ class PagerTool(Tool):
             "sender_fingerprint": sender['device_fingerprint']
         }
         
+        # Delivery is the point of the operation: the recipient's inbox reads
+        # the recipient's own store, so the message must land there first.
+        recipient_message = dict(message_data, user_id=str(recipient_db.user_id))
         try:
-            _ = self.db.insert('pager_messages', message_data)
+            recipient_db.insert('pager_messages', recipient_message)
+        except Exception as e:
+            self.logger.error(f"Error delivering message to recipient store: {e}")
+            raise RuntimeError(f"Failed to deliver message: {str(e)}") from e
+
+        # The sender's sent box reads the sender's store; keep a copy there.
+        # A self-send already wrote the row above (same cached manager).
+        # Best-effort: delivery already happened, so a failure here is logged,
+        # not raised.
+        if str(recipient_db.user_id) == str(self.user_id):
             message_result = self.db.select('pager_messages', 'id = :message_id', {'message_id': message_id})[0]
             self.logger.info(f"Sent message with ID: {message_id}")
-        except Exception as e:
-            self.logger.error(f"Error saving message: {e}")
-            raise RuntimeError(f"Failed to send message: {str(e)}") from e
+        else:
+            try:
+                _ = self.db.insert('pager_messages', message_data)
+                message_result = self.db.select('pager_messages', 'id = :message_id', {'message_id': message_id})[0]
+                self.logger.info(f"Sent message with ID: {message_id}")
+            except Exception as e:
+                self.logger.error(f"Error saving sent-message copy to sender store: {e}")
+                # _message_to_dict reads read_at unconditionally; message_data
+                # has none, so supply it rather than crash after delivery.
+                message_result = dict(message_data, read_at=None)
             
         result = {
             "message": self._message_to_dict(

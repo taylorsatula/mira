@@ -404,6 +404,8 @@ def get_user_preferences() -> UserPreferences:
            FROM users WHERE id = %s""",
         (user_id,)
     )
+    if result is None:
+        raise RuntimeError(f"users row not visible for user_id {user_id}; the account may not be provisioned, or the row is invisible to this context (RLS failing closed, wrong role, or context mismatch)")
 
     prefs = UserPreferences(
         first_name=result.get('first_name'),

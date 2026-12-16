@@ -85,7 +85,8 @@ store the token in Vault as `secret/mira/api_keys` `embeddings_key`):
 ```bash
 source deploy/lib/embedding_config.sh
 resolve_embedding_schema_args venv/bin/python "$PWD" local "" "" ""
-psql -d postgres -v ON_ERROR_STOP=1 -c "DO \$roles\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_admin') THEN CREATE ROLE mira_admin LOGIN PASSWORD 'changethisifdeployingpwd' BYPASSRLS; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_dbuser') THEN CREATE ROLE mira_dbuser LOGIN PASSWORD 'changethisifdeployingpwd'; END IF; END \$roles\$;"
+MIRA_DB_PASSWORD="$(openssl rand -hex 24)"   # keep this value: it goes in Vault
+psql -d postgres -v ON_ERROR_STOP=1 -c "DO \$roles\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_admin') THEN CREATE ROLE mira_admin LOGIN PASSWORD '${MIRA_DB_PASSWORD}' BYPASSRLS; END IF; IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mira_dbuser') THEN CREATE ROLE mira_dbuser LOGIN PASSWORD '${MIRA_DB_PASSWORD}'; END IF; END \$roles\$;"
 createdb -O mira_admin mira_service
 psql -U postgres -h localhost -d mira_service -v ON_ERROR_STOP=1 "${EMBEDDING_SCHEMA_ARGS[@]}" -f deploy/mira_service_schema.sql
 psql -U postgres -h localhost -d mira_service -v ON_ERROR_STOP=1 -f deploy/bootstrap_adopt.sql

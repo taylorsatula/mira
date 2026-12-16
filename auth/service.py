@@ -89,6 +89,19 @@ class AuthService:
 
         from .rate_limiter import RateLimiter
         self.rate_limiter = RateLimiter()
+        # Signup gets its own counters and a much tighter budget. Signup is the
+        # one pre-authentication surface that answers "does this account
+        # exist?", so an unauthenticated caller can test addresses against it;
+        # a legitimate person creates one account, and a shared address (an
+        # office NAT) has room for a few. Separate namespace so a probing
+        # attempt does not spend the magic-link budget for the same address.
+        self.signup_rate_limiter = RateLimiter(
+            max_requests=3,
+            window_seconds=3600,
+            ip_max_requests=3,
+            ip_window_seconds=3600,
+            namespace="signup",
+        )
 
         self.SESSION_IDLE_TIMEOUT = config.SESSION_IDLE_TIMEOUT
         self.SESSION_MAX_LIFETIME = config.SESSION_MAX_LIFETIME
@@ -148,7 +161,7 @@ class AuthService:
         except (ZoneInfoNotFoundError, ValueError) as error:
             raise AuthError("invalid_timezone", "timezone must be a valid IANA timezone") from error
 
-        allowed, retry_after = self.rate_limiter.is_allowed(email, ip_address or None)
+        allowed, retry_after = self.signup_rate_limiter.is_allowed(email, ip_address or None)
         if not allowed:
             self.security_logger.log_event(
                 "auth.signup_rate_limit_exceeded",

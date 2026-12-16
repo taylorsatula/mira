@@ -86,15 +86,15 @@ _build_delta() {
             *) continue ;;
         esac
         known="no"
-        for root in ${roots[@]+"${roots[@]}"}; do
+        for root in "${roots[@]+"${roots[@]}"}"; do
             [ "$root" = "$found" ] && { known="yes"; break; }
         done
-        [ "$known" = "yes" ] || roots=(${roots[@]+"${roots[@]}"} "$found")
+        [ "$known" = "yes" ] || roots+=("$found")
     done < "$listed"
 
     while IFS= read -r -d '' path; do
         nested="no"
-        for root in ${roots[@]+"${roots[@]}"}; do
+        for root in "${roots[@]+"${roots[@]}"}"; do
             case "$path" in "$root"/*) nested="yes"; break ;; esac
         done
         if [ "$nested" = "yes" ]; then

@@ -143,7 +143,10 @@ class ManifestQueryService:
             if cached:
                 logger.debug(f"Manifest cache hit for user {user_id}")
                 cached_str = cached.decode('utf-8') if isinstance(cached, bytes) else cached
-                return json.loads(cached_str)
+                try:
+                    return json.loads(cached_str)
+                except json.JSONDecodeError:
+                    logger.warning(f"Manifest cache for user {user_id} held corrupt JSON; treating as a miss")
         except (ValkeyConnectionError, ValkeyTimeoutError) as e:
             logger.warning(f"Valkey unavailable for manifest cache read: {e}")
 

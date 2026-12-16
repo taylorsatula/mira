@@ -136,7 +136,14 @@ class EndpointStore:
             },
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        # Tighten an existing file before rewriting it; os.open's mode applies
+        # only at creation, so an existing 0644 file would keep its mode until
+        # the trailing chmod landed.
+        if self.path.exists():
+            os.chmod(self.path, 0o600)
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2) + "\n")
         os.chmod(self.path, 0o600)
 
     def names(self) -> list[str]:

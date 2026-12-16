@@ -2,7 +2,8 @@
 
 The trigger-rules API (cns/api/trigger_rules.py) writes per-user filter
 rules; this module is their only reader at dispatch time. Each trigger
-applies its own rules as the final step of discovery (see
+applies its own rules before returning its items — heartbeat before writing
+the dispatch stamp, the floor as its last step (see
 agents/triggers/AGENTS.md): this is discovery shaping, not a dispatch
 judgment — dedup, retry, and terminal-status decisions stay with the
 dispatcher.

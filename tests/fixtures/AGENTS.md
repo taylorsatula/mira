@@ -7,6 +7,7 @@
 - `probe_user.py` — a throwaway user identity: contextvar set on entry, data directory removed on exit. Open it for filesystem and contextvar paths.
 - `residue.py` — the raising witnesses for a probe's own blast radius. Open it when your probe writes user files or Valkey keys.
 - `scratch_db.py` — a throwaway Postgres carrying the shipped schema and the ownership bootstrap. Open it when a probe needs a real database rather than a fixture of one.
+- `audit_barrier.py` — the audit hook a protected battery installs before its first project import: process spawn and filesystem mutation always refused, network refused unless the battery declares loopback ports. Open it when writing or reviewing a battery's safety contract — it is the one copy of the blocked-event list.
 
 ## Wiring
 
@@ -15,6 +16,7 @@
 - Role provisioning: `_provision_roles` creates `_ROLES` when absent — the names in `deploy/postgresql.sh:ROLE_SQL`, minus passwords, `BYPASSRLS` on `mira_admin`. A renamed or re-privileged role on either side fails the fixture's schema apply. Counterpart: `deploy/AGENTS.md`.
 - Identity: `probe_user` and `cleanup` call `utils/user_context.py`'s sanctioned set/clear pair, and nothing here touches the contextvar directly. The same two files also hardcode `<repo>/data/users/<id>`, a copy of the layout `utils/userdata_manager.py:base_dir` and `auth/provisioning.py:DATA_USERS_ROOT` build, so a move on the production side leaves `cleanup`'s `rmtree(ignore_errors=True)` deleting nothing while `residue.assert_user_removed` checks a path that never exists — the witness passes with the probe's debris still on disk. Counterpart: `utils/AGENTS.md`, `auth/AGENTS.md`.
 - pgvector pointer: `_require_pgvector`'s error names `docs/MANUAL_INSTALL.md`, and `docs/AGENTS.md` carries the same-commit obligation on that pointer — a message reworded away from the guide path edits the guide's entry in the same commit. Counterpart: `docs/AGENTS.md`.
+- Barrier ownership: `audit_barrier.install()` is the single copy of the blocked-event list, and `tests/protected/AGENTS.md` states which battery passes which ports. It imports nothing from the project, so importing it first costs nothing; a battery that imported project code first and installed the hook after would have already reached whatever the import chain touches. The list is not a sandbox — it covers CPython-level events only.
 - Probe shape: `require` → enter `scratch_database` / `probe_user` → checks → exit the block → `residue` witnesses → `finish()`. A witness called inside the block sees pre-teardown state and passes while the debris is still there; `finish()` called before teardown prints a PASS for a probe that then leaves residue behind.
 
 ## Rules

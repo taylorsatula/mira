@@ -118,15 +118,16 @@ if [ "${CONFIG_INSTALL_SYSTEMD}" = "yes" ] && [ "$OS" = "linux" ]; then
 
         # Resolve both dependency unit names by what this host actually ships
         # (lib/services.sh resolvers — one sanctioned mechanism, shared with
-        # config.sh's port-stop path). A wrong name in Requires= would make
-        # systemd refuse to start mira.service.
+        # config.sh's port-stop path). A wrong name in After= misorders the
+        # boot, and a wrong name in a Requires= would make systemd refuse to
+        # start mira.service outright.
         PG_SERVICE=$(resolve_pg_unit || echo "postgresql.service")
         VALKEY_SERVICE=$(resolve_valkey_unit || echo "valkey.service")
 
         MIRA_UNIT_TMP="$(mktemp)"
         render_mira_unit "$MIRA_USER" "$MIRA_GROUP" "$VAULT_ROLE_ID" "$VAULT_SECRET_ID" \
             "$PG_SERVICE" "$VALKEY_SERVICE" > "$MIRA_UNIT_TMP"
-        install_host_file "$MIRA_UNIT_TMP" "$MIRA_UNIT_PATH" 644
+        install_host_file "$MIRA_UNIT_TMP" "$MIRA_UNIT_PATH" 640
         rm -f "$MIRA_UNIT_TMP"
         echo -e "${CHECKMARK}"
 
@@ -144,18 +145,38 @@ if [ "${CONFIG_INSTALL_SYSTEMD}" = "yes" ] && [ "$OS" = "linux" ]; then
             echo ""
             start_service mira.service systemctl
 
-            # Give service a moment to start
-            sleep 2
-
-            # Check if service started successfully
-            if sudo systemctl is-active --quiet mira.service; then
-                print_success "MIRA service is running"
+            # `systemctl is-active` is true for a process the boot gate parked:
+            # the power-on self-test parks on a failing dependency (an
+            # unreachable embedding endpoint, a database whose migration ledger
+            # is stale) while the unit stays "active", so this arm reported
+            # "Running" for a server that never bound — observed twice during
+            # the 2026-12-08 matrix run. The macOS arm below already polls the
+            # health route; this arm does the same, with the same bound.
+            echo -ne "${DIM}${ARROW}${RESET} Waiting for MIRA to become healthy... "
+            MIRA_HEALTHY=0
+            for i in $(seq 1 120); do
+                if curl -sf http://127.0.0.1:1993/v1/api/health 2>/dev/null | grep -q '"status":"healthy"'; then
+                    MIRA_HEALTHY=1
+                    break
+                fi
+                if [ $((i % 12)) -eq 6 ]; then
+                    echo -ne "${DIM}still waiting (waiting $(((120 - i) * 5)) more seconds)${RESET} "
+                fi
+                sleep 5
+            done
+            if [ "$MIRA_HEALTHY" = 1 ]; then
+                echo -e "${CHECKMARK} ${DIM}(healthy after ~$((i * 5))s)${RESET}"
                 print_info "View logs: journalctl -u mira -f"
                 STATUS_MIRA_SERVICE="${CHECKMARK} Running"
             else
-                print_warning "MIRA service may have failed to start"
+                echo -e "${ERROR}"
+                if sudo systemctl is-active --quiet mira.service; then
+                    print_warning "MIRA is running but has not bound its port: the boot self-test parked it. Nothing was started in a broken state, and nothing is lost."
+                else
+                    print_warning "MIRA did not start"
+                fi
                 print_info "Check status: systemctl status mira"
-                print_info "View logs: journalctl -u mira -n 50"
+                print_info "View logs: sudo journalctl -u mira -n 80"
                 STATUS_MIRA_SERVICE="${ERROR} Start failed"
             fi
         else
@@ -325,7 +346,7 @@ rm -f "$MIRA_CLI_TMP"
 # (browser, PWA, API client) before MIRA answers. The app reads it from
 # Vault (secret/mira/gate) at request time; loopback is never gated. An
 # existing secret is kept, never rotated, so re-installs don't strand phones
-# that already passed the gate. The token is copied into the credential dump
+# that already passed the gate. The token is copied into the recovery record
 # below, never printed to stdout.
 print_header "Step 15e: Remote Access Gate"
 GATE_TOKEN=""
@@ -369,7 +390,7 @@ if [ "${CONFIG_REMOTE_GATE:-no}" = "yes" ]; then
         elif vault kv put secret/mira/gate token="$GATE_TOKEN" >/dev/null 2>&1; then
             GATE_ENABLED="yes"
             print_success "Remote gate enabled — secret written to Vault (secret/mira/gate)"
-            STATUS_REMOTE_GATE="${CHECKMARK} Enabled (secret in credential dump)"
+            STATUS_REMOTE_GATE="${CHECKMARK} Enabled (secret in the recovery record)"
         else
             print_warning "Could not write secret/mira/gate to Vault — remote gate NOT enabled"
             print_info "Enable later: vault kv put secret/mira/gate token=\"\$(diceware -n 4 --no-caps -d '-')\", then restart MIRA"
@@ -389,44 +410,67 @@ else
     STATUS_REMOTE_GATE="${DIM}Skipped (off by default)${RESET}"
 fi
 
-# Write one-time credential dump to user's home directory
-print_header "Step 15c: Credential Dump"
+# Recovery record: the values on this host that nothing can regenerate.
+# Deliberately NOT in $HOME: that directory is the one users sync and back up,
+# so a plaintext bundle there can leave the machine without anyone deciding it
+# should, and it dies with the disk either way. This file is root-owned and the
+# installer prints its path, not its contents.
+print_header "Step 15c: Recovery Record"
 
-ROOT_TOKEN=$(vault_extract_credential "Initial Root Token")
-UNSEAL_KEY=$(vault_extract_credential "Unseal Key 1")
+# postgresql.sh resolved this before writing it to Vault; re-read only if this
+# shell lost it, so the record never carries a blank where a key should be.
+if [ -z "${CONFIG_USERDATA_ENCRYPTION_KEY:-}" ]; then
+    CONFIG_USERDATA_ENCRYPTION_KEY="$(vault kv get -field=userdata_encryption_key secret/mira/services 2>/dev/null || true)"
+fi
+if [ -z "${CONFIG_USERDATA_ENCRYPTION_KEY:-}" ]; then
+    print_error "userdata_encryption_key is not readable from Vault; the recovery record cannot be complete"
+    CONFIG_USERDATA_ENCRYPTION_KEY="(UNREADABLE — read it from Vault: vault kv get -field=userdata_encryption_key secret/mira/services)"
+fi
 
-CRED_FILE="$HOME/MIRA_credentials.txt"
+CRED_FILE=/opt/mira/recovery.txt
 
 _cred_write_failed=false
 
+# install -m 600 first: a redirect into a pre-existing world-readable file keeps
+# that mode until the chmod at the end, and the umask on this host is not ours
+# to assume. A failure here is not fatal by itself; the redirect below reports it.
+install -m 600 /dev/null "$CRED_FILE" 2>/dev/null || true
+
 if ! cat > "$CRED_FILE" <<CREDS
 ================================================================================
-  ⚠️  CRITICAL — READ BEFORE PROCEEDING  ⚠️
+  MIRA recovery record — written once, at install
 ================================================================================
 
-This file contains ALL credentials for your MIRA installation.
-
-THIS IS THE ONLY TIME these credentials will be written to disk in plain text.
-
-ACTION REQUIRED:
-  1. Copy this file to a secure location (password manager, encrypted drive)
-  2. DELETE this file immediately after saving
-  3. If you lose these credentials, you can recover by logging into Vault:
-     export VAULT_ADDR='http://127.0.0.1:8200'
-     vault login <root_token>
-     vault kv get secret/mira/api_keys
+Copy this file somewhere OFF this host (a password manager entry, or a printed
+page). It does not survive this disk, and nothing here can be recovered from the
+host once the host is gone.
 
 ================================================================================
 
-Vault Root Token (hvs_...):
-  ${ROOT_TOKEN}
+userdata_encryption_key:
+  ${CONFIG_USERDATA_ENCRYPTION_KEY}
 
-Vault Unseal Key:
-  ${UNSEAL_KEY}
+  THE ONE VALUE WITH NO RECOVERY PATH. It seals every encrypted__ column in the
+  per-user SQLite stores (utils/userdata_manager.py). Rotating it, or losing it
+  while the stores survive, makes that data permanently unreadable.
+
+Database password (mira_admin / mira_dbuser):
+  ${CONFIG_DB_PASSWORD}
+
+  Regenerable only by re-running the installer, which re-ALTERs both roles.
+  Local access for tools and agents: /opt/mira/db-credentials.env (mode 0640,
+  readable by the MIRA account, carries the service role only).
+
+Vault unseal key and initial root token:
+  /opt/vault/init-keys.txt (root only, 0600)
+
+  Kept there because the unseal service reads it on every boot. Copy it
+  off-host too: without the unseal key /opt/vault cannot be reopened, and
+  without the root token its contents cannot be read.
 
 ================================================================================
 
-API Keys stored in Vault at secret/mira/api_keys:
+API keys, stored in Vault at secret/mira/api_keys:
 
   anthropic_key:        ${CONFIG_ANTHROPIC_KEY}
 CREDS
@@ -466,20 +510,30 @@ CREDS
     cat >> "$CRED_FILE" <<'CREDS'
 
 ================================================================================
-  ⚠️  REMEMBER TO DELETE THIS FILE AFTER SAVING SECURELY  ⚠️
+  The API keys above are recoverable from your provider consoles.
+  The encryption key and the Vault material are not recoverable from anywhere.
 ================================================================================
 CREDS
 
     chmod 600 "$CRED_FILE"
+    # Root-owned, because the file exists for recovery and only the operator
+    # (who has sudo) needs it. The installer runs as the operator, so the chown
+    # goes through sudo; without it the file stays 0600 and the operator still
+    # owns it, which is the honest degradation rather than a silent 0644.
+    sudo -n chown root:root "$CRED_FILE" 2>/dev/null || \
+        print_warning "Could not transfer $CRED_FILE to root; it stays 0600 and owned by $(id -un)"
 
-    print_warning "Credential dump written to: $CRED_FILE"
+    print_success "Recovery record written to: $CRED_FILE (root only)"
     echo ""
-    print_info "⚠️  This is the ONLY time these credentials are written to disk."
-    print_info "Save this file securely, then DELETE it."
-    print_info "To retrieve later, use Vault CLI with your root token."
+    print_warning "Copy it OFF this host — a password manager entry or a printed page."
+    print_info "  Read it:  sudo cat $CRED_FILE"
+    print_info "  It does not survive this disk, and nothing in it can be rebuilt later:"
+    print_info "  the encryption key seals data that stays unreadable without it."
 else
-    print_error "Failed to write credential dump to $CRED_FILE"
-    print_info "Credentials are still accessible via Vault CLI with your root token."
+    print_error "Failed to write the recovery record to $CRED_FILE"
+    print_info "Retrieve the values now with your root token:"
+    print_info "  vault kv get secret/mira/api_keys"
+    print_info "  vault kv get -field=userdata_encryption_key secret/mira/services"
 fi
 echo ""
 
@@ -581,9 +635,6 @@ else
     run_with_status "Flushing pip cache" \
         /opt/mira/app/venv/bin/pip3 cache purge 2>/dev/null || true
 fi
-
-# Remove temporary files silently
-run_quiet rm -f /tmp/mira-policy.hcl
 
 if [ "$OS" = "linux" ]; then
     run_quiet rm -f /tmp/vault_1.18.3_linux_*.zip
@@ -722,7 +773,7 @@ if [ "${CONFIG_REMOTE_GATE:-no}" = "yes" ]; then
     if [ "${GATE_ENABLED:-no}" = "yes" ]; then
         print_info "The remote gate is ON: anything outside this machine needs the gate secret."
         if [ "${_cred_write_failed:-false}" = "true" ]; then
-            print_info "The secret is in Vault (secret/mira/gate) — the credential dump could not be written."
+            print_info "The secret is in Vault (secret/mira/gate) — the recovery record could not be written."
         else
             print_info "The secret is in ${CRED_FILE} and in Vault (secret/mira/gate)."
         fi

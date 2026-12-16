@@ -28,6 +28,7 @@ Mechanisms a caller must know:
 # treat it as exercised.
 
 import logging
+import re
 import asyncio
 from datetime import timedelta
 from typing import Any, Callable, Dict, Optional, List, AsyncIterator
@@ -87,7 +88,7 @@ def _is_auth_error(exc: Optional[Exception]) -> bool:
         return True
 
     message = str(exc).lower()
-    return "401" in message or "403" in message or "unauthorized" in message
+    return bool(re.search(r"\b(401|403)\b", message)) or "unauthorized" in message
 
 
 def _is_connection_error(exc: Optional[Exception]) -> bool:

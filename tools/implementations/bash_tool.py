@@ -1195,6 +1195,64 @@ def _verb_name(token: str) -> str:
     return posixpath.basename(token.lstrip("\\"))
 
 
+# Inline-program payload detection.
+#
+# The argument layer tokenizes `python -c "<program>"` as verb `python` with a
+# `-c` flag, so the program text is never walked as a command line and a path
+# literal inside it is never classified. A shell payload is covered (`bash -c`
+# recursion, `_analyze_shell`), and a catastrophic literal is covered by the
+# pattern layer's own regexes (`python -c "os.system('rm -rf /')"` matches
+# root-delete). What fell through: every protected path that is not a
+# catastrophic literal — the project root, its ancestors, MIRA's own code tree,
+# the service home. `python -c "import shutil; shutil.rmtree('/opt/mira/app')"`
+# deleted the code tree and was allowed.
+#
+# The fix reads the payload the way the pattern layer reads the raw command: find
+# quoted absolute-path literals and classify each with the same `_classify_path`
+# the argument layer uses. Two gates keep it from over-matching ordinary code:
+# the command must name a destructive call, and the literal must be a literal
+# (a path holding `$`, a backtick or `~` is skipped — the argument layer already
+# refuses those in destructive positions, and refusing them here would hit
+# `echo '$HOME'`).
+_PAYLOAD_DESTRUCTIVE_CALLS = (
+    # python
+    "rmtree(", "shutil.", "os.remove(", "os.unlink(", "os.rmdir(", "os.system(",
+    "os.truncate(", "subprocess.", "Popen(",
+    # node
+    "rmSync(", "rmdirSync(", "unlinkSync(", "fs.rm(",
+    # ruby
+    "rm_rf(", "remove_entry(", "FileUtils.",
+    # perl / shell-ish payloads inside any interpreter
+    "system(", "unlink(", "rmdir(", "truncate(",
+)
+# Any absolute path in the command text. Deliberately wider than "a quoted
+# literal": the destructive spelling is usually a whole shell command inside the
+# payload (`os.system('rm -rf /opt/mira/app')`), where no quote sits next to the
+# path. The destructive-call gate above is what keeps this from firing on
+# ordinary code that merely mentions a path.
+_ABS_PATH_TOKEN = re.compile(r"/[^\s'\"();,|&<>]+")
+
+
+def _check_payload_literals(
+    command: str,
+    root: str,
+    ancestors: FrozenSet[str],
+    skip: bool,
+    allow_self_edit: bool,
+) -> None:
+    """Refuse a destructive call whose absolute-path literal is a protected path."""
+    if not any(call in command for call in _PAYLOAD_DESTRUCTIVE_CALLS):
+        return
+    for match in _ABS_PATH_TOKEN.finditer(command):
+        literal = match.group(0)
+        if any(char in literal for char in _EXPANSION_CHARS):
+            continue
+        resolved = _normalize_absolute(literal)
+        rule = _classify_path(resolved, root, ancestors, skip=skip, allow_self_edit=allow_self_edit)
+        if rule is not None:
+            _refuse(rule, _RULE_REASONS[rule], literal)
+
+
 def _path_operands(args: Iterable[str]) -> List[str]:
     """Command arguments that are paths rather than flags.
 
@@ -2238,11 +2296,23 @@ def _validate_command(
                 continue
             _refuse(name, reason, match.group(0))
 
-    # 3. Argument layer — default: full analysis. Skip: reduced analysis
+    normalized_root = _normalize_absolute(root)
+
+    # 3. Inline-program payloads — a destructive call naming a protected path
+    # inside a python/perl/ruby/node payload, which the argument layer cannot
+    # tokenize as a command line. Runs in both modes with the same narrowing.
+    _check_payload_literals(
+        command,
+        normalized_root,
+        _protected_ancestors(normalized_root),
+        skip_permissions,
+        allow_self_edit,
+    )
+
+    # 4. Argument layer — default: full analysis. Skip: reduced analysis
     # (catastrophic verbs, match-everything kills, container-only paths);
     # expansions, protected globs, persistence targets, and the audit log
     # are checked in both.
-    normalized_root = _normalize_absolute(root)
     _analyze_command(
         command,
         _normalize_absolute(cwd) if cwd else normalized_root,
@@ -2646,7 +2716,22 @@ class BashTool(Tool):
             )
         accepted = set(inspect.signature(handler).parameters)
         filtered = {k: v for k, v in kwargs.items() if k in accepted}
-        return handler(cfg, command, **filtered)
+        dropped = sorted(set(kwargs) - accepted)
+        # The schema requires timeout_seconds for every operation and documents
+        # it as ignored by run_background/kill_background; dropping it there is
+        # the sanctioned path, not a model error.
+        sanctioned = {"timeout_seconds"} if operation in ("run_background", "kill_background") else set()
+        anomalous = [d for d in dropped if d not in sanctioned]
+        if anomalous:
+            self.logger.warning(
+                f"bash_tool operation {operation!r}: dropping parameters the handler does not accept: {anomalous}"
+            )
+        result = handler(cfg, command, **filtered)
+        if dropped:
+            # The model must see that its parameters were not honored; a
+            # server-side log line does not reach it.
+            result["dropped_parameters"] = dropped
+        return result
 
 
     def _run(

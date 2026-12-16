@@ -18,6 +18,8 @@ The refinement system prompt's example anchors are filled from
 `get_assessable_section_ids`, so the example the model imitates cannot drift
 from the taxonomy the checker enforces.
 """
+import hashlib
+import json
 import logging
 import re
 from typing import Optional
@@ -184,9 +186,18 @@ def refine_lora(user_id: str, instructions: str) -> dict[str, str]:
     preview_id = str(uuid4())
     valkey_key = f"{_LORA_PREVIEW_PREFIX}:{user_id}:{preview_id}"
 
+    # The preview carries a marker of the model it was built from: an automatic
+    # synthesis can rewrite the user model while a preview sits in Valkey, and
+    # accepting then would silently discard the newer one — the same
+    # compare-and-set Persona's revisions use.
+    payload = json.dumps({
+        "text": candidate_xml,
+        "parent": _parent_marker(current),
+    })
+
     from clients.valkey_client import get_valkey_client
     valkey = get_valkey_client()
-    valkey.setex(valkey_key, PREVIEW_TTL_SECONDS, candidate_xml)
+    valkey.setex(valkey_key, PREVIEW_TTL_SECONDS, payload)
 
     logger.info(
         "LoRA preview created for user %s: preview_id=%s, %d chars",
@@ -207,7 +218,12 @@ def accept_lora(user_id: str, preview_id: str) -> None:
         user_id: UUID string for the user
         preview_id: Opaque ID returned by refine_lora()
     """
-    proposed = _pop_preview(user_id, preview_id)
+    proposed, parent = _pop_preview(user_id, preview_id)
+
+    if _parent_marker(read_lora(user_id)) != parent:
+        raise ValueError(
+            "The user model changed after this preview was created; generate a new preview"
+        )
 
     from cns.infrastructure.feedback_tracker import FeedbackTracker
     tracker = FeedbackTracker()
@@ -243,12 +259,22 @@ def decline_lora(user_id: str, preview_id: str) -> None:
     )
 
 
-def _pop_preview(user_id: str, preview_id: str, required: bool = True) -> Optional[str]:
+def _parent_marker(model_xml: str) -> str:
+    """Identity of the user model a preview was built from."""
+    return hashlib.sha256(model_xml.encode("utf-8")).hexdigest()
+
+
+def _pop_preview(
+    user_id: str, preview_id: str, required: bool = True
+) -> Optional[tuple[str, str]]:
     """
     Fetch and delete a LoRA preview from Valkey (single-consume).
 
     Mirrors portrait_service._pop_preview exactly, with a different prefix.
-    Returns None when the key is missing and required is False.
+    Returns (text, parent_marker), or None when the key is missing and required
+    is False. A payload that is not the current JSON shape counts as expired:
+    the only way to see one is a preview written before this contract existed,
+    and accepting it would skip the parent check.
     """
     if not preview_id or not preview_id.strip():
         raise ValueError("preview_id is required.")
@@ -258,8 +284,8 @@ def _pop_preview(user_id: str, preview_id: str, required: bool = True) -> Option
     from clients.valkey_client import get_valkey_client
     valkey = get_valkey_client()
 
-    proposed = valkey.getdel(valkey_key)
-    if proposed is None:
+    payload = valkey.getdel(valkey_key)
+    if payload is None:
         if not required:
             return None
         raise ValueError(
@@ -267,10 +293,16 @@ def _pop_preview(user_id: str, preview_id: str, required: bool = True) -> Option
             "Please generate a new preview."
         )
 
-    if isinstance(proposed, bytes):
-        proposed = proposed.decode("utf-8")
+    if isinstance(payload, bytes):
+        payload = payload.decode("utf-8")
 
-    return proposed
+    try:
+        decoded = json.loads(payload)
+        return decoded["text"], decoded["parent"]
+    except (TypeError, ValueError, KeyError) as error:
+        raise ValueError(
+            "User model preview is not readable and may have expired; generate a new preview."
+        ) from error
 
 
 def _run_refinement(current_xml: str, instructions: str) -> str:

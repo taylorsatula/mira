@@ -19,6 +19,7 @@ import time
 from typing import Any, Dict, Optional
 
 from auth.provisioning import AccountProvisioner, NullProvisioner
+from auth.security_logger import sanitize_email
 from utils.database_session_manager import get_shared_session_manager
 
 logger = logging.getLogger(__name__)
@@ -115,12 +116,13 @@ class AccountGarbageCollectionService:
                 len(pending_emails),
                 duration,
             )
-            logger.debug("Deleted account emails: %s", deleted_emails)
+            masked_deleted = [sanitize_email(e) for e in deleted_emails]
+            logger.debug("Deleted account emails: %s", masked_deleted)
 
             return {
                 "accounts_deleted": len(deleted_emails),
-                "deleted_emails": deleted_emails,
-                "cleanup_pending_emails": pending_emails,
+                "deleted_emails": masked_deleted,
+                "cleanup_pending_emails": [sanitize_email(e) for e in pending_emails],
             }
 
         except Exception as e:

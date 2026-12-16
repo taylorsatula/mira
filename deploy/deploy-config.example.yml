@@ -114,7 +114,8 @@ systemone_api_key: ""
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
-# "" = the install uses the documented sentinel password ((changethisifdeployingpwd)).
+# "" = a random password is generated at database setup, carried forward from
+# Vault on every re-run, and written for local tools to /opt/mira/db-credentials.env.
 # Avoid single quotes in a custom password (SQL interpolation limitation).
 db_password: ""
 

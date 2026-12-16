@@ -40,6 +40,13 @@ MIRA_CLI
 install_host_file() {
     local content="$1" target="$2" mode="${3:-755}"
     if [ -f "$target" ] && cmp -s "$content" "$target"; then
+        # Bytes already match, but the mode may not: an existing 0644 unit
+        # carrying secrets must still be tightened to the requested mode.
+        local current_mode
+        current_mode="$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target" 2>/dev/null)" || return 1
+        if [ "$current_mode" != "$mode" ]; then
+            chmod "$mode" "$target" 2>/dev/null || sudo chmod "$mode" "$target" || return 1
+        fi
         return 0
     fi
     local dir
@@ -72,7 +79,11 @@ render_mira_unit() {
 [Unit]
 Description=MIRA - AI Assistant with Persistent Memory
 Documentation=https://github.com/$(mira_github_repo)
-Requires=vault.service ${pg_unit} ${valkey_unit}
+# DECLINED-ALTERNATIVE (OD-19, 2026-12-06): no Requires= on vault/postgres/
+# valkey. systemd treats a dependency stop as a stop, not a failure, so mira
+# stayed inactive after its dependency returned and Restart=on-failure never
+# fired — a manual start was required every time. Ordering only: a dependency
+# down at boot surfaces as a loud boot failure that Restart=on-failure retries.
 After=vault.service ${pg_unit} ${valkey_unit} vault-unseal.service
 ConditionPathExists=/opt/mira/app/main.py
 
@@ -114,6 +125,10 @@ render_current_mira_unit() {
     role_id="$(cat /opt/vault/role-id.txt 2>/dev/null)" || return 1
     secret_id="$(cat /opt/vault/secret-id.txt 2>/dev/null)" || return 1
     [ -n "$user" ] && [ -n "$group" ] && [ -n "$role_id" ] && [ -n "$secret_id" ] || return 1
-    render_mira_unit "$user" "$group" "$role_id" "$secret_id" \
-        "$(resolve_pg_unit || echo postgresql.service)" "$(resolve_valkey_unit || echo valkey.service)"
+    # No guessing unit names: an unresolvable dependency means the unit
+    # cannot be rendered correctly, so leave the existing one alone.
+    local pg_unit valkey_unit
+    pg_unit="$(resolve_pg_unit)" || return 1
+    valkey_unit="$(resolve_valkey_unit)" || return 1
+    render_mira_unit "$user" "$group" "$role_id" "$secret_id" "$pg_unit" "$valkey_unit"
 }

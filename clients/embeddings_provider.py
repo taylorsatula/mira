@@ -188,8 +188,12 @@ class EmbeddingsProvider(ABC):
         if single and cache is not None:
             cached = cache.get(texts)
             if cached is not None:
-                self.logger.debug(f"{role} encode: cache hit (text_len={len(texts)})")
-                return cached
+                if cached.shape == (self.dimensions,):
+                    self.logger.debug(f"{role} encode: cache hit (text_len={len(texts)})")
+                    return cached
+                self.logger.warning(
+                    f"{role} encode: cache entry had shape {cached.shape}, expected ({self.dimensions},); re-encoding"
+                )
 
         batch = [texts] if single else list(texts)
         if not batch:
@@ -365,10 +369,16 @@ class RemoteEmbeddingsProvider(EmbeddingsProvider):
         # CROSS-FILE-COUPLING: the remote branch is mirrored by the store's
         # embedding.py (_embed_remote).
         batch_size = config.lt_memory.embeddings_batch_size
-        vectors = np.concatenate([
+        batches = [
             request_embeddings(self._http, self.endpoint_url, self.model_name, self._headers, texts[start:start + batch_size])
             for start in range(0, len(texts), batch_size)
-        ])
+        ]
+        widths = {b.shape[1] for b in batches if b.ndim == 2}
+        if len(widths) > 1:
+            raise EmbeddingOutputError(
+                f"Remote endpoint returned inconsistent vector widths across batches: {sorted(widths)}"
+            )
+        vectors = np.concatenate(batches)
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         if (norms == 0).any():
             raise EmbeddingOutputError(

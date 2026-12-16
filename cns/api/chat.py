@@ -377,7 +377,13 @@ class ChatEndpoint(PropagatingHandler):
             cost_summary = None
             if show_cost:
                 from utils import cost_accumulator
-                summary = cost_accumulator.drain()
+                try:
+                    summary = cost_accumulator.drain()
+                except Exception:
+                    # The turn already committed; a pricing-DB hiccup must not
+                    # turn a completed reply into a 500.
+                    logger.warning("cost summary drain failed; omitting cost from the response", exc_info=True)
+                    summary = None
                 if summary is not None:
                     cost_summary = summary.to_dict()
 

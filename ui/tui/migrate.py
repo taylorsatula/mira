@@ -134,10 +134,28 @@ def runner_command(app_dir: Path, args: list[str]) -> tuple[list[str], dict[str,
             except OSError as error:
                 raise OSError(VAULT_UNREADABLE.format(path=path)) from error
     env.setdefault("VAULT_ADDR", DEFAULT_VAULT_ADDR)
-    bindir = subprocess.run(
-        ["bash", "-c", 'source deploy/lib/output.sh && source deploy/lib/services.sh && pg_bindir'],
-        cwd=app_dir, capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS,
-    ).stdout.strip()
+    # The bindir is a property of the host, not of the tree being migrated;
+    # source the helpers from the canonical install only. When it is missing
+    # (dev hosts, installs predating deploy/lib/), skip bindir resolution —
+    # never source the throwaway root's deploy/lib/*.sh in the operator's shell.
+    helper = CANONICAL_APP_DIR / "deploy" / "lib" / "services.sh"
+    helper_out = CANONICAL_APP_DIR / "deploy" / "lib" / "output.sh"
+    if helper.exists() and helper_out.exists():
+        proc = subprocess.run(
+            ["bash", "-c", 'source deploy/lib/output.sh && source deploy/lib/services.sh && pg_bindir'],
+            cwd=CANONICAL_APP_DIR, capture_output=True, text=True, timeout=GIT_TIMEOUT_SECONDS,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            bindir = proc.stdout.strip()
+        else:
+            print(
+                f"warning: could not resolve the PostgreSQL bindir from {CANONICAL_APP_DIR} "
+                f"(exit {proc.returncode}); pg tools must be on PATH for migrate/restore",
+                file=sys.stderr,
+            )
+            bindir = ""
+    else:
+        bindir = ""
     if bindir:
         env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     return [str(app_dir / "venv" / "bin" / "python3"), "-P", "-m", "scripts.migrate", *args], env

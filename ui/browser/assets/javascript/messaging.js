@@ -1428,7 +1428,7 @@ async function showAnnouncement() {
 	if (!announcement || localStorage.getItem('dismissed-announcement') === announcement.id) return;
 
 	const banner = document.getElementById('announcement-banner');
-	document.getElementById('announcement-text').innerHTML = announcement.message;
+	document.getElementById('announcement-text').innerHTML = DOMPurify.sanitize(announcement.message);
 	banner.style.display = '';
 	banner.querySelector('.system-alert-dismiss').addEventListener('click', () => {
 		localStorage.setItem('dismissed-announcement', announcement.id);

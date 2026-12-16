@@ -98,11 +98,9 @@ ls /etc/systemd/system/ | grep -E 'mira|vault|valkey' > "$STAGE/systemd/unit-lis
 
 echo "== 6. home-ubuntu (ssh + instance credentials) =="
 members=("$VM_USER/.ssh" "$VM_USER/.vault-token")
-if [ -f "/home/$VM_USER/MIRA_credentials.txt" ]; then
-  members+=("$VM_USER/MIRA_credentials.txt")
-else
-  echo "  NOTE: $VM_USER/MIRA_credentials.txt absent (operator deleted it per finalize.sh) — snapshotting without it" >&2
-fi
+# No credential bundle is staged from the home directory: finalize.sh writes its
+# recovery record to /opt/mira/recovery.txt (root-only), and every value in it
+# also lives in Vault, which vault.tar.gz below already captures.
 tar -C /home -czf "$STAGE/home-ubuntu.tar.gz" \
   --exclude="$VM_USER/.cache" \
   "${members[@]}"

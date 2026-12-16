@@ -43,8 +43,17 @@ export MIRA_LOG_DIR=/opt/mira/logs
 # token was collected (wizard step 4); absent -> the fallback below keeps the
 # screen off. A docker recreate re-runs the first-boot gate against the
 # persisted Vault and re-provisions the file.
+# A plain `.` sets shell variables only, so python never sees them —
+# systemd's EnvironmentFile= exports natively and the macOS launcher learned the
+# same lesson (deploy/finalize.sh's run.sh sets -a around this source). Without
+# it the container ran on config defaults: MIRA_CONTEXT_WINDOW_TOKENS and
+# MIRA_COMPACTION_TRIGGER_TOKENS were written to this file and ignored, so the
+# boot self-test compared the default 225000 trigger against a 92160-token
+# budget and parked. Observed on a clean build on 192.168.1.9.
 if [ -f /opt/mira/systemone.env ]; then
+    set -a
     . /opt/mira/systemone.env
+    set +a
 fi
 export MIRA_INJECTION_SCREEN_ENABLED="${MIRA_INJECTION_SCREEN_ENABLED:-0}"
 # A published port arrives on the container's own interface, so MIRA binds all

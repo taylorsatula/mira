@@ -127,6 +127,22 @@ class LTMemoryDB:
             )
 
     @contextmanager
+    def _session_scope(self, user_id: str, session: Optional['LTMemorySession']):
+        """Reuse the caller's session, or own one for the duration of one write.
+
+        Every write method takes an optional `session` so a multi-step operation
+        (memory consolidation) can put its writes in one transaction. Passing
+        None keeps the previous behaviour exactly: a fresh pooled session, its
+        own transaction, committed on exit.
+        """
+        if session is not None:
+            yield session
+            return
+        with self.session_manager.get_session(user_id) as owned:
+            with owned.transaction():
+                yield owned
+
+    @contextmanager
     def transaction(self, user_id: Optional[str] = None):
         """
         Provide transaction context for multi-step operations.
@@ -152,7 +168,8 @@ class LTMemoryDB:
         self,
         memories: List[ExtractedMemory],
         embeddings: Optional[List[List[float]]] = None,
-        user_id: Optional[str] = None
+        user_id: Optional[str] = None,
+        session: Optional['LTMemorySession'] = None,
     ) -> List[UUID]:
         """
         Bulk insert extracted memories with optional embeddings.
@@ -185,48 +202,47 @@ class LTMemoryDB:
         if embeddings is None:
             embeddings = [None] * len(memories)
 
-        with self.session_manager.get_session(resolved_user_id) as session:
-            with session.transaction():
-                params: Dict[str, Any] = {
-                    'user_id': resolved_user_id,
-                    'created_at': utc_now(),
-                    'activity_days_at_creation': current_activity_days,
-                    'activity_days_at_last_access': current_activity_days,
-                }
-                values_clauses = []
+        with self._session_scope(resolved_user_id, session) as using_session:
+            params: Dict[str, Any] = {
+                'user_id': resolved_user_id,
+                'created_at': utc_now(),
+                'activity_days_at_creation': current_activity_days,
+                'activity_days_at_last_access': current_activity_days,
+            }
+            values_clauses = []
 
-                for idx, memory in enumerate(memories):
-                    values_clauses.append(
-                        f"(%(user_id)s, %(text_{idx})s, %(embedding_{idx})s, "
-                        f"%(importance_score_{idx})s, %(expires_at_{idx})s, "
-                        f"%(happens_at_{idx})s, %(created_at)s, "
-                        f"%(activity_days_at_creation)s, %(activity_days_at_last_access)s, "
-                        f"%(source_segment_id_{idx})s)"
-                    )
-                    params[f'text_{idx}'] = memory.text
-                    params[f'embedding_{idx}'] = embeddings[idx]
-                    params[f'importance_score_{idx}'] = memory.importance_score
-                    params[f'expires_at_{idx}'] = memory.expires_at
-                    params[f'happens_at_{idx}'] = memory.happens_at
-                    params[f'source_segment_id_{idx}'] = (
-                        str(memory.source_segment_id) if memory.source_segment_id else None
-                    )
+            for idx, memory in enumerate(memories):
+                values_clauses.append(
+                    f"(%(user_id)s, %(text_{idx})s, %(embedding_{idx})s, "
+                    f"%(importance_score_{idx})s, %(expires_at_{idx})s, "
+                    f"%(happens_at_{idx})s, %(created_at)s, "
+                    f"%(activity_days_at_creation)s, %(activity_days_at_last_access)s, "
+                    f"%(source_segment_id_{idx})s)"
+                )
+                params[f'text_{idx}'] = memory.text
+                params[f'embedding_{idx}'] = embeddings[idx]
+                params[f'importance_score_{idx}'] = memory.importance_score
+                params[f'expires_at_{idx}'] = memory.expires_at
+                params[f'happens_at_{idx}'] = memory.happens_at
+                params[f'source_segment_id_{idx}'] = (
+                    str(memory.source_segment_id) if memory.source_segment_id else None
+                )
 
-                insert_sql = f"""
-                INSERT INTO memories (
-                    user_id, text, embedding, importance_score,
-                    expires_at, happens_at, created_at,
-                    activity_days_at_creation, activity_days_at_last_access,
-                    source_segment_id
-                ) VALUES {', '.join(values_clauses)}
-                RETURNING id
-                """
+            insert_sql = f"""
+            INSERT INTO memories (
+                user_id, text, embedding, importance_score,
+                expires_at, happens_at, created_at,
+                activity_days_at_creation, activity_days_at_last_access,
+                source_segment_id
+            ) VALUES {', '.join(values_clauses)}
+            RETURNING id
+            """
 
-                results = session.execute_query(insert_sql, params)
-                created_ids = [row['id'] for row in results]
+            results = using_session.execute_query(insert_sql, params)
+            created_ids = [row['id'] for row in results]
 
-                logger.info(f"Created {len(created_ids)} memories for user {resolved_user_id}")
-                return created_ids
+            logger.info(f"Created {len(created_ids)} memories for user {resolved_user_id}")
+            return created_ids
 
     def get_memory(
         self,
@@ -323,7 +339,8 @@ class LTMemoryDB:
         self,
         memory_id: UUID,
         updates: Dict[str, Any],
-        user_id: Optional[str] = None
+        user_id: Optional[str] = None,
+        session: Optional['LTMemorySession'] = None,
     ) -> Memory:
         """
         Update memory fields.
@@ -355,26 +372,26 @@ class LTMemoryDB:
 
         set_clause = ", ".join(set_clauses)
 
-        with self.session_manager.get_session(resolved_user_id) as session:
-            with session.transaction():
-                query = f"""
-                UPDATE memories
-                SET {set_clause}
-                WHERE id = %(memory_id)s
-                RETURNING *
-                """
+        with self._session_scope(resolved_user_id, session) as using_session:
+            query = f"""
+            UPDATE memories
+            SET {set_clause}
+            WHERE id = %(memory_id)s
+            RETURNING *
+            """
 
-                result = session.execute_single(query, params)
+            result = using_session.execute_single(query, params)
 
-                if not result:
-                    raise ValueError(f"Memory {memory_id} not found")
+            if not result:
+                raise ValueError(f"Memory {memory_id} not found")
 
-                return Memory(**result)
+            return Memory(**result)
 
     def archive_memory(
         self,
         memory_id: UUID,
-        user_id: Optional[str] = None
+        user_id: Optional[str] = None,
+        session: Optional['LTMemorySession'] = None,
     ) -> None:
         """
         Archive a memory (soft delete).
@@ -385,19 +402,21 @@ class LTMemoryDB:
         """
         resolved_user_id = self._resolve_user_id(user_id)
 
-        with self.session_manager.get_session(resolved_user_id) as session:
-            with session.transaction():
-                session.execute_update("""
-                    UPDATE memories
-                    SET is_archived = TRUE,
-                        archived_at = NOW(),
-                        updated_at = NOW()
-                    WHERE id = %(memory_id)s
-                """, {'memory_id': memory_id})
+        with self._session_scope(resolved_user_id, session) as using_session:
+            using_session.execute_update("""
+                UPDATE memories
+                SET is_archived = TRUE,
+                    archived_at = NOW(),
+                    updated_at = NOW()
+                WHERE id = %(memory_id)s
+            """, {'memory_id': memory_id})
 
-                self._recount_entity_link_counts([memory_id], session)
+            self._recount_entity_link_counts([memory_id], using_session)
 
-        self.remove_dead_links([memory_id], user_id=resolved_user_id)
+        if session is None:
+            # Dead-link cleanup opens its own transactions; a caller that owns
+            # the transaction runs it after commit, not inside the caller's.
+            self.remove_dead_links([memory_id], user_id=resolved_user_id)
 
         logger.info(f"Archived memory {memory_id} and cleaned up dead links")
 
@@ -1452,7 +1471,8 @@ class LTMemoryDB:
         self,
         target_id: UUID,
         source_ids: List[UUID],
-        user_id: Optional[str] = None
+        user_id: Optional[str] = None,
+        session: Optional['LTMemorySession'] = None,
     ) -> int:
         """Carry every entity link of the source memories onto a target memory.
 
@@ -1465,8 +1485,8 @@ class LTMemoryDB:
 
         resolved_user_id = self._resolve_user_id(user_id)
 
-        with self.session_manager.get_session(resolved_user_id) as session:
-            return session.execute_update("""
+        with self._session_scope(resolved_user_id, session) as using_session:
+            return using_session.execute_update("""
                 INSERT INTO memory_entities (memory_id, entity_id, user_id, created_at)
                 SELECT DISTINCT %(target_id)s, entity_id, %(user_id)s::uuid, NOW()
                 FROM memory_entities

@@ -1,10 +1,14 @@
 """
 Health probes: public liveness plus token-gated thread diagnostics.
 
-`GET /health` is unauthenticated, so its response carries status and component
-names only — detail goes to the log — and its database probe requires the core
-schema (`schema_migrations` and `users`) rather than a bare `SELECT 1`, which
-answers green on a database whose tables were emptied. Valkey is probed with a
+`GET /health` is unauthenticated. It answers status per component, plus this
+process's `version` and `uptime_seconds` — both public by decision: `version` is
+load-bearing, because `deploy/update.sh` polls this route and waits for the new
+version to appear, and neither field tells a caller anything a port scan does
+not already reveal. Per-component detail and diagnostics stay out of the public
+response and go to the log. The database probe requires the core schema
+(`schema_migrations` and `users`) rather than a bare `SELECT 1`, which answers
+green on a database whose tables were emptied. Valkey is probed with a
 PING because every turn takes its per-user lock there: with Valkey down no turn
 can be served. An unreachable database, a missing core schema, or an unreachable
 Valkey returns 503.
@@ -234,9 +238,10 @@ def thread_dump_endpoint(_: None = Depends(_require_diagnostics_token)):
     try:
         dump = ThreadMonitor.dump_thread_states()
 
-        import time
-        dump_file = f"/tmp/thread_dump_api_{int(time.time())}.txt"
-        with open(dump_file, 'w') as f:
+        import os
+        import tempfile
+        fd, dump_file = tempfile.mkstemp(prefix="thread_dump_api_", suffix=".txt")
+        with os.fdopen(fd, 'w') as f:
             f.write(dump)
 
         return create_success_response({
