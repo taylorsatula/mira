@@ -29,7 +29,7 @@
  *
  * DEPENDENCIES:
  * - core.js: AppState, elements
- * - ui.js: ASSET_VERSION, animations, loading screen, status badges, attachment/queue UI
+ * - ui.js: ASSET_VERSION, animations, status badges, attachment/queue UI
  * - history.js: window.InlineHistory
  * - repulsion-feedback.js: window.repulsionFeedback
  * - inactivity-warning.js: window.inactivityWarningManager
@@ -698,8 +698,6 @@ async function sendMessage() {
 	// 500ms settle pause after plunger completes
 	await new Promise((resolve) => setTimeout(resolve, 500));
 
-	scheduleLoadingScreen();
-
 	elements.sendButton.disabled = false;
 	elements.inputContainer.classList.remove('firing');
 }
@@ -719,7 +717,6 @@ const streamingState = {
 	inCodeFence: false,
 	fenceLanguage: '',
 	renderedLength: 0,
-	firstBlockRendered: false,
 	activeAnimations: 0,
 	streamFinished: false,
 	containerReady: false,
@@ -741,48 +738,6 @@ const TURN_FRAME_TYPES = new Set(['assistant_delta', 'thinking', 'tool', 'contex
 // history.js waits on it before computing its first page.
 let resolveSessionRestored;
 const sessionRestored = new Promise((resolve) => { resolveSessionRestored = resolve; });
-
-let loadingScreenTimer = null;
-
-function clearPendingLoadingScreen() {
-	if (!loadingScreenTimer) return;
-	clearTimeout(loadingScreenTimer);
-	loadingScreenTimer = null;
-}
-
-function showLoadingScreenIfStillPending() {
-	if (
-		streamingState.firstBlockRendered ||
-		streamingState.thinkingElement ||
-		streamingState.pendingSettle ||
-		streamingState.streamFinished
-	) {
-		return;
-	}
-
-	showLoadingScreen();
-}
-
-function scheduleLoadingScreen(delayMs = 0) {
-	clearPendingLoadingScreen();
-
-	if (delayMs > 0) {
-		loadingScreenTimer = setTimeout(() => {
-			loadingScreenTimer = null;
-			showLoadingScreenIfStillPending();
-		}, delayMs);
-		return;
-	}
-
-	showLoadingScreenIfStillPending();
-}
-
-function stopLoadingAnimation() {
-	clearPendingLoadingScreen();
-	if (elements.loadingScreen._stopLoading) {
-		elements.loadingScreen._stopLoading();
-	}
-}
 
 // ========================================
 // GENERATION CANCEL
@@ -927,10 +882,6 @@ function appendToResponse(html) {
 	ensureResponseStatusBadgePosition();
 	scheduleInitialStatusBadge();
 
-	if (!streamingState.firstBlockRendered) {
-		streamingState.firstBlockRendered = true;
-		stopLoadingAnimation();
-	}
 }
 
 function renderStreamingBlocks(options = {}) {
@@ -979,7 +930,6 @@ function resetStreamDisplay() {
 	streamingState.inCodeFence = false;
 	streamingState.fenceLanguage = '';
 	streamingState.renderedLength = 0;
-	streamingState.firstBlockRendered = false;
 	streamingState.activeAnimations = 0;
 	streamingState.streamFinished = false;
 	streamingState.thinkingActive = false;
@@ -998,7 +948,6 @@ function finishStreamDisplay() {
 	streamingState.renderBlocked = false;
 	renderStreamingBlocks({ force: true });
 	addCodeBlockButtons(elements.responseContent);
-	stopLoadingAnimation();
 	streamingState.streamFinished = true;
 	streamingState.activeAnimations = 0;
 	elements.responseBox.classList.remove('no-scroll');
@@ -1452,9 +1401,7 @@ function handleThinkingToken(content) {
 
 function renderThinkingBuffer() {
 	if (!streamingState.thinkingElement) {
-		// First thinking token of the step — dismiss loading screen, show response area
-		stopLoadingAnimation();
-
+		// First thinking token of the step — show the response area
 		const el = document.createElement('div');
 		el.className = 'thinking-stream-content';
 		elements.responseContent.appendChild(el);

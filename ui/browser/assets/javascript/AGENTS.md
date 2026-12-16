@@ -4,7 +4,7 @@
 
 - `api-client.js` — the one transport: WebSocket lifecycle and the single HTTP path. Open it before changing a request, the CSRF or 401 handling, reconnect, or how a server frame is classified.
 - `core.js` — shared page state, the DOM element cache, and the client's turn-independent listener set, plus startup, the announcement-dismiss listener, and segment collapse. Open it before adding page-wide state or a listener that must outlive one turn.
-- `ui.js` — the visual layer for indicators, badges, popovers, send animations and the loading wave. Open it before changing anything the user sees move or any toolbar indicator.
+- `ui.js` — the visual layer for indicators, badges, popovers and send animations. Open it before changing anything the user sees move or any toolbar indicator.
 - `messaging.js` — the turn's client half and the display filter. Open it before changing how a reply is displayed or how a turn settles.
 - `history.js` — the conversation itself: rows above the live turn, paging backward without a trigger. Open it before changing paging, row grouping, the collapsed-segment summaries, or what an empty conversation shows.
 - `events.js` — the chat page's DOM wiring: send and stop, keyboard, file picker and image paste, popover open/close, the Retry Send buttons, and the idle prompt's suggestion buttons. Open it before adding a control to the chat page.

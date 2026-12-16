@@ -830,41 +830,6 @@ body[data-page="chat"] .app:has(.artifact-pane:not([hidden])) {
   border-top-right-radius: 0;
 }
 
-#loading-screen {
-  position: fixed;
-  z-index: 50;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--motion-enter) ease;
-}
-
-#loading-screen.active {
-  opacity: 1;
-}
-
-.ascii-container {
-  width: 100%;
-  color: var(--faint-ink);
-  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: var(--text-md);
-  letter-spacing: 0.02em;
-  line-height: 1;
-  text-align: center;
-}
-
-.ascii-char {
-  opacity: 0;
-  transition: opacity var(--motion-fast) ease;
-}
-
-.ascii-char.visible {
-  opacity: 1;
-}
-
 /* No reserved space: the band is empty until a notice renders, and the spacing
    travels with the notice rather than with the container's node count — the
    banner's markup is always present, only its display changes. */

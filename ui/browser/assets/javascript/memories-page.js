@@ -263,7 +263,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 </label>
                 <div class="memory-actions">
                     <span class="muted">imp: ${(Number(m.importance_score) || 0).toFixed(2)}</span>
-                    <button type="button" title="Delete" class="indicator red active delete-memory" data-id="${escapeAttr(m.id)}"><img src="/assets/images/icons/x.png?v=ui-20261204" alt="Delete"></button>
+                    <button type="button" title="Delete" class="indicator red active delete-memory" data-id="${escapeAttr(m.id)}"><img src="/assets/images/icons/x.png?v=ui-20261215" alt="Delete"></button>
                 </div>
             `;
 

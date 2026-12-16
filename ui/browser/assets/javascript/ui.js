@@ -1,17 +1,13 @@
 /**
  * UI.JS — everything on the chat page that moves or changes appearance: the
- * tool badge, the response status badge, the send animations, the loading
- * wave, and the attachment and queue popover state.
+ * tool badge, the response status badge, the send animations, and the
+ * attachment and queue popover state.
  *
  * Mechanisms a caller must know:
  * - `updateToolIndicator` is idempotent on the (toolName, phase) pair: a repeat
  *   of the pair returns without touching the badge. Its timers are
  *   module-level, so every path that changes the badge clears them first, and
  *   `resetBadges` (run on each send) drops a label the last turn left behind.
- * - `showLoadingScreen` stores a stop function and a per-run Symbol on the
- *   loading screen element. `_stopLoading` returns without clearing the screen
- *   once a newer run owns it, so a late stop from an abandoned turn cannot kill
- *   a fresh wave.
  * - The status badge has two homes: the toolbar variant appears when a reply
  *   outlives STATUS_BADGE_DECISION_DELAY_MS, and the response variant replaces
  *   it at completion. Both exist only as timers in this file.
@@ -24,7 +20,7 @@
  */
 
 // Cache-bust tag shared with the page's static asset URLs.
-const ASSET_VERSION = 'ui-20261204';
+const ASSET_VERSION = 'ui-20261215';
 
 // ========================================
 // TOOL INDICATOR
@@ -754,179 +750,3 @@ function animatePlunger(pullbackDistance, launchDistance, totalDuration) {
 	});
 }
 
-const waveChars = [
-	'\u223F', '\u223E', '~', '\u222B', '\u03BB', '\u03C8', '\u03C9',
-	'/', '\\', '|', '\u2219', '\u25E6', '\u25D8', 'v', '^',
-	'a', 'e', 'i', 'o', 'u', 'm', 'n', 's', 'r', 'h',
-	'A', 'E', 'I', 'O', 'U',
-	'0', '3', '8'
-];
-const WAVE_GAP_CHAR = '\u00A0';
-const WAVE_VISIBLE_SLOT_RATIO = 0.2;
-const WAVE_ENTRY_DURATION_MS = 300;
-const WAVE_AMPLITUDE_PX = 12;
-const WAVE_SPEED = 'fast';
-const WAVE_PHASE_SPEED_SCALE = 0.12;
-
-function computeWaveFrequency() {
-	const norm = (Math.random() + Math.random() + Math.random()) / 3;
-	return 10 + norm * 40;
-}
-
-function phaseDeltaForElapsedSeconds(hz, elapsedSeconds, speedMultiplier = 1) {
-	return hz * speedMultiplier * WAVE_PHASE_SPEED_SCALE * Math.PI * 2 * elapsedSeconds;
-}
-
-function pickWaveChar() {
-	return waveChars[Math.floor(Math.random() * waveChars.length)];
-}
-
-function cancelLoadingAnimationFrame() {
-	if (elements.loadingScreen._animFrame) {
-		cancelAnimationFrame(elements.loadingScreen._animFrame);
-		delete elements.loadingScreen._animFrame;
-	}
-}
-
-function showLoadingScreen() {
-	if (elements.loadingScreen._stopLoading) {
-		elements.loadingScreen._stopLoading({ immediate: true });
-	}
-	cancelLoadingAnimationFrame();
-
-	const waveState = prepareWaveChars();
-	const runId = Symbol('loading-wave');
-	elements.loadingScreen._loadingRunId = runId;
-	elements.loadingScreen.classList.add('active');
-
-	const fallbackTimeout = setTimeout(() => {
-		console.warn('Loading animation timeout reached, showing slow-response message');
-		cancelLoadingAnimationFrame();
-		elements.asciiContainer.innerHTML =
-			'<p class="loading-slow-note">' +
-			'Mira is running slow or generating a super long response. ' +
-			'The request has <em>not</em> timed out yet. If it doesn\'t show up in a moment ' +
-			'please try refreshing the page (sometimes the UI gets stuck).</p>';
-	}, 45000);
-
-	initWaveAnimation(waveState);
-
-	elements.loadingScreen._stopLoading = ({ immediate = false } = {}) => {
-		clearTimeout(fallbackTimeout);
-		cancelLoadingAnimationFrame();
-		despawnWaveChars(waveState.slots);
-
-		const finish = () => {
-			if (elements.loadingScreen._loadingRunId !== runId) return;
-			elements.loadingScreen.classList.remove('active');
-			elements.asciiContainer.innerHTML = '';
-			delete elements.loadingScreen._loadingRunId;
-			delete elements.loadingScreen._stopLoading;
-		};
-
-		if (immediate) {
-			finish();
-		} else {
-			setTimeout(finish, 500);
-		}
-	};
-}
-
-function prepareWaveChars() {
-	elements.asciiContainer.innerHTML = '';
-	const slotCount = Math.max(24, Math.min(Math.floor(window.innerWidth / 12), 96));
-	const slots = [];
-	const visibleSlots = [];
-
-	for (let i = 0; i < slotCount; i++) {
-		const span = document.createElement('span');
-		span.className = 'ascii-char';
-		span.style.opacity = '0';
-
-		const isVisibleSlot = i === 0 || i === slotCount - 1 || Math.random() < WAVE_VISIBLE_SLOT_RATIO;
-		if (isVisibleSlot) {
-			span.textContent = pickWaveChar();
-			span.dataset.waveSlot = 'visible';
-			span.dataset.visibleIndex = String(visibleSlots.length);
-			visibleSlots.push(span);
-		} else {
-			span.textContent = WAVE_GAP_CHAR;
-			span.dataset.waveSlot = 'gap';
-		}
-
-		elements.asciiContainer.appendChild(span);
-		slots.push(span);
-	}
-
-	return {
-		slots,
-		visibleSlots,
-		phase: 0,
-		hz: computeWaveFrequency(),
-		speedMultiplier: WAVE_SPEED === 'fast' ? 0.7 : 0.25
-	};
-}
-
-function initWaveAnimation(waveState) {
-	let startTime = null;
-	let lastTime = null;
-	const slotCount = waveState.slots.length;
-	const visibleCount = waveState.visibleSlots.length;
-	const horizontalCycles = 1 + ((waveState.hz - 10) / 40) * 2.5;
-
-	function animate(now) {
-		if (startTime === null) {
-			startTime = now;
-			lastTime = now;
-		}
-		const elapsed = now - startTime;
-		const elapsedSeconds = (now - lastTime) / 1000;
-		lastTime = now;
-
-		const entryProgress = Math.min(1, elapsed / WAVE_ENTRY_DURATION_MS);
-		if (entryProgress >= 1) {
-			waveState.phase += phaseDeltaForElapsedSeconds(waveState.hz, elapsedSeconds, waveState.speedMultiplier);
-		}
-
-		for (let i = 0; i < slotCount; i++) {
-			const char = waveState.slots[i];
-			if (char.dataset.waveSlot !== 'visible') {
-				char.style.transform = 'none';
-				char.style.opacity = '0';
-				continue;
-			}
-
-			const x = slotCount > 1 ? i / (slotCount - 1) : 0;
-			const y1 = Math.sin(waveState.phase + x * Math.PI * 2 * horizontalCycles) * WAVE_AMPLITUDE_PX;
-			const y2 = Math.sin(waveState.phase * 0.65 + x * Math.PI * 2 * horizontalCycles * 1.8) * WAVE_AMPLITUDE_PX * 0.25;
-			const offset = y1 + y2;
-
-			const visibleIndex = Number(char.dataset.visibleIndex);
-			const revealDelay = visibleCount > 1
-				? (visibleIndex / (visibleCount - 1)) * WAVE_ENTRY_DURATION_MS * 0.65
-				: 0;
-			const revealDuration = WAVE_ENTRY_DURATION_MS * 0.35;
-			const revealProgress = Math.max(0, Math.min(1, (elapsed - revealDelay) / revealDuration));
-			const crestStrength = Math.min(1, Math.abs(y1) / WAVE_AMPLITUDE_PX);
-
-			char.style.transform = `translateY(${offset.toFixed(2)}px)`;
-			char.style.opacity = (revealProgress * (0.55 + crestStrength * 0.45)).toFixed(3);
-
-			if (entryProgress >= 1 && crestStrength > 0.92 && Math.random() < 0.025) {
-				char.textContent = pickWaveChar();
-			}
-		}
-
-		elements.loadingScreen._animFrame = requestAnimationFrame(animate);
-	}
-
-	elements.loadingScreen._animFrame = requestAnimationFrame(animate);
-}
-
-function despawnWaveChars(slots) {
-	slots.forEach(char => {
-		char.style.transition = 'opacity 0.5s ease, transform 0.5s ease';
-		char.style.opacity = '0';
-		char.style.transform = 'translateY(0)';
-	});
-}

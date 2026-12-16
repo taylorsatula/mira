@@ -4,12 +4,12 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <title>MIRA — Settings</title>
-    <script src="/assets/javascript/theme-boot.js?v=ui-20261204"></script>
-    <script src="/assets/javascript/theme.js?v=ui-20261204"></script>
-    <link rel="stylesheet" href="/assets/style.css?v=ui-20261204">
-    <link rel="icon" href="/favicon.ico?v=ui-20261204">
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=ui-20261204">
-    <link rel="manifest" href="/manifest.json?v=ui-20261204">
+    <script src="/assets/javascript/theme-boot.js?v=ui-20261215"></script>
+    <script src="/assets/javascript/theme.js?v=ui-20261215"></script>
+    <link rel="stylesheet" href="/assets/style.css?v=ui-20261215">
+    <link rel="icon" href="/favicon.ico?v=ui-20261215">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=ui-20261215">
+    <link rel="manifest" href="/manifest.json?v=ui-20261215">
     <meta name="apple-mobile-web-app-title" content="MIRA">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -28,30 +28,30 @@
 
     <a href="#main-content" class="skip-link">Skip to content</a>
 
-    <button id="sidebar-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar"><img src="/assets/images/icons/menubar_chevron.png?v=ui-20261204" alt="" class="sidebar-chevron-icon"></button>
+    <button id="sidebar-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar"><img src="/assets/images/icons/menubar_chevron.png?v=ui-20261215" alt="" class="sidebar-chevron-icon"></button>
     <div id="sidebar-backdrop" aria-hidden="true"></div>
     <nav id="app-sidebar" aria-label="Main navigation">
         <div class="sidebar-header">
-            <div class="sidebar-brand"><img src="/assets/images/logo.png?v=ui-20261204" alt="MIRA"></div>
+            <div class="sidebar-brand"><img src="/assets/images/logo.png?v=ui-20261215" alt="MIRA"></div>
             <button id="sidebar-collapse-toggle" aria-label="Collapse sidebar">
-                <img src="/assets/images/icons/menubar_chevron.png?v=ui-20261204" alt="" class="sidebar-chevron-icon">
+                <img src="/assets/images/icons/menubar_chevron.png?v=ui-20261215" alt="" class="sidebar-chevron-icon">
             </button>
         </div>
         <ul class="sidebar-nav" role="list">
             <li><a href="/chat" class="sidebar-nav-item">
-                <img src="/assets/images/icons/chat.png?v=ui-20261204" alt="">
+                <img src="/assets/images/icons/chat.png?v=ui-20261215" alt="">
                 <span class="nav-label">Chat</span>
             </a></li>
             <li><a href="/domaindocs" class="sidebar-nav-item">
-                <img src="/assets/images/icons/book.png?v=ui-20261204" alt="">
+                <img src="/assets/images/icons/book.png?v=ui-20261215" alt="">
                 <span class="nav-label">Docs</span>
             </a></li>
             <li><a href="/memories" class="sidebar-nav-item">
-                <img src="/assets/images/icons/memory.png?v=ui-20261204" alt="">
+                <img src="/assets/images/icons/memory.png?v=ui-20261215" alt="">
                 <span class="nav-label">Memories</span>
             </a></li>
             <li><a href="/settings" class="sidebar-nav-item active" aria-current="page">
-                <img src="/assets/images/icons/settings.png?v=ui-20261204" alt="">
+                <img src="/assets/images/icons/settings.png?v=ui-20261215" alt="">
                 <span class="nav-label">Settings</span>
             </a></li>
         </ul>
@@ -64,7 +64,7 @@
         </div>
     </nav>
     <button id="sidebar-expand-toggle" aria-label="Expand sidebar">
-        <img src="/assets/images/icons/menubar_chevron.png?v=ui-20261204" alt="" class="sidebar-chevron-icon">
+        <img src="/assets/images/icons/menubar_chevron.png?v=ui-20261215" alt="" class="sidebar-chevron-icon">
     </button>
 
     <div class="app">
@@ -160,7 +160,7 @@
 					</div>
 
 					<div id="portrait-refine-form" style="margin-bottom: 16px;">
-						<textarea id="portrait-instructions" rows="3" placeholder="Tell MIRA how to adjust your portrait (e.g. &quot;I no longer work in finance — I switched to teaching last year&quot; or &quot;Remove the part about running, I don't do that anymore&quot;)" style="width: 100%; resize: vertical; font-size: 14px;"></textarea>
+						<textarea id="portrait-instructions" rows="3" placeholder="Tell MIRA how to adjust your portrait (e.g. &quot;I no longer work in finance — I switched to teaching last year&quot; or &quot;Remove the part about running, I don't do that anymore&quot;)" style="width: 100%; resize: vertical; font-size: 16px;"></textarea>
 						<div style="margin-top: 8px; display: flex; align-items: center; gap: 8px;">
 							<button id="portrait-refine-btn" class="btn btn-primary btn-sm">Refine Portrait</button>
 							<span id="portrait-status" style="color: var(--text-inline-muted); font-size: 13px;"></span>
@@ -192,7 +192,7 @@
 					</div>
 
 					<div id="lora-refine-form" style="margin-bottom: 16px;">
-						<textarea id="lora-instructions" rows="3" placeholder="Tell MIRA how to adjust your user model (e.g. &quot;I prefer concise answers, not detailed step-by-step explanations&quot; or &quot;I'm not defensive about feedback — I actually prefer it blunt&quot;)" style="width: 100%; resize: vertical; font-size: 14px;"></textarea>
+						<textarea id="lora-instructions" rows="3" placeholder="Tell MIRA how to adjust your user model (e.g. &quot;I prefer concise answers, not detailed step-by-step explanations&quot; or &quot;I'm not defensive about feedback — I actually prefer it blunt&quot;)" style="width: 100%; resize: vertical; font-size: 16px;"></textarea>
 						<div style="margin-top: 8px; display: flex; align-items: center; gap: 8px;">
 							<button id="lora-refine-btn" class="btn btn-primary btn-sm">Refine User Model</button>
 							<span id="lora-status" style="color: var(--text-inline-muted); font-size: 13px;"></span>
@@ -352,15 +352,15 @@
 		</div>
 	</main>
 <!-- Infrastructure Layer -->
-<script src="/assets/javascript/api-client.js?v=ui-20261204"></script>
+<script src="/assets/javascript/api-client.js?v=ui-20261215"></script>
 
 <!-- Tool configuration -->
-<script src="/assets/javascript/tool-config.js?v=ui-20261204"></script>
+<script src="/assets/javascript/tool-config.js?v=ui-20261215"></script>
 
 <!-- Navigation -->
-<script src="/assets/javascript/sidebar.js?v=ui-20261204"></script>
+<script src="/assets/javascript/sidebar.js?v=ui-20261215"></script>
 
-<script src="/assets/javascript/settings-page.js?v=ui-20261204"></script>
+<script src="/assets/javascript/settings-page.js?v=ui-20261215"></script>
     </div>
 </body>
 </html>

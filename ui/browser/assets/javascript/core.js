@@ -50,10 +50,6 @@ const AppState = {
 // ========================================
 
 const elements = {
-	// Loading
-	loadingScreen: document.getElementById('loading-screen'),
-	asciiContainer: document.getElementById('ascii-container'),
-
 	// Response - responseBox is the scroll container. responseRoot holds what the
 	// thread itself says (the welcome message); responseContent is the element the
 	// current turn renders into, repointed at a thread bubble for every turn.
