@@ -94,6 +94,14 @@ def _render_collapse(data: dict[str, Any]) -> str:
     return text
 
 
+def _render_reactivate(data: dict[str, Any]) -> str:
+    text = _payload_message(data, "segment reactivated")
+    title = data.get("title")
+    if isinstance(title, str) and title.strip():
+        text += f' — "{title}"'
+    return text
+
+
 COMMANDS: dict[str, Command] = {
     "exit": Command("exit", "quit the client", "quit", "", None),
     "pause": Command("pause", "suspend this segment's collapse timer",
@@ -104,6 +112,8 @@ COMMANDS: dict[str, Command] = {
                       "continuum", "get_segment_status", _render_status),
     "collapse": Command("collapse", "summarize and close this segment now",
                         "continuum", "collapse_segment", _render_collapse),
+    "reactivate": Command("reactivate", "reopen the last collapsed segment",
+                          "continuum", "reactivate_segment", _render_reactivate),
 }
 
 

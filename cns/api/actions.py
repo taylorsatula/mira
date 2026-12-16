@@ -2337,6 +2337,11 @@ class ContinuumDomainHandler(BaseDomainHandler):
             "required": [],
             "optional": [],
             "types": {}
+        },
+        "reactivate_segment": {
+            "required": [],
+            "optional": [],
+            "types": {}
         }
     }
 
@@ -2568,6 +2573,16 @@ class ContinuumDomainHandler(BaseDomainHandler):
                 "segment_id": segment_id,
                 "message": "Session resumed"
             }
+
+        elif action == "reactivate_segment":
+            from cns.services.segment_reactivation import reactivate_last_segment
+
+            try:
+                return reactivate_last_segment(self.user_id)
+            except ValueError as e:
+                # Every refusal (no collapsed segment, a live segment, a
+                # post-collapse write, a lost race) is a 400 with its message intact.
+                raise ValidationError(str(e)) from e
 
         else:
             raise ValidationError(f"Unknown action: {action}")
