@@ -112,6 +112,7 @@ class ToolCallTrace(TypedDict):
 class IterationTrace(TypedDict):
     iteration: int
     assistant_text: str
+    reasoning: str
     tool_calls: list[ToolCallTrace]
 
 
@@ -870,12 +871,14 @@ class SidebarAgent(ABC):
 
         tool_calls = llm.extract_tool_calls(response)
         assistant_text = llm.extract_text_content(response)
+        reasoning = llm.extract_thinking_content(response)
 
         if not tool_calls:
             messages.append(assistant_message_from_result(response))
             self._trace['iterations'].append(IterationTrace(
                 iteration=iteration,
                 assistant_text=assistant_text,
+                reasoning=reasoning,
                 tool_calls=[],
             ))
             messages.append({
@@ -892,6 +895,7 @@ class SidebarAgent(ABC):
         self._trace['iterations'].append(IterationTrace(
             iteration=iteration,
             assistant_text=assistant_text,
+            reasoning=reasoning,
             tool_calls=[
                 ToolCallTrace(
                     tool_name=tc.tool_name,
