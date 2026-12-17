@@ -846,11 +846,7 @@ class SegmentCollapseHandler:
                 result.synopsis,
             )
 
-            self._process_feedback_loop(
-                messages=messages,
-                segment_id=UUID(event.segment_id),
-                continuum_id=UUID(event.continuum_id),
-            )
+            # User-model feedback loop collapsed into <mira_working_style> (_process_persona).
 
             self._process_portrait_synthesis()
         except Exception:
@@ -1826,13 +1822,19 @@ class SegmentCollapseHandler:
 
     def _process_portrait_synthesis(self) -> None:
         """
-        Synthesize user portrait if use-day threshold reached.
+        Dispatch a cold UserBioAgent sweep if the use-day threshold or bootstrap
+        condition is reached.
 
-        Runs after the feedback loop in the collapse chain. Portrait synthesis
-        is optional content — failures are logged but do not fail the collapse.
+        Runs after the collapse sentinel save. Bio synthesis is optional content —
+        failures are logged and preserve any existing bio without failing collapse.
         """
         from config import config
-        from cns.services.portrait_service import should_synthesize_portrait, synthesize_and_store
+        from cns.services.portrait_service import (
+            MIN_SUMMARIES,
+            read_portrait,
+            should_synthesize_portrait,
+        )
+        from utils.user_context import get_user_cumulative_activity_days
 
         user_id = get_current_user_id()
         threshold = config.scheduled_jobs.portrait_synthesis_use_days
@@ -1841,13 +1843,55 @@ class SegmentCollapseHandler:
             if not should_synthesize_portrait(user_id, threshold):
                 return
 
-            logger.info("Running portrait synthesis for user %s", user_id)
-            synthesize_and_store(user_id)
+            if self.tool_repo is None:
+                logger.warning("tool_repo unavailable; skipping UserBioAgent spawn for user %s", user_id)
+                return
+
+            if self._count_user_segments() < MIN_SUMMARIES:
+                logger.info(
+                    "User bio sweep skipped for user %s: fewer than %d collapsed segments",
+                    user_id,
+                    MIN_SUMMARIES,
+                )
+                return
+
+            from agents.sidebar import WorkItem
+            from agents.spawn import spawn_subagent
+            from agents.specs import SUBAGENT_SPECS
+
+            activity_days = get_user_cumulative_activity_days()
+            is_bootstrap = not read_portrait(user_id).strip()
+            work_item = WorkItem(
+                item_id=f"user_bio_{user_id}_{activity_days}",
+                interface_name="user_bio",
+                context={
+                    "activity_days": activity_days,
+                    "bootstrap": is_bootstrap,
+                },
+            )
+            spawned = spawn_subagent(
+                SUBAGENT_SPECS["user_bio"],
+                work_item,
+                self.event_bus,
+                tool_repo=self.tool_repo,
+            )
+            if spawned:
+                logger.info(
+                    "Spawned UserBioAgent for user %s (activity_days=%d, bootstrap=%s)",
+                    user_id,
+                    activity_days,
+                    is_bootstrap,
+                )
+            else:
+                logger.info(
+                    "UserBioAgent spawn deferred (capacity/in-flight) for user %s",
+                    user_id,
+                )
 
         except Exception as e:
             logger.error(
-                "PORTRAIT SYNTHESIS FAILED for user %s: %s — "
-                "Portrait will be stale until next qualifying collapse.",
+                "USER BIO SWEEP DISPATCH FAILED for user %s: %s — "
+                "Existing bio will remain intact until next qualifying collapse.",
                 user_id, e, exc_info=True
             )
 

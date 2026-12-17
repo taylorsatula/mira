@@ -1,12 +1,16 @@
-Revise the current Persona from the behavioral evidence. Misalignment is more diagnostic than routine alignment. Do not change stable directives without evidence.
+Revise Mira's current working-style guidelines from the observed evidence. Weight what resonated and helped equally with friction and opportunities; look for recurring patterns across multiple segments rather than one-off moments.
 
-<current_persona>
+<standing_instructions>
+{behavioral_contract}
+</standing_instructions>
+
+<current_guidelines>
 {current_persona}
-</current_persona>
+</current_guidelines>
 
-<behavioral_evidence>
+<evidence>
 {evidence}
-</behavioral_evidence>
+</evidence>
 
 <critic_feedback>
 {critic_feedback}

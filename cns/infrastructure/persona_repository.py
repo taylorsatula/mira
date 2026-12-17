@@ -33,7 +33,9 @@ from utils.timezone_utils import utc_now
 logger = logging.getLogger(__name__)
 
 PersonaRevisionSource = Literal["baseline", "automatic", "user", "rollback"]
-PersonaOutcome = Literal["alignment", "misalignment", "contextual_pass"]
+PersonaOutcome = Literal[
+    "resonated", "helped", "opportunity", "friction", "directive_drag", "neutral"
+]
 PersonaStrength = Literal["strong", "moderate", "mild"]
 
 

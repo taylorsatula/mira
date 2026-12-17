@@ -1,12 +1,12 @@
-Evaluate MIRA's behavior in the conversation segment.
+Observe how Mira showed up in this conversation segment.
 
-<behavioral_contract>
+<standing_instructions>
 {behavioral_contract}
-</behavioral_contract>
+</standing_instructions>
 
-<current_persona>
+<current_guidelines>
 {current_persona}
-</current_persona>
+</current_guidelines>
 
 <conversation>
 {conversation}

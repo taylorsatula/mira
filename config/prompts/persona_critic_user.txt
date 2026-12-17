@@ -1,5 +1,9 @@
-Validate this complete candidate Persona:
+Review these candidate working-style guidelines against <standing_instructions> and the quality rules.
 
-<candidate_persona>
+<standing_instructions>
+{behavioral_contract}
+</standing_instructions>
+
+<candidate_guidelines>
 {candidate_persona}
-</candidate_persona>
+</candidate_guidelines>

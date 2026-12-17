@@ -189,7 +189,6 @@ class CNSIntegrationFactory:
             from working_memory.trinkets.proactive_memory_trinket import ProactiveMemoryTrinket
             from working_memory.trinkets.domaindoc_trinket import DomaindocTrinket
             from working_memory.trinkets.subagent_results_trinket import SubagentResultsTrinket
-            from working_memory.trinkets.lora_trinket import LoraTrinket
             from working_memory.trinkets.persona_trinket import PersonaTrinket
             from working_memory.trinkets.location_trinket import LocationTrinket
             from working_memory.trinkets.asyncactivity_trinket import AsyncActivityTrinket
@@ -204,7 +203,7 @@ class CNSIntegrationFactory:
             ProactiveMemoryTrinket(event_bus, self._working_memory)
             DomaindocTrinket(event_bus, self._working_memory)
             SubagentResultsTrinket(event_bus, self._working_memory)
-            LoraTrinket(event_bus, self._working_memory)
+            # User-model behavioral_directives collapsed into <mira_working_style> (PersonaTrinket).
             # Persona is a second parallel system, not a replacement for the user
             # model above. It renders its own slot, so both inject in one prompt.
             if self.config.system.persona_enabled:

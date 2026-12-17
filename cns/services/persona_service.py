@@ -143,7 +143,8 @@ class PersonaService:
             return None
 
         evidence = self.repository.get_unconsumed_signals(user_id)
-        if not evidence:
+        actionable = [row for row in evidence if row.get("outcome") != "neutral"]
+        if not actionable:
             self.repository.mark_refinement_attempt(
                 user_id,
                 activity_day,
@@ -160,7 +161,7 @@ class PersonaService:
             try:
                 candidate = self._generate_candidate(
                     current.directives,
-                    evidence,
+                    actionable,
                     critic_feedback=critic_feedback,
                 )
             except PersonaParseError as error:
@@ -207,7 +208,8 @@ class PersonaService:
         validation = PersonaValidation(passed=False, feedback="No candidate generated")
         for _attempt in range(PERSONA_VALIDATION_ATTEMPTS):
             prompt = self._manual_user.format(
-                current_persona=current.directives or "(no additional directives)",
+                behavioral_contract=config.system_prompt,
+                current_persona=current.directives or "(no additional guidelines)",
                 user_instructions=instructions,
                 critic_feedback=critic_feedback,
             )
@@ -284,12 +286,22 @@ class PersonaService:
         *,
         critic_feedback: str,
     ) -> str:
-        evidence_text = "\n".join(
-            f"- [{row['behavioral_section']}; {row['outcome']}; {row['strength']}] {row['evidence']}"
-            for row in evidence
-        )
+        seg_index: dict[str, int] = {}
+        lines: list[str] = []
+        for row in evidence:
+            if row.get("outcome") == "neutral":
+                continue
+            seg_key = str(row.get("segment_id") or "")
+            if seg_key not in seg_index:
+                seg_index[seg_key] = len(seg_index) + 1
+            seg_num = seg_index[seg_key]
+            lines.append(
+                f"- [seg #{seg_num} | {row['behavioral_section']} | {row['outcome']} | {row['strength']}] {row['evidence']}"
+            )
+        evidence_text = "\n".join(lines) or "(no actionable signals)"
         prompt = self._refinement_user.format(
-            current_persona=current_directives or "(no additional directives)",
+            behavioral_contract=config.system_prompt,
+            current_persona=current_directives or "(no additional guidelines)",
             evidence=evidence_text,
             critic_feedback=critic_feedback,
         )
@@ -302,12 +314,15 @@ class PersonaService:
 
     def _validate_candidate(self, candidate: str) -> PersonaValidation:
         if not candidate.strip():
-            return PersonaValidation(passed=False, feedback="Persona directives are empty")
+            return PersonaValidation(passed=True)
         response = self.llm.generate_response(
             messages=[
                 {
                     "role": "user",
-                    "content": self._critic_user.format(candidate_persona=candidate),
+                    "content": self._critic_user.format(
+                        behavioral_contract=config.system_prompt,
+                        candidate_persona=candidate,
+                    ),
                 }
             ],
             system_prompt=self._critic_system,
@@ -373,7 +388,7 @@ class PersonaService:
         signals: list[PersonaSignal] = []
         pattern = re.compile(
             r'<mira:signal\s+section="([^"]+)"\s+'
-            r'outcome="(alignment|misalignment|contextual_pass)"\s+'
+            r'outcome="(resonated|helped|opportunity|friction|directive_drag|neutral)"\s+'
             r'strength="(strong|moderate|mild)">\s*'
             r'<evidence>(.*?)</evidence>\s*</mira:signal>',
             re.DOTALL,

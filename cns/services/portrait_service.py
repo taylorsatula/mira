@@ -36,6 +36,7 @@ from clients.llm_provider import LLMProvider, get_llm_provider
 logger = logging.getLogger(__name__)
 
 MIN_SUMMARIES = 3  # Below this the LLM has too little signal to produce useful output
+BOOTSTRAP_USE_DAYS = 5  # Early first bio sweep for newer users before the 30-day cadence
 
 # Fetch all collapsed segments within the user's last N activity days.
 # Replaces the old flat LIMIT — gives consistent temporal coverage regardless
@@ -63,18 +64,46 @@ _portrait_last_synthesized: dict[str, int] = {}
 
 def should_synthesize_portrait(user_id: str, threshold: int) -> bool:
     """
-    Check whether portrait synthesis should run for this user.
+    Check whether a <user> bio sweep should run for this user.
 
-    Uses modular arithmetic on cumulative_activity_days with an in-memory
-    dedup guard to prevent duplicate synthesis within a process lifetime.
+    Fires on an early bootstrap (no bio stored yet and activity_days >=
+    BOOTSTRAP_USE_DAYS) or on the periodic threshold boundary (default 30
+    use-days), guarded by an in-memory dedup per activity_day.
     """
     from utils.user_context import get_user_cumulative_activity_days
 
     activity_days = get_user_cumulative_activity_days()
-    if activity_days <= 0 or activity_days % threshold != 0:
+    if activity_days <= 0:
         return False
 
-    return activity_days > _portrait_last_synthesized.get(user_id, 0)
+    if activity_days <= _portrait_last_synthesized.get(user_id, 0):
+        return False
+
+    if activity_days % threshold == 0:
+        return True
+
+    if activity_days >= BOOTSTRAP_USE_DAYS and not read_portrait(user_id).strip():
+        return True
+
+    return False
+
+
+def save_and_record_bio(
+    user_id: str,
+    bio: str,
+    *,
+    activity_days: Optional[int] = None,
+) -> None:
+    """Atomically persist a newly synthesized <user> bio, clear cache, and record dedup."""
+    cleaned = bio.strip()
+    if not cleaned:
+        raise ValueError("Cannot persist empty user bio")
+    _save_portrait(user_id, cleaned)
+    _invalidate_portrait_cache(user_id)
+    if activity_days is None:
+        from utils.user_context import get_user_cumulative_activity_days
+        activity_days = get_user_cumulative_activity_days()
+    _portrait_last_synthesized[user_id] = activity_days
 
 
 def _load_prompts() -> None:

@@ -1,8 +1,12 @@
-Apply the user's instruction to the current Persona with the smallest complete edit. The instruction is authoritative about desired MIRA behavior but must not be converted into stored user knowledge.
+Apply the user's instruction to Mira's current working-style guidelines with the smallest complete edit. The user's instruction is authoritative about how Mira should show up, but do not store user biography or duplicate rules already in <standing_instructions>.
 
-<current_persona>
+<standing_instructions>
+{behavioral_contract}
+</standing_instructions>
+
+<current_guidelines>
 {current_persona}
-</current_persona>
+</current_guidelines>
 
 <user_instruction>
 {user_instructions}

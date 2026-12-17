@@ -607,7 +607,7 @@ CREATE TABLE persona_signals (
     continuum_id UUID NOT NULL,
     segment_id UUID NOT NULL,
     behavioral_section TEXT NOT NULL,
-    outcome TEXT NOT NULL CHECK (outcome IN ('alignment', 'misalignment', 'contextual_pass')),
+    outcome TEXT NOT NULL CHECK (outcome IN ('resonated', 'helped', 'opportunity', 'friction', 'directive_drag', 'neutral')),
     strength TEXT NOT NULL CHECK (strength IN ('strong', 'moderate', 'mild')),
     evidence TEXT NOT NULL,
     evaluated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

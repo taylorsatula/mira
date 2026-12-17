@@ -37,4 +37,4 @@ class PersonaTrinket(EventAwareTrinket):
         directives = revision.directives.strip()
         if not directives:
             return ""
-        return f"<persona_directives>\n{directives}\n</persona_directives>"
+        return f"<mira_working_style>\n{directives}\n</mira_working_style>"

@@ -248,9 +248,9 @@ class ScheduledJobsConfig(BaseModel):
         description="Use-days between bulk score recalculations"
     )
     portrait_synthesis_use_days: int = Field(
-        default=10,
+        default=30,
         ge=1,
-        description="Use-days between portrait synthesis (runs in segment collapse chain)"
+        description="Use-days between cold <user> bio agent sweeps (runs in segment collapse chain)"
     )
     entity_merge_use_days: int = Field(
         default=7,

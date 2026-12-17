@@ -156,6 +156,19 @@ SUBAGENT_SPECS: dict[str, SubagentSpec] = {
         error_ttl_turns=None,
         agent_class_path="agents.implementations.heartbeat_agent:HeartbeatAgent",
     ),
+    "user_bio": SubagentSpec(
+        agent_type="user_bio",
+        interface_name="user_bio",
+        model_route="batch",
+        invocable=False,
+        blocking_only=False,
+        continuable=False,
+        publishes_pending=False,
+        dismissable=False,
+        result_ttl_turns=None,
+        error_ttl_turns=None,
+        agent_class_path="agents.implementations.user_bio_agent:UserBioAgent",
+    ),
 }
 
 
