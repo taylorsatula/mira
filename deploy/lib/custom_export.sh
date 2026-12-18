@@ -334,6 +334,8 @@ _export_into() {
     GIT_INDEX_FILE="${work}/index" git -C "$tree" diff --cached --binary "$baseline" \
         > "${exp}/custom.patch" || return 1
 
+    repo_url="$(git -C "$tree" remote get-url origin 2>/dev/null || true)"
+    new_sha="${CUSTOM_EXPORT_NEW_SHA:-}"
     {
         echo "Your MIRA install had changes of your own when it was updated to ${tag}."
         echo "Every changed or added file is copied in this folder, at the same path it had"
@@ -368,10 +370,31 @@ _export_into() {
         echo "  copies, upstream-deleted files whose change may or may not still fit the"
         echo "  new design. A restore that forces an old version back over a deliberate"
         echo "  redesign is worse than no restore; the operator knows which it is."
+        echo "  Before applying anything, read the upstream commit messages between"
+        echo "  the baseline and this release. The baseline's upstream SHA is the"
+        echo "  '@ <sha>' in the Baseline subject line below; this release's upstream"
+        echo "  SHA is on the 'This release' line. With a clone or fetch of"
+        if [ -n "$repo_url" ]; then
+            echo "  ${repo_url}"
+        else
+            echo "  the repository this install came from"
+        fi
+        echo "  run:"
+        echo "    git log --format='--- %h %ad %s%n%b' --date=short <baseline-sha>..<release-sha>"
+        echo "  For each changed file, decide whether upstream absorbed the change —"
+        echo "  the same or an equivalent fix landed upstream, possibly evolved — and"
+        echo "  skip those files. The classification below is computed against this"
+        echo "  release and is a strong hint, but absorption is not always"
+        echo "  byte-identical: an earlier draft of an upstream change classifies as"
+        echo "  both-changed while the upstream version is the one to keep. Restore"
+        echo "  only what is genuinely yours."
         echo ""
         echo "Baseline (the last official MIRA install/update before your changes):"
         echo "  $(git -C "$tree" log -1 --format='%s' "$baseline")"
         echo "  commit ${baseline}"
+        if [ -n "$new_sha" ]; then
+            echo "This release: ${tag} @ ${new_sha}"
+        fi
         echo ""
         echo "Files (status: A added, M modified, D deleted; classification: absorbed, clean-apply, both-changed, upstream-deleted, not-classified):"
         while IFS= read -r -d '' record; do

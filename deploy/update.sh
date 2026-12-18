@@ -242,6 +242,15 @@ print_header "MIRA in-place update → ${TAG}"
 
 LAUNCHD_PLIST="$HOME/Library/LaunchAgents/com.mira.app.plist"
 
+# True when a mira systemd unit exists on this host. `systemctl cat` reads the
+# unit file as the invoking user, so a root-only unit (it carries the Vault
+# AppRole credentials) read as "no unit" and the update fell back to a
+# supervisor-less run.sh that does not exist. LoadState goes through PID 1 and
+# answers for any unit file regardless of its mode.
+mira_unit_exists() {
+    [ "$(systemctl show mira --property=LoadState --value 2>/dev/null)" = "loaded" ]
+}
+
 stop_mira_service() {
     [ "$CANONICAL" = "yes" ] || return 0
     if [ "$(uname)" = "Darwin" ]; then
@@ -257,7 +266,7 @@ stop_mira_service() {
         else
             stop_service mira port 1993
         fi
-    elif systemctl cat mira > /dev/null 2>&1; then
+    elif mira_unit_exists; then
         sudo systemctl stop mira
     else
         stop_service mira port 1993
@@ -278,7 +287,7 @@ start_mira_service() {
             nohup "${APP_DIR}/run.sh" >/dev/null 2>&1 &
             print_info "MIRA starting under pid $! (no supervisor: it will not be restarted if it exits)"
         fi
-    elif systemctl cat mira > /dev/null 2>&1; then
+    elif mira_unit_exists; then
         sudo systemctl start mira
     else
         # Supervisor-less install (declined or failed systemd): same run.sh
@@ -297,7 +306,7 @@ start_command() {
         else
             echo "nohup ${APP_DIR}/run.sh >/dev/null 2>&1 &"
         fi
-    elif systemctl cat mira > /dev/null 2>&1; then
+    elif mira_unit_exists; then
         echo "sudo systemctl start mira"
     else
         echo "nohup ${APP_DIR}/run.sh >/dev/null 2>&1 &"
@@ -902,6 +911,7 @@ FAILURE_KIND="preserve"
 # both-changed / upstream-deleted).
 CUSTOM_EXPORT_REMEDY="run: mira update"
 CUSTOM_EXPORT_NEW_TREE="$TREE"
+CUSTOM_EXPORT_NEW_SHA="$NEW_SHA"
 export_custom_build "$APP_DIR" "$BASELINE" "$TAG" "$STAMP" "$EXPORT_ROOT"
 DRIFT_CATALOG="${APP_DIR}/logs/update-${STAMP}-venv-drift.txt"
 if [ -n "$CUSTOM_EXPORT_DIR" ]; then
