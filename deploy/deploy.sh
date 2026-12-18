@@ -18,7 +18,7 @@
 # with the same ownership and downstream steps as the GitHub path.
 #
 # Quick start (downloads and runs):
-#   git clone --depth 1 --branch v2026.12.17-2.7.0 https://github.com/taylorsatula/mira.git /tmp/mira-install && /tmp/mira-install/deploy/deploy.sh
+#   git clone --depth 1 --branch v2026.12.18-2.7.1 https://github.com/taylorsatula/mira.git /tmp/mira-install && /tmp/mira-install/deploy/deploy.sh
 #
 # In-place update: `mira update` (deployed installs, v2026.10.16-2.1+ floor:
 # the first release carrying this command)
