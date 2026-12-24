@@ -8,10 +8,12 @@ them as the EmailTrinket snapshot so the model can mention mail the user never
 shows it. No bodies are fetched.
 
 Two properties a cycle must preserve. The mailbox is opened with
-`select(readonly=True)` and headers are read through `BODY.PEEK`, so polling
-never sets \\Seen — a plain FETCH would mark the user's mail read as a side
-effect of a chat turn, destructive and invisible to them. And each UID is
-namespaced `folder:uid`, because IMAP UIDs are unique only within one folder.
+`select(_quote_mailbox(folder), readonly=True)` (after `_reject_crlf`) and
+headers are read through `BODY.PEEK`, so polling never sets \\Seen — a plain
+FETCH would mark the user's mail read as a side effect of a chat turn,
+destructive and invisible to them. And each UID is namespaced with folder and
+`UIDVALIDITY` (`folder:v<uidvalidity>:<uid>` when available, else `folder:uid`),
+so IDs handed into `email_tool` fail loudly if mailbox UIDVALIDITY shifts.
 
 Failure classification follows the base contract: an empty UNSEEN result
 returns `[]` and renders as "no unread mail", while a failed login, select, or
@@ -24,13 +26,22 @@ Credentials come from the user's `email_tool` config, hydrated through the tool
 config store; a config missing `imap_server`, `email_address`, or `password`
 logs the missing field names and returns None — no poller start, no exception.
 """
-import email
-import email.header
+from __future__ import annotations
+
 import email.parser
 import imaplib
 import logging
+import ssl
 
 from cns.services.pollers.segment_poller import SegmentPoller
+from tools.implementations.email_tool import (
+    _decode_header_value,
+    _extract_uidvalidity,
+    _format_email_id,
+    _parse_fetch_responses,
+    _quote_mailbox,
+    _reject_crlf,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +83,7 @@ class InboxPollerService(SegmentPoller):
             'email_address': config['email_address'],
             'password': config['password'],
             'use_ssl': config.get('use_ssl', True),
-            'inbox_folder': config.get('inbox_folder', 'INBOX'),
+            'inbox_folder': config.get('inbox_folder') or 'INBOX',
         }
 
     def _poll_once(self, config: dict) -> list[dict] | None:
@@ -83,10 +94,14 @@ class InboxPollerService(SegmentPoller):
         """
         conn = None
         try:
+            folder = config['inbox_folder']
+            _reject_crlf(folder, 'inbox_folder')
+
             if config['use_ssl']:
                 conn = imaplib.IMAP4_SSL(
                     config['imap_server'],
                     config['imap_port'],
+                    ssl_context=ssl.create_default_context(),
                     timeout=15,
                 )
             else:
@@ -97,26 +112,24 @@ class InboxPollerService(SegmentPoller):
                 )
             conn.login(config['email_address'], config['password'])
 
-            # Select inbox readonly — prevents setting flags
-            folder = config['inbox_folder']
-            typ, _ = conn.select(folder, readonly=True)
+            typ, _ = conn.select(_quote_mailbox(folder), readonly=True)
             if typ != 'OK':
                 logger.warning(f"inbox poller: could not select {folder}")
                 return None
 
+            uidvalidity = _extract_uidvalidity(conn)
+
             typ, data = conn.uid('SEARCH', None, 'UNSEEN')
             if typ != 'OK' or not data or not data[0]:
-                return []  # No unread emails — valid empty result
+                return []
 
-            uid_list = data[0].decode('utf-8').split()
-
+            uid_list = data[0].decode('ascii').split()
             uid_list = uid_list[-MAX_UNREAD_EMAILS:]
 
-            # Batch fetch headers (PEEK avoids marking as read)
             uid_set = ','.join(uid_list)
             typ, fetch_data = conn.uid(
                 'FETCH', uid_set,
-                '(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
+                '(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
             )
             if typ != 'OK':
                 logger.warning("inbox poller: FETCH failed")
@@ -125,20 +138,16 @@ class InboxPollerService(SegmentPoller):
             emails = []
             parser = email.parser.BytesParser()
 
-            for item in fetch_data:
-                if not isinstance(item, tuple) or len(item) < 2:
+            for rec in _parse_fetch_responses(fetch_data):
+                uid = rec['uid']
+                if uid is None or not rec['literal']:
                     continue
 
-                uid = _extract_uid(item[0])
-                if uid is None:
-                    continue
-
-                msg = parser.parsebytes(item[1], headersonly=True)
-
+                msg = parser.parsebytes(rec['literal'], headersonly=True)
                 emails.append({
-                    'uid': f"{folder}:{uid}",
-                    'from_addr': _decode_header(msg.get('From', '')),
-                    'subject': _decode_header(msg.get('Subject', '')),
+                    'uid': _format_email_id(folder, uid, uidvalidity),
+                    'from_addr': _decode_header_value(msg.get('From', '')),
+                    'subject': _decode_header_value(msg.get('Subject', '')),
                     'date': msg.get('Date', ''),
                 })
 
@@ -154,34 +163,3 @@ class InboxPollerService(SegmentPoller):
                     conn.logout()
                 except Exception:
                     pass
-
-
-def _extract_uid(response_line: bytes) -> int | None:
-    """Extract UID integer from IMAP FETCH response line.
-
-    Response lines look like: b'1 (UID 12345 BODY[HEADER.FIELDS (...)]'
-    """
-    try:
-        text = response_line.decode('utf-8', errors='replace')
-        parts = text.split()
-        for i, part in enumerate(parts):
-            if part.strip('()').upper() == 'UID' and i + 1 < len(parts):
-                return int(parts[i + 1].rstrip(')'))
-    except (ValueError, IndexError):
-        pass
-    return None
-
-
-def _decode_header(raw: str) -> str:
-    """Decode RFC 2047 encoded header value to plain text."""
-    try:
-        parts = email.header.decode_header(raw)
-        decoded = []
-        for content, charset in parts:
-            if isinstance(content, bytes):
-                decoded.append(content.decode(charset or 'utf-8', errors='replace'))
-            else:
-                decoded.append(content)
-        return ' '.join(decoded)
-    except Exception:
-        return raw
